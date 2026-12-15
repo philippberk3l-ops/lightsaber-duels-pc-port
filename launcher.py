@@ -35,22 +35,58 @@ def here():
     return os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 
 
+def bundled():
+    """In the released exe: the folder with the files it carries (translator, font, VERSION.txt)."""
+    d = os.path.join(getattr(sys, "_MEIPASS", ""), "bundle")
+    return d if getattr(sys, "frozen", False) and os.path.isdir(d) else None
+
+
+def version_of(path):
+    try:
+        with open(path, encoding="ascii") as f:
+            return tuple(int(x) for x in f.read().strip().split("."))
+    except (OSError, ValueError):
+        return ()
+
+
 def find_base():
-    """The folder with sys/main.dol and one of the games' update folders: next to the launcher or above it."""
-    d = here()
-    for _ in range(3):
+    """The folder with sys/main.dol: the launcher's own folder, a DATA folder beside it, or one above it.
+    Which game: the update folder there, or else the released exe's own name."""
+    mine = os.path.splitext(os.path.basename(sys.executable))[0].lower() if getattr(sys, "frozen", False) else ""
+    for d in (here(), os.path.join(here(), "DATA"), os.path.dirname(here()), os.path.dirname(os.path.dirname(here()))):
+        if not os.path.isfile(os.path.join(d, "sys", "main.dol")):
+            continue
         for prefix, exe, name in GAMES:
-            if os.path.isfile(os.path.join(d, "sys", "main.dol")) and os.path.isfile(os.path.join(d, prefix + "_update", "dol2c.py")):
+            if os.path.isfile(os.path.join(d, prefix + "_update", "dol2c.py")) or (bundled() and mine == prefix.lower()):
                 return d, prefix, exe, name
-        d = os.path.dirname(d)
-    sys.exit("No game found: put the launcher next to the extracted disc (the folder with sys\\main.dol)\n"
-             "and its update folder (TFU2PC_update or LightsaberDuelsPC_update).")
+    sys.exit("No game found. Put the launcher in the folder of your own extracted disc (the folder with sys\\main.dol),\n"
+             "or next to a DATA folder that holds it. In Dolphin: right-click the game > Properties > Filesystem >\n"
+             "right-click the disc > Extract Entire Disc.")
 
 
 BASE, PREFIX, EXE, NAME = find_base()
 J = lambda *p: os.path.join(BASE, *p)
 TRANSLATOR, RECOMP, BUILD = J(PREFIX + "_update", "dol2c.py"), J(PREFIX + "_recomp"), J(PREFIX + "_build")
 STATE, LEARNED, MODULES = os.path.join(BUILD, "state.json"), J("native_learned.txt"), J("native_modules")
+
+
+def unpack_bundled():
+    """The released exe carries the translator (and TFU2's font): it puts them beside the game the first time,
+    and again when the exe is a newer version than the files there. Your own newer translator stays."""
+    src = bundled()
+    if not src:
+        return
+    have, new = version_of(J(PREFIX + "_update", "VERSION.txt")), version_of(os.path.join(src, "VERSION.txt"))
+    fresh = not os.path.isfile(TRANSLATOR) or (new and new > have)
+    for root, _, files in os.walk(src):
+        for f in files:
+            rel = os.path.relpath(os.path.join(root, f), src)
+            dest = J(PREFIX + "_update", rel) if rel in ("dol2c.py", "VERSION.txt") else J(rel)
+            if fresh or not os.path.isfile(dest):
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copyfile(os.path.join(root, f), dest)
+    if fresh:
+        say(f"Version {'.'.join(map(str, new))}: translator put in {PREFIX}_update.")
 
 
 def say(msg=""):
@@ -296,6 +332,7 @@ def main(argv):
         os.system(f"title {PREFIX} launcher")
     say(f"{NAME} - native PC port  (folder {BASE})\n")
     try:
+        unpack_bundled()
         if "--build" in argv:
             return 0 if build() else 1
         if "--clean" in argv:

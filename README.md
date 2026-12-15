@@ -35,6 +35,14 @@ The launcher builds the game and starts it, and builds again by itself whenever 
 - Saber locks, Force powers and strikes on buttons or on the right stick, without motion controls.
 - Full screen, 4:3 or 16:9, smooth picture and a choice of processor or graphics chip for drawing.
 
+## Credits
+
+- The release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y version
+  numbers follow **xbenjames**' Star Wars Battlefront III PC port: https://github.com/xbenjames/SWBF3-PC
+  No code from it is used here.
+- The Dolphin emulator project: the documentation of the Wii hardware.
+- Zig (the C compiler that builds the game on your PC) and PyInstaller (which packs the launcher into an exe).
+
 ## Legal
 
 This is an unofficial fan project. It is not affiliated with, endorsed by or sponsored by Lucasfilm, LucasArts, Disney, Nintendo or any other rights holder. Star Wars, The Clone Wars and all related names and marks belong to their owners. Wii is a trademark of Nintendo.

@@ -1,0 +1,31 @@
+# Star Wars: The Clone Wars - Lightsaber Duels (PC): what changed
+
+Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
+(0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
+
+## 0.1.0
+
+The first release.
+
+**Installer and launcher**
+- LightsaberDuelsPC.exe is all you download. It carries the translator and puts it next to your own extracted disc,
+  translates the game's code into C, builds LightsaberDuelsNative.exe with Zig, and starts it.
+- It keeps learning: when the game reaches code that wasn't translated yet, it saves the address (native_learned.txt)
+  or the code the game loaded (native_modules), closes, and the launcher builds it in and starts the game again.
+  Started without the launcher, the game opens the launcher by itself (end code 76).
+- Closing the game window ends the launcher too. Only what changed is translated and compiled again.
+- LightsaberDuelsMenu.exe: a start menu with Play, settings (graphics, picture shape, full screen) and the controls.
+
+**Controls**
+- Keyboard and mouse, and Xbox, PlayStation and Switch-style controllers, without motion controls: strikes on the
+  mouse or the right stick, saber locks, Force push, grab and throw, Force strike, thrust.
+- PlayStation buttons in the game's own pictures are drawn as round dark buttons with light signs, like the face
+  buttons (L1, R1, L2, R2, PS, Options and Create too).
+- The help bar (F1) shows controller buttons as round icons: PlayStation symbols in their colours, Xbox letters in
+  theirs, and names what each one does.
+
+**Picture**
+- Full screen (F11 or Alt+Enter), 4:3 or 16:9 (F7), smooth picture (F9), one colour for all lightsabers (F5).
+
+**Known problems**
+- Drawing by the processor can be slow in big fights; the Intel graphics chip can draw instead (F8, a test).
