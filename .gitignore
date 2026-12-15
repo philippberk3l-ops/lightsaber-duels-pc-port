@@ -1,0 +1,44 @@
+# backups and Python caches
+*.before_*.py
+__pycache__/
+
+# Never commit game files or anything made from them. Bring your own copy.
+*.dol
+*.rel
+*.iso
+*.rvz
+*.wbfs
+*.gcz
+*.ciso
+*.wia
+*.bin
+*.tex
+*.bfm
+*.skb
+*.cib
+*.pod
+*.lvl
+*.bnk
+*.wit
+*.tga
+*.bmp
+*.png
+*.jpg
+sys/
+files/
+disc/
+native_modules/
+*_recomp/
+*_build/
+*_textures/
+*_saves/
+
+# what the build and the game write
+*.exe
+*.pdb
+*.o
+native_*.txt
+native_*.bin
+
+# the game writes this next to the translator
+*.seen
