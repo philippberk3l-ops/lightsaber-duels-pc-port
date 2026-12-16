@@ -27,7 +27,7 @@ python LightsaberDuelsPC_update\launcher.py
 
 The launcher builds the game and starts it, and builds again by itself whenever the game learns new code. `--build` only builds, and `--clean` builds everything again from scratch.
 
-`menu.c` is a start menu with settings (graphics, picture shape, controls) that starts the launcher. Its first lines show how to build it.
+`menu.c` is a start menu laid out like the Battlefront III PC launcher (LAUNCH, settings, controls, controller support), with settings (graphics, picture shape, controls) that starts the launcher. Its first lines show how to build it.
 
 ## Features
 
@@ -37,7 +37,7 @@ The launcher builds the game and starts it, and builds again by itself whenever 
 
 ## Credits
 
-- The release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y version
+- The start menu's layout (side bar, LAUNCH button, controller hints) and the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y version
   numbers follow **xbenjames**' Star Wars Battlefront III PC port: https://github.com/xbenjames/SWBF3-PC
   No code from it is used here.
 - The Dolphin emulator project: the documentation of the Wii hardware.

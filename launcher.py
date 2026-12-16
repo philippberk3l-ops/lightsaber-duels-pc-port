@@ -3,7 +3,8 @@ and keeps learning. When the game reaches code that wasn't translated yet, it sa
 (native_learned.txt) or the loaded code (native_modules) and closes; the launcher translates that too,
 builds, and starts the game again. A newer translator in the update folder is built in the same way.
 
-Put it next to the extracted disc (sys/main.dol) and double-click it, or:
+Put it next to the extracted disc (sys/main.dol) and double-click it (with the start menu beside it,
+TFU2Menu.exe or LightsaberDuelsMenu.exe, that opens instead), or:
   --play     build if needed, play, keep learning (the default)
   --build    only build
   --clean    build everything again from scratch
@@ -326,7 +327,14 @@ def play(args):
         return code
 
 
+MENUS = {"TFU2PC": "TFU2Menu.exe", "LightsaberDuelsPC": "LightsaberDuelsMenu.exe"}   # the start menu (menu.c)
+
+
 def main(argv):
+    menu = os.path.join(here(), MENUS.get(PREFIX, ""))
+    if not argv and getattr(sys, "frozen", False) and os.path.isfile(menu):
+        subprocess.Popen([menu], cwd=here())   # double-clicked: the start menu, which starts this again with --play
+        return 0
     os.system("")                              # ANSI on in the Windows console
     if os.name == "nt":
         os.system(f"title {PREFIX} launcher")

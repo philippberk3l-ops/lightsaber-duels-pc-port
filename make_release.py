@@ -3,9 +3,9 @@
   python tools/make_release.py <game folder> <out folder>
 
 <game folder> is the folder with the update folder (TFU2PC_update or LightsaberDuelsPC_update) in it.
-Needs PyInstaller (pip install pyinstaller), and Zig for Lightsaber Duels' start menu.
+Needs PyInstaller (pip install pyinstaller), and Zig for the start menu.
 Writes into <out folder>: the launcher exe (with the translator, VERSION.txt and, for TFU2, the font inside),
-the start menu for Lightsaber Duels, a zip with the exe(s) and the small files beside them, and SHA256SUMS.txt.
+the start menu (menu.c), a zip with the exe(s) and the small files beside them, and SHA256SUMS.txt.
 No game file is ever put in: only the files named below.
 """
 import hashlib
@@ -20,11 +20,13 @@ GAMES = {
     "TFU2PC": {"inside": ["TFU2PC_update/dol2c.py", "TFU2PC_update/VERSION.txt", "TFU2PC_font_western.bin", "TFU2PC_font_license.txt"],
                "beside": ["TFU2PC_update/README.txt", "TFU2PC_update/CHANGELOG.txt", "TFU2PC_update/VERSION.txt",
                           "TFU2PC_font_western.bin", "TFU2PC_font_license.txt"],
-               "launcher": "TFU2PC_update/tools/launcher.py", "zip": "TFU2-Wii-PC"},
+               "launcher": "TFU2PC_update/tools/launcher.py", "menu": "TFU2PC_update/tools/menu.c",
+               "menu_exe": "TFU2Menu.exe", "menu_flags": ["-DGAME_TFU2"], "zip": "TFU2-Wii-PC"},
     "LightsaberDuelsPC": {"inside": ["LightsaberDuelsPC_update/dol2c.py", "LightsaberDuelsPC_update/VERSION.txt"],
                           "beside": ["LightsaberDuelsPC_update/README.txt", "LightsaberDuelsPC_update/CHANGELOG.txt",
                                      "LightsaberDuelsPC_update/VERSION.txt"],
                           "launcher": "LightsaberDuelsPC_update/launcher.py", "menu": "LightsaberDuelsPC_update/menu.c",
+                          "menu_exe": "LightsaberDuelsMenu.exe", "menu_flags": [],
                           "zip": "Lightsaber-Duels-PC"},
 }
 
@@ -56,13 +58,13 @@ def main(game_dir, out):
                         "--workpath", os.path.join(tmp, "work"), "--specpath", tmp, src(g["launcher"])], check=True)
     exes = [prefix + ".exe"]
     if "menu" in g:
-        menu = os.path.join(out, "LightsaberDuelsMenu.exe")
+        menu = os.path.join(out, g["menu_exe"])
         subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-O2", "-municode", "-Wl,--subsystem,windows",
-                        src(g["menu"]), "-lgdi32", "-luser32", "-lshell32", "-ladvapi32", "-o", menu], check=True)
+                        *g["menu_flags"], src(g["menu"]), "-lgdi32", "-luser32", "-lshell32", "-ladvapi32", "-o", menu], check=True)
         for extra in (menu[:-4] + ".pdb",):
             if os.path.isfile(extra):
                 os.remove(extra)
-        exes.append("LightsaberDuelsMenu.exe")
+        exes.append(g["menu_exe"])
     zip_name = f"{g['zip']}-{version}.zip"
     with zipfile.ZipFile(os.path.join(out, zip_name), "w", zipfile.ZIP_DEFLATED) as z:
         for e in exes:

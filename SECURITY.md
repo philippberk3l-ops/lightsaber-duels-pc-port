@@ -14,7 +14,8 @@ Everything in the releases is built from the code in this repository, and you ca
 ## What they never do
 
 - No network: nothing connects to the internet, nothing is downloaded, no data is sent anywhere. (You can check:
-  there's no socket, HTTP or download call in `dol2c.py`, `launcher.py` or `menu.c`.)
+  there's no socket, HTTP or download call in `dol2c.py`, `launcher.py` or `menu.c`.) The menu's Releases button
+  only hands the project's GitHub address to your own browser.
 - No changes to Windows: no registry writes (the start menu only reads the processor's name), no services, no start-up entries, no administrator rights needed.
 - The game files themselves are never changed.
 - The only programs started are Zig (to compile), the game it built, and the launcher. The start menu also opens

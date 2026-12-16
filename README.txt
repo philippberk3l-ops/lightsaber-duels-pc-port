@@ -40,7 +40,7 @@ LightsaberDuelsPC_build (the translated code and the build), LightsaberDuelsNati
 native_*.txt (settings and reports; native_report.txt says what happened in the last run). The game files themselves
 are never changed.
 
-CREDITS: the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y
+CREDITS: the start menu's look (side bar, LAUNCH button, controller hints), the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y
 version numbers follow xbenjames' Star Wars Battlefront III PC port (github.com/xbenjames/SWBF3-PC); no code from it is
 used. Thanks also to the Dolphin emulator project (the Wii hardware notes), Zig and PyInstaller.
 
