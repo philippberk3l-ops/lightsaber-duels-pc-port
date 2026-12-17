@@ -3,8 +3,9 @@ and keeps learning. When the game reaches code that wasn't translated yet, it sa
 (native_learned.txt) or the loaded code (native_modules) and closes; the launcher translates that too,
 builds, and starts the game again. A newer translator in the update folder is built in the same way.
 
-Put it next to the extracted disc (sys/main.dol) and double-click it (with the start menu beside it,
-TFU2Menu.exe or LightsaberDuelsMenu.exe, that opens instead), or:
+In a release, the one exe you download (TFU2PC.exe, LightsaberDuelsPC.exe) is the window launcher (menu.c). It
+carries this launcher packed as <prefix>_launcher.exe, puts it in the update folder, and runs it when you press LAUNCH.
+From the source: put the update folder next to the extracted disc (sys/main.dol) and run this file, or:
   --play     build if needed, play, keep learning (the default)
   --build    only build
   --clean    build everything again from scratch
@@ -54,6 +55,7 @@ def find_base():
     """The folder with sys/main.dol: the launcher's own folder, a DATA folder beside it, or one above it.
     Which game: the update folder there, or else the released exe's own name."""
     mine = os.path.splitext(os.path.basename(sys.executable))[0].lower() if getattr(sys, "frozen", False) else ""
+    mine = mine[:-len("_launcher")] if mine.endswith("_launcher") else mine   # (as unpacked by the window exe)
     for d in (here(), os.path.join(here(), "DATA"), os.path.dirname(here()), os.path.dirname(os.path.dirname(here()))):
         if not os.path.isfile(os.path.join(d, "sys", "main.dol")):
             continue
@@ -327,14 +329,7 @@ def play(args):
         return code
 
 
-MENUS = {"TFU2PC": "TFU2Menu.exe", "LightsaberDuelsPC": "LightsaberDuelsMenu.exe"}   # the start menu (menu.c)
-
-
 def main(argv):
-    menu = os.path.join(here(), MENUS.get(PREFIX, ""))
-    if not argv and getattr(sys, "frozen", False) and os.path.isfile(menu):
-        subprocess.Popen([menu], cwd=here())   # double-clicked: the start menu, which starts this again with --play
-        return 0
     os.system("")                              # ANSI on in the Windows console
     if os.name == "nt":
         os.system(f"title {PREFIX} launcher")

@@ -1,11 +1,14 @@
 /* menu.c - the start menu for the native PC ports: TFU2 PC and Lightsaber Duels PC.
    A plain Windows program, laid out like the Battlefront III PC launcher by xbenjames (no code from it):
    a side bar with Play, Settings, Controls and Releases, a big LAUNCH button, and a controller hint bar.
-   It writes the game's settings files and starts the launcher beside it (<game>PC.exe --play).
+   In a release this IS the exe you download (TFU2PC.exe, LightsaberDuelsPC.exe): make_release.py appends the
+   builder (launcher.py packed with PyInstaller) to it. It puts that in the update folder as <prefix>_launcher.exe
+   and runs it with --play when you press LAUNCH. "<exe> --play" (the game uses it when it learned code) launches
+   without showing the window. It writes the game's settings files.
    Nothing goes to the internet: "Releases" only opens the project's GitHub page in your own browser.
    Build (make_release.py does it):
      zig cc -target x86_64-windows-gnu -O2 -municode -Wl,--subsystem,windows [-DGAME_TFU2] menu.c
-            -lgdi32 -luser32 -lshell32 -ladvapi32 -o <Game>Menu.exe
+            -lgdi32 -luser32 -lshell32 -ladvapi32 -o <prefix>.exe
    Your own pictures, if you like: menu_cover.png/.jpg (side bar) and menu_background.png/.jpg (behind the page),
    next to this program. None come with it: the port carries no game art. */
 #define WIN32_LEAN_AND_MEAN
@@ -22,7 +25,7 @@
 #define G_LOGO2 L"UNLEASHED II"
 #define G_SHORT L"TFU2 PC"
 #define G_TITLE L"TFU2 PC"
-#define G_LAUNCHER L"TFU2PC.exe"
+#define G_BUILDER L"TFU2PC_launcher.exe"
 #define G_NATIVE L"TFU2Native.exe"
 #define G_UPDATE L"TFU2PC_update"
 #define G_CLASS L"TFU2Menu"
@@ -35,7 +38,7 @@
 #define G_LOGO2 L"DUELS"
 #define G_SHORT L"LIGHTSABER DUELS PC"
 #define G_TITLE L"Lightsaber Duels PC"
-#define G_LAUNCHER L"LightsaberDuelsPC.exe"
+#define G_BUILDER L"LightsaberDuelsPC_launcher.exe"
 #define G_NATIVE L"LightsaberDuelsNative.exe"
 #define G_UPDATE L"LightsaberDuelsPC_update"
 #define G_CLASS L"LightsaberDuelsMenu"
@@ -523,13 +526,52 @@ static int game_running(void)
     return game != NULL;
 }
 
+/* The builder rides at the end of this exe: [builder bytes][8 bytes size][8 bytes "NATIVELA"].
+   It goes into the update folder, and again whenever this exe carries a different one. */
+static void unpack_builder(void)
+{
+    wchar_t me[1100], p[1200], q[1200];
+    if (!GetModuleFileNameW(NULL, me, 1100)) return;
+    FILE *f = _wfopen(me, L"rb");
+    if (!f) return;
+    unsigned long long size = 0;
+    char magic[8] = {0};
+    if (_fseeki64(f, -16, SEEK_END) || fread(&size, 8, 1, f) != 1 || fread(magic, 1, 8, f) != 8 || memcmp(magic, "NATIVELA", 8) ||
+        !size || size > (1ull << 30) || _fseeki64(f, -16 - (long long)size, SEEK_END)) { fclose(f); return; }
+    char *b = malloc((size_t)size);
+    if (!b || fread(b, 1, (size_t)size, f) != size) { free(b); fclose(f); return; }
+    fclose(f);
+    in_dir(p, 1200, G_UPDATE);
+    CreateDirectoryW(p, NULL);
+    in_dir(p, 1200, G_UPDATE L"\\" G_BUILDER);
+    int same = 0;
+    FILE *o = _wfopen(p, L"rb");
+    if (o) {                                              /* the same one already there: nothing to do */
+        char *c = malloc((size_t)size + 1);
+        same = c && fread(c, 1, (size_t)size + 1, o) == size && !memcmp(b, c, (size_t)size);
+        free(c);
+        fclose(o);
+    }
+    if (!same) {
+        _snwprintf(q, 1200, L"%ls.new", p); q[1199] = 0;
+        o = _wfopen(q, L"wb");
+        if (o) {
+            const int ok = fwrite(b, 1, (size_t)size, o) == size;
+            fclose(o);
+            if (!ok || !MoveFileExW(q, p, MOVEFILE_REPLACE_EXISTING)) DeleteFileW(q);   /* (in use: next time) */
+        }
+    }
+    free(b);
+}
+
 static void start(void)
 {
     if (game_running()) return;
     wchar_t exe[1200], cmd[1400], num[4];
-    in_own(exe, 1200, G_LAUNCHER);
+    unpack_builder();
+    in_dir(exe, 1200, G_UPDATE L"\\" G_BUILDER);
     if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(wnd, G_LAUNCHER L" is not in this folder. Put this menu next to it.", G_TITLE, MB_ICONWARNING);
+        MessageBoxW(wnd, L"The builder (" G_UPDATE L"\\" G_BUILDER L") is missing. Download the exe again from the Releases page.", G_TITLE, MB_ICONWARNING);
         return;
     }
     /* the game reads these two when it starts */
@@ -541,8 +583,8 @@ static void start(void)
     STARTUPINFOW si = {0};
     PROCESS_INFORMATION pi = {0};
     si.cb = sizeof si;
-    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, log_sel ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW, NULL, dir, &si, &pi)) {
-        MessageBoxW(wnd, L"Windows couldn't start " G_LAUNCHER L".", G_TITLE, MB_ICONWARNING);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, log_sel ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW, NULL, base, &si, &pi)) {
+        MessageBoxW(wnd, L"Windows couldn't start " G_BUILDER L".", G_TITLE, MB_ICONWARNING);
         return;
     }
     CloseHandle(pi.hThread);
@@ -1088,6 +1130,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
     load_controls();
     load_report();
     load_build();
+    unpack_builder();
+    if (args && wcsstr(args, L"--play")) { start(); return 0; }   /* the game learned code: build and play again */
     load_xinput();
     start_gdiplus();
     cover = load_picture(L"menu_cover.png", L"menu_cover.jpg");
@@ -1100,12 +1144,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
     wc.lpfnWndProc = proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    {
-        wchar_t me[1200];                                 /* the launcher's icon, if it has one */
-        in_own(me, 1200, G_LAUNCHER);
-        HICON ic = ExtractIconW(inst, me, 0);
-        wc.hIcon = (UINT_PTR)ic > 1 ? ic : NULL;
-    }
     wc.lpszClassName = G_CLASS;
     RegisterClassW(&wc);
     const DWORD style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;

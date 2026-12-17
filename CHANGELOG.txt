@@ -5,12 +5,14 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
 
 ## Next (not released yet)
 
-- A new start menu, laid out like the Battlefront III PC launcher: Play with a big LAUNCH button, Settings, Controls and
-  Releases (opens this project's GitHub page in your browser). Show log, full screen and everything unlocked are ticks under LAUNCH. It works
-  with a controller too: D-pad or left stick to move, A select, B back, LB/RB page, START launch.
-- Your own pictures: put menu_cover.png (side bar) or menu_background.png (behind the page) next to the menu. None come
+- One exe, like the Battlefront III PC launcher: LightsaberDuelsPC.exe now opens a launcher window. Play with a big LAUNCH
+  button, Settings, Controls and Releases (opens this project's GitHub page in your browser). Show log, full
+  screen and everything unlocked are ticks under LAUNCH. It works with a controller too: D-pad or left stick to move, A select, B back,
+  LB/RB page, START launch.
+- The builder (the launcher from 0.1.0) rides inside the exe. It is put in LightsaberDuelsPC_update\LightsaberDuelsPC_launcher.exe and runs
+  when you press LAUNCH. "LightsaberDuelsPC.exe --play" still builds and plays straight away (the game uses it after it learned code).
+- Your own pictures: put menu_cover.png (side bar) or menu_background.png (behind the page) next to the exe. None come
   with it, because the port carries no game art; without them it draws a starry sky with a planet.
-- Double-clicking LightsaberDuelsPC.exe now opens the start menu when it is in the same folder.
 
 ## 0.1.0
 

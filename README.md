@@ -27,7 +27,7 @@ python LightsaberDuelsPC_update\launcher.py
 
 The launcher builds the game and starts it, and builds again by itself whenever the game learns new code. `--build` only builds, and `--clean` builds everything again from scratch.
 
-`menu.c` is a start menu laid out like the Battlefront III PC launcher (LAUNCH, settings, controls, controller support), with settings (graphics, picture shape, controls) that starts the launcher. Its first lines show how to build it.
+`menu.c` is the launcher window (the release's one exe, with the packed `launcher.py` appended to it), laid out like the Battlefront III PC launcher (LAUNCH, settings, controls, controller support), with settings (graphics, picture shape, controls) that starts the launcher. Its first lines show how to build it.
 
 ## Features
 
@@ -37,7 +37,7 @@ The launcher builds the game and starts it, and builds again by itself whenever 
 
 ## Credits
 
-- The start menu's layout (side bar, LAUNCH button, controller hints) and the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y version
+- The launcher window's layout (side bar, LAUNCH button, controller hints) and the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y version
   numbers follow **xbenjames**' Star Wars Battlefront III PC port: https://github.com/xbenjames/SWBF3-PC
   No code from it is used here.
 - The Dolphin emulator project: the documentation of the Wii hardware.
@@ -47,6 +47,6 @@ The launcher builds the game and starts it, and builds again by itself whenever 
 
 This is an unofficial fan project. It is not affiliated with, endorsed by or sponsored by Lucasfilm, LucasArts, Disney, Nintendo or any other rights holder. Star Wars, The Clone Wars and all related names and marks belong to their owners. Wii is a trademark of Nintendo.
 
-This repository holds only original source code: the translator, the runtime it writes, the launcher and the start menu. It contains no game code, no game data and no assets from the game, and it gives no way to get them. To use it, you must own the game and extract it from your own disc yourself. Do not ask for game files, and do not share them in this repository's issues or pull requests.
+This repository holds only original source code: the translator, the runtime it writes, the launcher window and the builder. It contains no game code, no game data and no assets from the game, and it gives no way to get them. To use it, you must own the game and extract it from your own disc yourself. Do not ask for game files, and do not share them in this repository's issues or pull requests.
 
 The port is provided as it is, with no warranty of any kind.
