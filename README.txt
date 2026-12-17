@@ -5,11 +5,11 @@ This is an unofficial fan project. No game files are included, and none will eve
 HOW TO INSTALL: you only need LightsaberDuelsPC.exe and your own copy of the game.
 
 1. Download LightsaberDuelsPC.exe from github.com/philippberk3l-ops/lightsaber-duels-pc-port/releases (the latest
-   release). LightsaberDuelsMenu.exe, the start menu with the settings, is there too if you want it.
+   release).
 2. Extract your own disc with Dolphin: right-click the game > Properties > Filesystem > right-click the disc >
    Extract Entire Disc. You get a folder with sys\main.dol and files\ in it.
-3. Put LightsaberDuelsPC.exe (and LightsaberDuelsMenu.exe) in that folder, or next to it if the folder is called DATA.
-   Double-click LightsaberDuelsMenu.exe for the start menu, or LightsaberDuelsPC.exe to start straight away.
+3. Put LightsaberDuelsPC.exe in that folder, or next to it if the folder is called DATA, and double-click it. The
+   launcher window opens: press LAUNCH (or START on a controller).
 4. The first time, it needs the Zig C compiler. Install it once with:  winget install zig.zig
    Then the game's code is translated into PC code and LightsaberDuelsNative.exe is built. That takes several minutes
    the first time; afterwards it starts in seconds.
@@ -40,12 +40,12 @@ LightsaberDuelsPC_build (the translated code and the build), LightsaberDuelsNati
 native_*.txt (settings and reports; native_report.txt says what happened in the last run). The game files themselves
 are never changed.
 
-CREDITS: the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y
+CREDITS: the launcher window's look (side bar, LAUNCH button, controller hints), the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y
 version numbers follow xbenjames' Star Wars Battlefront III PC port (github.com/xbenjames/SWBF3-PC); no code from it is
 used. Thanks also to the Dolphin emulator project (the Wii hardware notes), Zig and PyInstaller.
 
 LEGAL: not affiliated with, endorsed by or sponsored by Lucasfilm, LucasArts, Disney, Nintendo or any other rights
 holder. Star Wars, The Clone Wars and all related names and marks belong to their owners. Wii is a trademark of
-Nintendo. This release holds only original code (the launcher, the translator and the start menu). It contains no game
+Nintendo. This release holds only original code (the launcher window, the builder and the translator). It contains no game
 code, game data or assets. Provided as it is, with no warranty.
 Source code: github.com/philippberk3l-ops/lightsaber-duels-pc-port
