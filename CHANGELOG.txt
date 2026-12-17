@@ -3,7 +3,7 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
-## Next (not released yet)
+## 0.1.1
 
 - One exe, like the Battlefront III PC launcher: LightsaberDuelsPC.exe now opens a launcher window. Play with a big LAUNCH
   button, Settings, Controls and Releases (opens this project's GitHub page in your browser). Show log, full
