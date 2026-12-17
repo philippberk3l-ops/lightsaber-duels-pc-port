@@ -526,42 +526,67 @@ static int game_running(void)
     return game != NULL;
 }
 
-/* The builder rides at the end of this exe: [builder bytes][8 bytes size][8 bytes "NATIVELA"].
-   It goes into the update folder, and again whenever this exe carries a different one. */
+/* What rides at the end of this exe, last first: [zig.zip][size]["NATIVEZG"][builder][size]["NATIVELA"].
+   Each block ends in its 8-byte size and an 8-byte name. */
+static int block_at(FILE *f, long long end, const char *magic, long long *start, unsigned long long *size)
+{
+    char m[8] = {0};
+    if (end < 16 || _fseeki64(f, end - 16, SEEK_SET) || fread(size, 8, 1, f) != 1 || fread(m, 1, 8, f) != 8 || memcmp(m, magic, 8) ||
+        !*size || (long long)*size > end - 16) return 0;
+    *start = end - 16 - (long long)*size;
+    return 1;
+}
+
+/* copies a block into a file, through name.new, so a half-written file never counts */
+static void block_out(FILE *f, long long start, unsigned long long size, const wchar_t *p)
+{
+    wchar_t q[1200];
+    static char buf[1 << 16];
+    _snwprintf(q, 1200, L"%ls.new", p); q[1199] = 0;
+    FILE *o = _wfopen(q, L"wb");
+    if (!o) return;
+    int ok = !_fseeki64(f, start, SEEK_SET);
+    for (unsigned long long left = size; ok && left; ) {
+        const size_t n = left < sizeof buf ? (size_t)left : sizeof buf;
+        ok = fread(buf, 1, n, f) == n && fwrite(buf, 1, n, o) == n;
+        left -= n;
+    }
+    fclose(o);
+    if (!ok || !MoveFileExW(q, p, MOVEFILE_REPLACE_EXISTING)) DeleteFileW(q);   /* (in use: next time) */
+}
+
+/* The builder goes into the update folder, and again whenever this exe carries a different one.
+   Zig goes there as zig.zip until it is unpacked (the builder does that: update\zig). */
 static void unpack_builder(void)
 {
-    wchar_t me[1100], p[1200], q[1200];
+    wchar_t me[1100], p[1200];
     if (!GetModuleFileNameW(NULL, me, 1100)) return;
     FILE *f = _wfopen(me, L"rb");
     if (!f) return;
-    unsigned long long size = 0;
-    char magic[8] = {0};
-    if (_fseeki64(f, -16, SEEK_END) || fread(&size, 8, 1, f) != 1 || fread(magic, 1, 8, f) != 8 || memcmp(magic, "NATIVELA", 8) ||
-        !size || size > (1ull << 30) || _fseeki64(f, -16 - (long long)size, SEEK_END)) { fclose(f); return; }
-    char *b = malloc((size_t)size);
-    if (!b || fread(b, 1, (size_t)size, f) != size) { free(b); fclose(f); return; }
-    fclose(f);
+    long long bs, zs, end;
+    unsigned long long bn, zn;
+    if (_fseeki64(f, 0, SEEK_END) || (end = _ftelli64(f)) <= 0 || !block_at(f, end, "NATIVELA", &bs, &bn) || bn > (1ull << 30)) { fclose(f); return; }
     in_dir(p, 1200, G_UPDATE);
     CreateDirectoryW(p, NULL);
     in_dir(p, 1200, G_UPDATE L"\\" G_BUILDER);
     int same = 0;
     FILE *o = _wfopen(p, L"rb");
     if (o) {                                              /* the same one already there: nothing to do */
-        char *c = malloc((size_t)size + 1);
-        same = c && fread(c, 1, (size_t)size + 1, o) == size && !memcmp(b, c, (size_t)size);
-        free(c);
+        char *a = malloc((size_t)bn), *c = malloc((size_t)bn + 1);
+        same = a && c && !_fseeki64(f, bs, SEEK_SET) && fread(a, 1, (size_t)bn, f) == bn && fread(c, 1, (size_t)bn + 1, o) == bn && !memcmp(a, c, (size_t)bn);
+        free(a); free(c);
         fclose(o);
     }
-    if (!same) {
-        _snwprintf(q, 1200, L"%ls.new", p); q[1199] = 0;
-        o = _wfopen(q, L"wb");
-        if (o) {
-            const int ok = fwrite(b, 1, (size_t)size, o) == size;
-            fclose(o);
-            if (!ok || !MoveFileExW(q, p, MOVEFILE_REPLACE_EXISTING)) DeleteFileW(q);   /* (in use: next time) */
-        }
+    if (!same) block_out(f, bs, bn, p);
+    if (block_at(f, bs, "NATIVEZG", &zs, &zn)) {
+        wchar_t z[1200];
+        in_dir(z, 1200, G_UPDATE L"\\zig\\zig.exe");
+        in_dir(p, 1200, G_UPDATE L"\\zig.zip");
+        WIN32_FILE_ATTRIBUTE_DATA a;
+        const int have_zip = GetFileAttributesExW(p, GetFileExInfoStandard, &a) && ((unsigned long long)a.nFileSizeHigh << 32 | a.nFileSizeLow) == zn;
+        if (GetFileAttributesW(z) == INVALID_FILE_ATTRIBUTES && !have_zip) block_out(f, zs, zn, p);
     }
-    free(b);
+    fclose(f);
 }
 
 static void start(void)

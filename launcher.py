@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile, lzma
 import argparse, bisect, collections, marshal, re, struct, types   # (for the translator, which is loaded from its file)
 
 GAMES = (   # (folder prefix, game exe, name)
@@ -147,6 +148,20 @@ def what_it_knows():
 
 
 def find_zig():
+    """The Zig compiler: the one the exe carries (unpacked into the update folder once), or an installed one."""
+    mine = J(PREFIX + "_update", "zig", "zig.exe")
+    packed = J(PREFIX + "_update", "zig.zip")
+    if os.path.isfile(packed):
+        say("Unpacking the Zig compiler that came with the exe (once, about a minute)...")
+        tmp = J(PREFIX + "_update", "zig.unpacking")
+        shutil.rmtree(tmp, ignore_errors=True)
+        with zipfile.ZipFile(packed) as z:
+            z.extractall(tmp)
+        shutil.rmtree(J(PREFIX + "_update", "zig"), ignore_errors=True)
+        os.replace(tmp, J(PREFIX + "_update", "zig"))
+        os.remove(packed)
+    if os.path.isfile(mine):
+        return mine
     z = shutil.which("zig")
     if z:
         return z
@@ -154,7 +169,8 @@ def find_zig():
         for dirpath, _, files in os.walk(os.path.join(root, "Microsoft", "WinGet", "Packages")) if root else ():
             if "zig.exe" in files:
                 return os.path.join(dirpath, "zig.exe")
-    sys.exit("Building needs the Zig compiler (free). Install it with:  winget install zig.zig  then run this again.")
+    sys.exit("Building needs the Zig compiler. The release exe brings it along: start the exe again, or install it\n"
+             "yourself with:  winget install zig.zig  then run this again.")
 
 
 def load_state():

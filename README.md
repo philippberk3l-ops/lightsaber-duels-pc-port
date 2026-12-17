@@ -14,7 +14,7 @@ When the game reaches code that wasn't translated yet, the program saves the add
 
 - Your own copy of the game, extracted with Dolphin: right-click the game, then Properties > Filesystem > right-click the disc > Extract Entire Disc. The folder must contain `sys\main.dol`.
 - Python 3.12 or newer.
-- Zig, for the C compiler: `winget install zig.zig`
+- Zig, for the C compiler: `winget install zig.zig` (the release exe carries its own; this is for building from the source)
 - A PC with an x86-64-v3 processor (AVX2 and FMA).
 
 ## Building and playing
@@ -41,7 +41,7 @@ The launcher builds the game and starts it, and builds again by itself whenever 
   numbers follow **xbenjames**' Star Wars Battlefront III PC port: https://github.com/xbenjames/SWBF3-PC
   No code from it is used here.
 - The Dolphin emulator project: the documentation of the Wii hardware.
-- Zig (the C compiler that builds the game on your PC) and PyInstaller (which packs the launcher into an exe).
+- Zig (the C compiler that builds the game on your PC; the release exe carries it, MIT licence) and PyInstaller (which packs the launcher into an exe).
 
 ## Legal
 
