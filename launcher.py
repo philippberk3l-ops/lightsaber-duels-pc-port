@@ -169,8 +169,8 @@ def find_zig():
         for dirpath, _, files in os.walk(os.path.join(root, "Microsoft", "WinGet", "Packages")) if root else ():
             if "zig.exe" in files:
                 return os.path.join(dirpath, "zig.exe")
-    sys.exit("Building needs the Zig compiler. The release exe brings it along: start the exe again, or install it\n"
-             "yourself with:  winget install zig.zig  then run this again.")
+    sys.exit("Building needs the Zig compiler. The release exe brings it along: start the exe again.\n"
+             "From the source: put Zig (ziglang.org) on the PATH and run this again.")
 
 
 def load_state():
@@ -346,6 +346,8 @@ def play(args):
 
 
 def main(argv):
+    if sys.stdout:                             # a folder name the output can't spell must not stop the build
+        sys.stdout.reconfigure(errors="replace")
     os.system("")                              # ANSI on in the Windows console
     if os.name == "nt":
         os.system(f"title {PREFIX} launcher")
