@@ -48,3 +48,6 @@ zig/
 zig.zip
 zig.unpacking/
 *.new
+
+# the upscaler for hdpack.py (downloaded, not ours)
+realesrgan/

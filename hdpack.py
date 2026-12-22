@@ -15,7 +15,8 @@ from your copy of the game and must not be shared or committed.
 
 Upscaler: Real-ESRGAN (realesrgan-ncnn-vulkan.exe, uses the graphics card) when given with
 --upscaler or found in tools\\realesrgan next to this script; otherwise Lanczos with a light
-sharpening, which is quick but only smooths.
+sharpening, which is quick but only smooths. Small see-through pictures (32 pixels or less:
+buttons, menu gradients) always get the second, because Real-ESRGAN changes their shape.
 
 Left out: video frames (large 8-bit grey pictures: the Bink Y/U/V planes) and pictures
 under 8 pixels. Pictures you made yourself (a .bmp of the same name that this script
@@ -163,14 +164,17 @@ def make(pack, todo, made, exe, model):
         rgb = Image.fromarray(padded(a[:, :, :3], pad, wrap=not has_alpha))
         al = Image.fromarray(padded(alpha, pad, wrap=False)).convert("RGB") if has_alpha else None
         jobs.append((name, im.width, im.height, s, pad, has_alpha, rgb, al))
-    if exe:
+    # Small see-through pictures are buttons, menu corners and soft gradients. Real-ESRGAN guesses there: it made
+    # an O of the C button and hard bands of the gradients. Those stay with Lanczos.
+    ai = [bool(exe) and not (j[5] and min(j[1], j[2]) <= 32) for j in jobs]
+    big = {}
+    if any(ai):
         with tempfile.TemporaryDirectory(prefix="hdpack_") as work:
-            items = [(f"c{i}", j[6], j[3]) for i, j in enumerate(jobs)]
-            items += [(f"a{i}", j[7], j[3]) for i, j in enumerate(jobs) if j[5]]
+            items = [(f"c{i}", j[6], j[3]) for i, j in enumerate(jobs) if ai[i]]
+            items += [(f"a{i}", j[7], j[3]) for i, j in enumerate(jobs) if ai[i] and j[5]]
             big = run_esrgan(exe, model, items, work)
-    else:
-        big = {}
-        for i, j in enumerate(jobs):
+    for i, j in enumerate(jobs):
+        if not ai[i]:
             big[f"c{i}"] = lanczos(j[6], j[3])
             if j[5]:
                 big[f"a{i}"] = j[7].resize((j[7].width * j[3], j[7].height * j[3]), Image.LANCZOS)
@@ -180,6 +184,11 @@ def make(pack, todo, made, exe, model):
             rgb = np.asarray(big[f"c{i}"])[p:p + h * s, p:p + w * s]
             if has_alpha:
                 al = np.asarray(big[f"a{i}"].convert("L"))[p:p + h * s, p:p + w * s]
+                was = np.asarray(jobs[i][7].convert("L"))[pad:pad + h, pad:pad + w].astype(float)
+                if np.abs(al.reshape(h, s, w, s).mean((1, 3)) - was).mean() > 4:
+                    # soft little shapes come out thinner than the game's: smooth is better there
+                    soft = jobs[i][7].resize((jobs[i][7].width * s, jobs[i][7].height * s), Image.LANCZOS)
+                    al = np.asarray(soft.convert("L"))[p:p + h * s, p:p + w * s]
             else:
                 al = np.full(rgb.shape[:2], 255, np.uint8)
             save_bmp(os.path.join(pack, name), np.dstack([rgb, al]))
