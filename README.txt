@@ -10,7 +10,7 @@ HOW TO INSTALL: you only need LightsaberDuelsPC.exe and your own copy of the gam
    Extract Entire Disc. You get a folder with sys\main.dol and files\ in it.
 3. Put LightsaberDuelsPC.exe in that folder, or next to it if the folder is called DATA, and double-click it. The
    launcher window opens: press LAUNCH (or START on a controller).
-4. Nothing else to install: the exe brings its own C compiler (Zig) and unpacks it the first time.
+4. Nothing else to install.
    Then the game's code is translated into PC code and LightsaberDuelsNative.exe is built. That takes several minutes
    the first time; afterwards it starts in seconds.
 

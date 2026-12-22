@@ -14,7 +14,6 @@ When the game reaches code that wasn't translated yet, the program saves the add
 
 - Your own copy of the game, extracted with Dolphin: right-click the game, then Properties > Filesystem > right-click the disc > Extract Entire Disc. The folder must contain `sys\main.dol`.
 - Python 3.12 or newer.
-- Zig, for the C compiler: `winget install zig.zig` (the release exe carries its own; this is for building from the source)
 - A PC with an x86-64-v3 processor (AVX2 and FMA).
 
 ## Building and playing
