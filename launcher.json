@@ -1,0 +1,48 @@
+{
+  "about": "How a launcher or front end sets this port up and starts it. Paths are relative to the game folder.",
+  "game": "Star Wars: The Clone Wars – Lightsaber Duels",
+  "program": "LightsaberDuelsPC.exe",
+  "gameCopy": {
+    "kind": "extracted disc folder",
+    "region": "Europe",
+    "serial": "RLFP64",
+    "how": "Extract the player's own disc (in Dolphin: Extract Entire Disc) and put LightsaberDuelsPC.exe in the folder that has sys/main.dol and files/ in it.",
+    "looksFor": "sys/main.dol"
+  },
+  "bios": [],
+  "setup": {
+    "command": null,
+    "does": "There is no separate build command in the release yet. The first start builds LightsaberDuelsNative.exe from the player's own disc, which takes several minutes; nothing is downloaded or has to be installed.",
+    "fromSource": [
+      "python",
+      "LightsaberDuelsPC_update/launcher.py",
+      "--build"
+    ]
+  },
+  "start": {
+    "command": [
+      "LightsaberDuelsPC.exe",
+      "--play"
+    ],
+    "workingDirectory": "the game folder",
+    "exitsBeforeTheGame": true,
+    "note": "Builds first if needed. When the game reaches code that was not translated yet, it closes, the port builds that in and starts the game again by itself."
+  },
+  "saves": {
+    "folder": "LightsaberDuelsPC_saves",
+    "movable": false,
+    "note": "Next to the program. Updating only replaces LightsaberDuelsPC.exe, so saves stay."
+  },
+  "settings": [
+    "native_*.txt"
+  ],
+  "updates": {
+    "selfUpdating": false,
+    "network": false
+  },
+  "needs": {
+    "os": "Windows, 64-bit",
+    "processor": "x86-64-v3 (AVX2 and FMA)",
+    "graphics": "Direct3D 11"
+  }
+}

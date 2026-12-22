@@ -20,5 +20,11 @@
       "link": "https://github.com/philippberk3l-ops"
     }
   ],
+  "launchers": [
+    {
+      "path": "launcher.json",
+      "in": "repo"
+    }
+  ],
   "notes": "Work in progress: not every part of the game has been played through yet."
 }
