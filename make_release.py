@@ -39,6 +39,17 @@ def sha256(path):
     return h.hexdigest()
 
 
+def zig_folder():
+    """The installed Zig (winget install zig.zig): its folder, with zig.exe, lib and LICENSE."""
+    z = shutil.which("zig")
+    if z and os.path.isdir(os.path.join(os.path.dirname(os.path.realpath(z)), "lib")):
+        return os.path.dirname(os.path.realpath(z))
+    for dirpath, _, files in os.walk(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Packages")):
+        if "zig.exe" in files and os.path.isdir(os.path.join(dirpath, "lib")):
+            return dirpath
+    sys.exit("Zig not found: install it with  winget install zig.zig")
+
+
 def main(game_dir, out):
     prefix = next((p for p in GAMES if os.path.isdir(os.path.join(game_dir, p + "_update"))), None)
     if not prefix:
@@ -65,8 +76,21 @@ def main(game_dir, out):
             os.remove(exe[:-4] + ".pdb")
         with open(os.path.join(tmp, prefix + "_launcher.exe"), "rb") as f:
             builder = f.read()
+        # Zig (MIT licence), so players need nothing else: [window][zig.zip][size]["NATIVEZG"][builder][size]["NATIVELA"]
+        zig_zip = os.path.join(tmp, "zig.zip")
+        zig_dir = zig_folder()
+        with zipfile.ZipFile(zig_zip, "w", zipfile.ZIP_LZMA) as z:
+            for root, dirs, files in os.walk(zig_dir):
+                dirs[:] = [d for d in dirs if not (root == zig_dir and d == "doc")]   # (the manual isn't needed)
+                for name in files:
+                    full = os.path.join(root, name)
+                    z.write(full, os.path.relpath(full, zig_dir))
+        with open(zig_zip, "rb") as f:
+            zig = f.read()
         with open(exe, "ab") as f:
+            f.write(zig + len(zig).to_bytes(8, "little") + b"NATIVEZG")
             f.write(builder + len(builder).to_bytes(8, "little") + b"NATIVELA")
+        shutil.copyfile(os.path.join(zig_dir, "LICENSE"), os.path.join(out, "ZIG_LICENSE.txt"))
     exes = [prefix + ".exe"]
     zip_name = f"{g['zip']}-{version}.zip"
     with zipfile.ZipFile(os.path.join(out, zip_name), "w", zipfile.ZIP_DEFLATED) as z:
@@ -74,6 +98,7 @@ def main(game_dir, out):
             z.write(os.path.join(out, e), e)
         for rel in g["beside"]:
             z.write(src(rel), os.path.basename(rel))
+        z.write(os.path.join(out, "ZIG_LICENSE.txt"), "ZIG_LICENSE.txt")
     with open(os.path.join(out, "SHA256SUMS.txt"), "w", encoding="ascii", newline="\n") as f:
         for name in exes + [zip_name]:
             f.write(f"{sha256(os.path.join(out, name))}  {name}\n")

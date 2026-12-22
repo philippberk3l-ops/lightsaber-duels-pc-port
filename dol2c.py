@@ -3595,7 +3595,13 @@ static void gx_pack_find(GxTex *t, uint32_t size)
             return;
         }
     }
-    if (gx_pack_n >= GX_PACK_MAX * 3 / 4) return;         /* table nearly full: leave the rest alone */
+    if (gx_pack_n >= GX_PACK_MAX * 3 / 4) {              /* table nearly full (a video makes a new entry every frame): */
+        static unsigned fresh;                            /* start it afresh; the pictures themselves stay cached */
+        memset(gx_pack, 0, sizeof *gx_pack * GX_PACK_MAX);
+        gx_pack_n = 0;
+        if (!fresh++) { printf("Texture table full (videos): started afresh\n"); fflush(stdout); }
+        slot = (uint32_t)(((uintptr_t)t->data >> 5) ^ (uint32_t)t->fmt * 977u ^ (uint32_t)t->w * 131u ^ (uint32_t)t->h) % GX_PACK_MAX;
+    }
     uint64_t h = gx_fnv(t->data, size, 0xCBF29CE484222325ull);
     if (t->fmt >= 8 && t->fmt <= 10) {                   /* colour-table textures: the table is part of the look */
         uint32_t pn = (t->fmt == 8 ? 16 : 256) * 2;
@@ -3614,8 +3620,29 @@ static void gx_pack_find(GxTex *t, uint32_t size)
     t->blade = e->blade;
     gx_pack_n++;
     snprintf(path, sizeof path, "%s/%s", gx_pack_dir, name);
-    int rw, rh;
-    uint32_t *img = gx_bmp_load(path, &rw, &rh);
+    /* The game makes the same picture again for each screen (a new place in memory), and a video a new one
+       every frame: the pictures that are there are read once per fingerprint and kept, also when the
+       table starts afresh (an HD pack would otherwise be read again, and kept again, after each video). */
+    typedef struct { uint64_t h; int fmt, w, h2, rw, rh; uint32_t *img; } PackPic;
+    static PackPic *seen;
+    static int nseen, cap;
+    int si = -1;
+    for (int i = 0; i < nseen; i++)
+        if (seen[i].h == h && seen[i].fmt == t->fmt && seen[i].w == t->w && seen[i].h2 == t->h) { si = i; break; }
+    if (si < 0) {
+        PackPic q = {h, t->fmt, t->w, t->h, 0, 0, NULL};
+        q.img = gx_bmp_load(path, &q.rw, &q.rh);
+        if (q.img) {
+            if (nseen == cap) {
+                PackPic *g = realloc(seen, sizeof *seen * (size_t)(cap ? cap * 2 : 256));
+                if (g) { seen = g; cap = cap ? cap * 2 : 256; }
+            }
+            if (nseen < cap) { seen[si = nseen++] = q; printf("Texture pack: %s used\n", name); fflush(stdout); }
+            else free(q.img);
+        }
+    }
+    int rw = si >= 0 ? seen[si].rw : 0, rh = si >= 0 ? seen[si].rh : 0;
+    uint32_t *img = si >= 0 ? seen[si].img : NULL;
     if (img) { e->rep = img; e->rw = rw; e->rh = rh; t->rep = img; t->rw = rw; t->rh = rh; gx_pack_used++; }
     else {                                                /* one of the Wii's pictures? (your own picture of it wins) */
         if (t->w == 128 && t->h == 128 && t->fmt == 6)
@@ -5894,10 +5921,41 @@ static uint32_t cp_read16(uint32_t off)
     return (off & 2) ? last >> 16 : last & 0xFFFFu;
 }
 
+/* Games empty the ring by setting its count to 0 and the reading place to the writing place (after the start,
+   and to give up a picture). The real chip has read the few commands before that long ago; this one runs on a
+   thread that may not have woken up yet. Then the game's basic settings were lost: a black picture for the
+   whole run, in about one start of four. So first it reads what it was allowed to read. */
+static uint32_t cp_live, cp_live_base, cp_live_end;      /* the settings when reading was last switched on (0: nothing owed) */
+static unsigned cp_owed_n;
+static unsigned long long cp_owed_bytes;
+static void cp_finish(void)                               /* (the chip is held) */
+{
+    const uint32_t c = cp_live;
+    cp_live = 0;
+    if (!(c & 1) || cp_dist < 32) return;
+    uint32_t at = cp_rptr, left = cp_dist & ~31u;
+    cp_owed_n++;
+    while (left && !((c & 2) && at == cp_bp) && gx_mem_ok(at)) {
+        gx_feed(mem_ptr(at | 0x80000000u), 32);
+        at = at == cp_live_end ? cp_live_base : at + 32;
+        left -= 32; cp_owed_bytes += 32; cp_blocks++;
+    }
+    cp_rptr = at; cp_dist = left;
+    if (!left) gx_len = 0;                                /* half a command at the end: the rest never comes */
+}
+
 static void cp_write16(uint32_t off, uint32_t val)
 {
     val &= 0xFFFFu;
-    if (off == 2) { chip_quiet(); cp_ctrl = (uint16_t)val; cp_run(); chip_free(); return; }
+    if (off == 2) {
+        chip_quiet();
+        cp_ctrl = (uint16_t)val;
+        if (val & 1) { cp_live = val; cp_live_base = cp_base; cp_live_end = cp_end; }
+        cp_run();
+        chip_free();
+        return;
+    }
+    if (off == 0x30 && !(val & 0xFFE0u) && chip_on && !(cp_ctrl & 1)) { chip_quiet(); cp_finish(); chip_free(); }
     uint32_t *v = off >= 0x20 ? cp_var(off) : NULL;
     if (!v) return;
     chip_quiet();
@@ -12713,6 +12771,7 @@ static void rt_stop(const char *fmt, ...)
             gx_fifo_bytes, gx_draws, gx_dlists, gx_done, gx_tokens, gx_frames,
             gx_unknown || gx_lost ? " - some bytes not understood" : "",
             cp_blocks, cp_dist, cp_bp_hits, cp_ctrl, cp_status(), cp_base, cp_end, cp_rptr, cp_wptr, pi_fifo_wptr);
+    if (cp_owed_n) out("          ring emptied by the game %u times with commands still unread: read them first (%llu bytes)\n", cp_owed_n, cp_owed_bytes);
     if (gx_fifo_bytes) {
         static const char *tf[16] = {"I4", "I8", "IA4", "IA8", "RGB565", "RGB5A3", "RGBA8", "?7", "C4", "C8", "C14X2", "?11", "?12", "?13", "CMPR", "?15"};
         double lit; unsigned ncol;

@@ -10,7 +10,7 @@ HOW TO INSTALL: you only need LightsaberDuelsPC.exe and your own copy of the gam
    Extract Entire Disc. You get a folder with sys\main.dol and files\ in it.
 3. Put LightsaberDuelsPC.exe in that folder, or next to it if the folder is called DATA, and double-click it. The
    launcher window opens: press LAUNCH (or START on a controller).
-4. The first time, it needs the Zig C compiler. Install it once with:  winget install zig.zig
+4. Nothing else to install: the exe brings its own C compiler (Zig) and unpacks it the first time.
    Then the game's code is translated into PC code and LightsaberDuelsNative.exe is built. That takes several minutes
    the first time; afterwards it starts in seconds.
 
@@ -42,7 +42,7 @@ are never changed.
 
 CREDITS: the launcher window's look (side bar, LAUNCH button, controller hints), the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y
 version numbers follow xbenjames' Star Wars Battlefront III PC port (github.com/xbenjames/SWBF3-PC); no code from it is
-used. Thanks also to the Dolphin emulator project (the Wii hardware notes), Zig and PyInstaller.
+used. Thanks also to the Dolphin emulator project (the Wii hardware notes), Zig (the C compiler the exe carries, MIT licence: ZIG_LICENSE.txt) and PyInstaller.
 
 LEGAL: not affiliated with, endorsed by or sponsored by Lucasfilm, LucasArts, Disney, Nintendo or any other rights
 holder. Star Wars, The Clone Wars and all related names and marks belong to their owners. Wii is a trademark of

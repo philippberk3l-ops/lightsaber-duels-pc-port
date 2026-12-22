@@ -14,7 +14,7 @@ When the game reaches code that wasn't translated yet, the program saves the add
 
 - Your own copy of the game, extracted with Dolphin: right-click the game, then Properties > Filesystem > right-click the disc > Extract Entire Disc. The folder must contain `sys\main.dol`.
 - Python 3.12 or newer.
-- Zig, for the C compiler: `winget install zig.zig`
+- Zig, for the C compiler: `winget install zig.zig` (the release exe carries its own; this is for building from the source)
 - A PC with an x86-64-v3 processor (AVX2 and FMA).
 
 ## Building and playing
@@ -35,13 +35,26 @@ The launcher builds the game and starts it, and builds again by itself whenever 
 - Saber locks, Force powers and strikes on buttons or on the right stick, without motion controls.
 - Full screen, 4:3 or 16:9, smooth picture and a choice of processor or graphics chip for drawing.
 
+## HD texture pack
+
+`hdpack.py` makes an HD texture pack from your own copy of the game, on your own PC:
+
+1. Make the folder `LightsaberDuelsPC_textures\dump` next to the game and play. Every picture the game shows is saved there once.
+2. Run `python hdpack.py <the game's folder>`. It upscales the dumped pictures 4x (at most 1024 pixels a side) and puts them
+   into `LightsaberDuelsPC_textures`, where the game shows them instead of its own. Video frames are left out, and so are pictures you
+   made yourself. Run it again after playing more: only new pictures are made.
+3. `python hdpack.py <the game's folder> --remove` takes out only the pictures it made.
+
+It uses Real-ESRGAN (`realesrgan-ncnn-vulkan`, on the graphics card) when it finds it, and otherwise Lanczos with a light
+sharpening. The pack is made from the game's data: keep it to yourself, and don't share it or add it to this repository.
+
 ## Credits
 
 - The launcher window's layout (side bar, LAUNCH button, controller hints) and the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y version
   numbers follow **xbenjames**' Star Wars Battlefront III PC port: https://github.com/xbenjames/SWBF3-PC
   No code from it is used here.
 - The Dolphin emulator project: the documentation of the Wii hardware.
-- Zig (the C compiler that builds the game on your PC) and PyInstaller (which packs the launcher into an exe).
+- Zig (the C compiler that builds the game on your PC; the release exe carries it, MIT licence) and PyInstaller (which packs the launcher into an exe).
 
 ## Legal
 

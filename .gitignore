@@ -42,3 +42,9 @@ native_*.bin
 
 # the game writes this next to the translator
 *.seen
+
+# Zig, unpacked from the release exe
+zig/
+zig.zip
+zig.unpacking/
+*.new
