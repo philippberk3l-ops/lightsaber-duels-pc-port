@@ -1,0 +1,24 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Star Wars: The Clone Wars – Lightsaber Duels",
+  "wikidata": "Q54847",
+  "system": "Wii",
+  "type": "recomp",
+  "original": {
+    "region": "Europe",
+    "serial": "RLFP64"
+  },
+  "project": "Lightsaber Duels PC",
+  "status": "released",
+  "targets": [
+    "Windows"
+  ],
+  "approach": "Static recompilation to C, built on the player's PC from their own disc",
+  "maintainers": [
+    {
+      "name": "philippberk3l-ops",
+      "link": "https://github.com/philippberk3l-ops"
+    }
+  ],
+  "notes": "Work in progress: not every part of the game has been played through yet."
+}
