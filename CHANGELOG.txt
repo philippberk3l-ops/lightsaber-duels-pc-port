@@ -3,10 +3,19 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
-## Next (not released yet)
+## 0.1.2
 
-- Nothing to install any more: the exe carries the Zig C compiler (MIT licence, ZIG_LICENSE.txt beside it) and
-  unpacks it once into LightsaberDuelsPC_update\zig. "winget install zig.zig" isn't needed. The exe is about 85 MB now.
+**Fixes**
+- The game's first graphics commands can't be lost at the start any more. In the TFU2 port this fault gave a black
+  picture; both ports share this code.
+- Texture packs should keep loading after a video has played (fixed as in the TFU2 port, not tested in this game yet).
+
+**Tools**
+- hdpack.py makes an HD texture pack from your own copy of the game, on your own PC. See README.md.
+
+**Install**
+- Nothing to install any more: the exe carries the Zig C compiler (MIT licence, ZIG_LICENSE.txt) and unpacks it once
+  into LightsaberDuelsPC_update\zig. "winget install zig.zig" isn't needed. The exe is about 85 MB now.
 
 ## 0.1.1
 
