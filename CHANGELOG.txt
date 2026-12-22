@@ -3,6 +3,16 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
+## 0.1.3
+
+**For other launchers and front ends**
+- "LightsaberDuelsPC.exe --build" only builds the game: no window, no questions, progress as text, exit code 0 when it is ready.
+- "LightsaberDuelsPC.exe --play" now stays open until the game is closed, so a launcher knows when you stop playing. If it is
+  stopped, the game stops too.
+- launcher.json in the repository describes all of this.
+
+The game itself is unchanged.
+
 ## 0.1.2
 
 **Fixes**
@@ -15,7 +25,7 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
 
 **Install**
 - Nothing to install any more: the exe carries the Zig C compiler (MIT licence, ZIG_LICENSE.txt) and unpacks it once
-  into LightsaberDuelsPC_update\zig. "winget install zig.zig" isn't needed. The exe is about 85 MB now.
+  into LightsaberDuelsPC_update\zig. The exe is about 85 MB now.
 
 ## 0.1.1
 
