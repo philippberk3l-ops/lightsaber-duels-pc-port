@@ -3126,7 +3126,7 @@ static void hint_say(int which, int press);
 enum { HINT_NONE, HINT_CLICK, HINT_POINT, HINT_MENU, HINT_FIGHT, HINT_PAD_POINT, HINT_PAD_MENU, HINT_PAD_FIGHT,
        HINT_PS_POINT, HINT_PS_MENU, HINT_PS_FIGHT, HINT_SW_POINT, HINT_SW_MENU, HINT_SW_FIGHT,
        HINT_Q_DIR, HINT_Q_SHAKE, HINT_Q_PRS, HINT_QP_DIR, HINT_QP_SHAKE, HINT_QP_PRS,
-       HINT_F6_OFF, HINT_F6_BODY, HINT_F6_ALL, HINT_F6_NO, HINT_N };
+       HINT_F6_OFF, HINT_F6_BODY, HINT_F6_ALL, HINT_F6_NO, HINT_P2_IN, HINT_P2_OUT, HINT_N };
 static int hint_mode;                                     /* help bar: 0 by itself, 1 always, 2 never (F1) */
 static int shape_mode;                                    /* F7: 0 as the game draws, 1 always 4:3, 2 always 16:9 */
 static int pic_nice = 1;                                  /* smooth and sharp picture; F9 switches it off and on */
@@ -7137,33 +7137,115 @@ static void bt_status_is(uint16_t op, uint8_t status)              /* "Command S
 static void bt_status(uint16_t op) { bt_status_is(op, 0); }
 
 /* ---- the virtual Wii Remote */
-#define WM_HANDLE 0x0100
-static const uint8_t wm_bd[6] = {0x79, 0x19, 0x02, 0x5B, 0x1D, 0x00};   /* its address, as HCI sends it */
+#define WM_DEVS 2                                         /* player 1 and player 2 */
+#define WM_HANDLE (0x0100 + wm_cur)
+static const uint8_t wm_bds[WM_DEVS][6] = {{0x79, 0x19, 0x02, 0x5B, 0x1D, 0x00}, {0x7A, 0x19, 0x02, 0x5B, 0x1D, 0x00}};   /* addresses, as HCI sends them */
+#define wm_bd (wm_bds[wm_cur])
 static const uint8_t wm_key[16] = {0x4C, 0x53, 0x44, 0x50, 0x43, 0x2D, 0x77, 0x69,   /* pairing key */
                                    0x69, 0x6D, 0x6F, 0x74, 0x65, 0x2D, 0x30, 0x31};
-static int wm_scan, wm_state;                     /* host listens for remotes / 0 none, 1 asked, 2 connected */
-static uint64_t wm_when, wm_link_at;
-static uint64_t wm_ask_at, wm_hang_at;                   /* when we asked to open a channel; the last hang-up */
+/* ---- two virtual Wii Remotes, one per player (from the TFU2 port; several players by Wastelander121).
+   Everything one remote has of its own is in WmDev; wm_cur says which one the code works on.
+   It is per thread: every other thread (drawing, sound) always sees player 1. */
+typedef struct {
+    int wm_state, wm_hang_reason, wm_asking[2], wm_link_fails, wm_reopens, wm_silent_relinks, wm_cfg_in[2], wm_cfg_out[2];
+    int wm_cont, wm_reporting, wm_ir_clock, wm_ir_on, wm_speaker, wm_rumble, wm_spk_mute, wm_ptr_vis, wm_ext;
+    int ext_nonzero_key, ext_tabs, wm_swing_kind, wm_swing_dir, wm_pose_rest, wm_pose_now, wm_ask_rtx;
+    uint64_t wm_when, wm_link_at, wm_ask_at, wm_hang_at, wm_retry_at, wm_ask_conn_at, wm_cfg_at[2], wm_next_report, wm_conn_at;
+    uint64_t nc_swing_t0, wm_swing_t0, wm_open_at;
+    unsigned long long wm_out_reports, wm_out0;
+    uint16_t wm_host_cid[2], wm_cid[2], wm_sent_buttons, wm_buttons;
+    uint8_t wm_sig_id, wm_mode, wm_leds, wm_ir_reg[0x40], wm_spk_reg[16], ext_reg[256], nc_x, nc_y, nc_cz, ext_ft[8], ext_sb[8], wm_ask_id;
+    float wm_ptr_x, wm_ptr_y;
+    /* this game's own */
+    uint64_t shake_until, gest_t, mv_t0;                  /* saber locks: shaken until; gestures handed over at; a Force move's start */
+    uint32_t gest_pending;                                /* bit n: gesture n at the next look */
+    int swq_kind, swq_dir;                                /* a strike pressed while the last one still runs: next */
+    uint64_t swq_t;
+    int mv_now, mv_done, mv_kind, mv_dir, mvq, mvq_kind, mvq_dir, mv_turn, swing_combo;
+    uint64_t mvq_t;
+} WmDev;
+static WmDev wm_dev[WM_DEVS] = {[0 ... WM_DEVS - 1] = {.wm_cid = {0x0040, 0x0041}, .wm_sig_id = 1, .wm_mode = 0x30,
+                                                       .wm_sent_buttons = 0xFFFF, .wm_ext = 1, .nc_x = 0x80, .nc_y = 0x80}};
+static _Thread_local int wm_cur;                          /* 0 = player 1 */
+/* Players (as in the TFU2 port). Player 1 is whatever is used first: a controller's button, or a key or click in the
+   game window. While nobody else has joined, player 1 changes between keyboard and controller at any time: whichever
+   is used next (but not from one controller to another). A controller gone for 2 s gives its player up. Player 2 joins
+   whenever they like: a controller with Back + Start together, the keyboard and mouse with left click + Space
+   together; its own Wii Remote connects then. Devices: 0-3 the Xbox-type slots, 4 the PlayStation / Switch controller
+   read directly, 5 the keyboard and mouse. */
+static volatile int ply_dev[WM_DEVS] = {-1, -1};
+#define wm_state (wm_dev[wm_cur].wm_state)
+#define wm_hang_reason (wm_dev[wm_cur].wm_hang_reason)
+#define wm_asking (wm_dev[wm_cur].wm_asking)
+#define wm_link_fails (wm_dev[wm_cur].wm_link_fails)
+#define wm_reopens (wm_dev[wm_cur].wm_reopens)
+#define wm_silent_relinks (wm_dev[wm_cur].wm_silent_relinks)
+#define wm_cfg_in (wm_dev[wm_cur].wm_cfg_in)
+#define wm_cfg_out (wm_dev[wm_cur].wm_cfg_out)
+#define wm_cont (wm_dev[wm_cur].wm_cont)
+#define wm_reporting (wm_dev[wm_cur].wm_reporting)
+#define wm_ir_clock (wm_dev[wm_cur].wm_ir_clock)
+#define wm_ir_on (wm_dev[wm_cur].wm_ir_on)
+#define wm_speaker (wm_dev[wm_cur].wm_speaker)
+#define wm_rumble (wm_dev[wm_cur].wm_rumble)
+#define wm_spk_mute (wm_dev[wm_cur].wm_spk_mute)
+#define wm_ptr_vis (wm_dev[wm_cur].wm_ptr_vis)
+#define wm_ext (wm_dev[wm_cur].wm_ext)
+#define ext_nonzero_key (wm_dev[wm_cur].ext_nonzero_key)
+#define ext_tabs (wm_dev[wm_cur].ext_tabs)
+#define wm_swing_kind (wm_dev[wm_cur].wm_swing_kind)
+#define wm_swing_dir (wm_dev[wm_cur].wm_swing_dir)
+#define wm_pose_rest (wm_dev[wm_cur].wm_pose_rest)
+#define wm_pose_now (wm_dev[wm_cur].wm_pose_now)
+#define wm_ask_rtx (wm_dev[wm_cur].wm_ask_rtx)
+#define wm_when (wm_dev[wm_cur].wm_when)
+#define wm_link_at (wm_dev[wm_cur].wm_link_at)
+#define wm_ask_at (wm_dev[wm_cur].wm_ask_at)
+#define wm_hang_at (wm_dev[wm_cur].wm_hang_at)
+#define wm_retry_at (wm_dev[wm_cur].wm_retry_at)
+#define wm_ask_conn_at (wm_dev[wm_cur].wm_ask_conn_at)
+#define wm_cfg_at (wm_dev[wm_cur].wm_cfg_at)
+#define wm_next_report (wm_dev[wm_cur].wm_next_report)
+#define wm_conn_at (wm_dev[wm_cur].wm_conn_at)
+#define nc_swing_t0 (wm_dev[wm_cur].nc_swing_t0)
+#define wm_swing_t0 (wm_dev[wm_cur].wm_swing_t0)
+#define wm_open_at (wm_dev[wm_cur].wm_open_at)
+#define wm_out_reports (wm_dev[wm_cur].wm_out_reports)
+#define wm_out0 (wm_dev[wm_cur].wm_out0)
+#define wm_host_cid (wm_dev[wm_cur].wm_host_cid)
+#define wm_cid (wm_dev[wm_cur].wm_cid)
+#define wm_sent_buttons (wm_dev[wm_cur].wm_sent_buttons)
+#define wm_buttons (wm_dev[wm_cur].wm_buttons)
+#define wm_sig_id (wm_dev[wm_cur].wm_sig_id)
+#define wm_mode (wm_dev[wm_cur].wm_mode)
+#define wm_leds (wm_dev[wm_cur].wm_leds)
+#define wm_ir_reg (wm_dev[wm_cur].wm_ir_reg)
+#define wm_spk_reg (wm_dev[wm_cur].wm_spk_reg)
+#define ext_reg (wm_dev[wm_cur].ext_reg)
+#define nc_x (wm_dev[wm_cur].nc_x)
+#define nc_y (wm_dev[wm_cur].nc_y)
+#define nc_cz (wm_dev[wm_cur].nc_cz)
+#define ext_ft (wm_dev[wm_cur].ext_ft)
+#define ext_sb (wm_dev[wm_cur].ext_sb)
+#define wm_ask_id (wm_dev[wm_cur].wm_ask_id)
+#define wm_ptr_x (wm_dev[wm_cur].wm_ptr_x)
+#define wm_ptr_y (wm_dev[wm_cur].wm_ptr_y)
+#define shake_until (wm_dev[wm_cur].shake_until)
+#define gest_t (wm_dev[wm_cur].gest_t)
+#define gest_pending (wm_dev[wm_cur].gest_pending)
+#define mv_now (wm_dev[wm_cur].mv_now)
+#define mv_done (wm_dev[wm_cur].mv_done)
+#define mv_kind (wm_dev[wm_cur].mv_kind)
+#define mv_dir (wm_dev[wm_cur].mv_dir)
+#define mv_t0 (wm_dev[wm_cur].mv_t0)
+#define swing_combo (wm_dev[wm_cur].swing_combo)
+static int wm_scan;                                       /* host listens for remotes */
 static uint64_t wm_pre_until;                             /* replaying a saved step's tries before its last one: until then */
 static unsigned long long wm_hangups, wm_closes;
-static int wm_hang_reason;
-static int wm_asking[2];                          /* waiting for the game's answer to "open channel" */
-static uint64_t wm_retry_at;
 static unsigned long long wm_refused;
-static int wm_link_fails;                                 /* channel openings refused on this connection (after a hang-up) */
-static uint64_t wm_ask_conn_at;                           /* when the remote last asked to connect */
 static unsigned long long wm_conn_asks;                   /* times the remote asked to connect */
-static int wm_reopens;                                    /* data channel refused: control channel closed and reopened */
-static int wm_silent_relinks;                             /* starts-over because the game never talked to it */
 static unsigned long long wm_relinks;                     /* times the remote gave up and connected again from scratch */
-static uint16_t wm_host_cid[2], wm_cid[2] = {0x0040, 0x0041};   /* [0] control (PSM 11), [1] data (PSM 13) */
-static int wm_cfg_in[2], wm_cfg_out[2];
-static uint64_t wm_cfg_at[2];                             /* when we sent our settings for each channel */
-static uint8_t wm_sig_id = 1, wm_mode = 0x30, wm_leds;
-static int wm_cont, wm_reporting;
-static uint64_t wm_next_report;
-static uint16_t wm_sent_buttons = 0xFFFF;
-static unsigned long long wm_reports, wm_user_presses, wm_auto_presses, wm_out_reports;
+static unsigned long long wm_reports, wm_user_presses, wm_auto_presses;
 static char wm_auto_worked[640];
 /* The same list, but each step also with the tries that didn't work just before it ("down > B > A"):
    those may still have moved a menu cursor, so a replay makes them too, in the same order. */
@@ -7206,7 +7288,6 @@ typedef struct { uint8_t from_game, b[6]; uint64_t t; } WmSeq;
 static WmSeq wm_seq[WM_SEQ_MAX], wm_seq_hung[WM_SEQ_MAX];
 static unsigned wm_seq_n, wm_seq_hung_n;
 static uint64_t wm_seq_at, wm_seq_hung_at;
-static uint64_t wm_conn_at;                               /* when the remote last connected */
 /* While a new connection is quiet (the game sent the remote nothing for 3 s, in its first 60 s): what the
    CPU was doing. Busy in game code = the game is loading and its remote code doesn't get a turn; interrupts
    off = answers can't reach it. Kept from the connection the game hung up first. */
@@ -7262,15 +7343,9 @@ static void wm_hid(const uint8_t *p, int n)                          /* input re
     if (wm_open(1)) wm_l2cap(wm_host_cid[1], b, n + 1);
 }
 
-static uint16_t wm_buttons;                                           /* as the remote sends them */
-static int wm_ir_clock, wm_ir_on, wm_speaker;            /* camera and speaker switched on by the game */
-static int wm_rumble;                                    /* the game wants the remote to shake (bit 0 of every report) */
-static uint8_t wm_ir_reg[0x40];                          /* the camera's settings, B00000-B0003F */
 /* ---- the controller's own speaker: the game sends it small sound pieces (report 18), 4-bit
    Yamaha ADPCM or 8-bit PCM, set up in registers A20001-A20007. They are decoded here and mixed
    into the PC sound. */
-static uint8_t wm_spk_reg[16];
-static int wm_spk_mute;
 static int16_t spk_ring[1 << 15];
 static uint32_t spk_w, spk_r;                             /* write and read positions (free-running) */
 static int32_t spk_pred, spk_step = 127;
@@ -7293,6 +7368,7 @@ static void spk_nibble(int nib)
 }
 static void spk_feed(const uint8_t *d, int len)          /* one report 18: its sound bytes */
 {
+    if (wm_cur) return;                                   /* (player 2's speaker: player 1's is the one you hear) */
     spk_pieces++;
     for (int i = 0; i < len; i++) {
         if (wm_spk_reg[2] == 0x40) spk_put((int8_t)d[i] * 256);    /* 8-bit PCM */
@@ -7305,8 +7381,6 @@ static uint32_t spk_rate(void)                            /* samples per second 
     if (!v) return 0;
     return (wm_spk_reg[2] == 0x40 ? 12000000u : 6000000u) / v;
 }
-static int wm_ptr_vis;                                   /* the pointer: on the screen? where? (-1..1, down = +) */
-static float wm_ptr_x, wm_ptr_y;
 static unsigned long long wm_ptr_reports;
 
 /* What the remote's camera sees: the sensor bar's two lights. The picture is mirrored
@@ -7315,7 +7389,9 @@ static void wm_ir_fill(uint8_t *d, int n)
 {
     memset(d, 0xFF, (size_t)n);
     if (!wm_ir_on || !wm_ptr_vis || (n != 10 && n != 12)) return;
-    int cx = 512 - (int)(wm_ptr_x * 380.f), cy = 384 + (int)(wm_ptr_y * 280.f);
+    /* measured in this game's menus: its hand is in the middle of the picture at 512, 280 and at the edges 225 dots away.
+       So its fingertip is exactly where the mouse is, and every corner can be reached. */
+    int cx = 512 - (int)(wm_ptr_x * 225.f), cy = 280 + (int)(wm_ptr_y * 226.f);
     int x[2] = {cx - 100, cx + 100}, y[2] = {cy, cy};
     for (int i = 0; i < 2; i++)
         if (x[i] < 0 || x[i] > 1023 || y[i] < 0 || y[i] > 767) { x[i] = 0x3FF; y[i] = 0x3FF; }
@@ -7337,9 +7413,6 @@ static unsigned long long wm_hang_cmds, wm_hang_events, wm_hang_asks;   /* count
 static unsigned wm_log_n;
 
 /* ---- the Nunchuk, plugged into the remote. Its registers live at A40000-A400FF. */
-static int wm_ext = 1;                                   /* 1 = Nunchuk plugged in */
-static uint8_t ext_reg[256];
-static uint64_t nc_swing_t0;                              /* swinging the Nunchuk: 0.25 s, like the remote */
 static unsigned long long nc_swings;
 static void nc_accel(uint8_t out[3])
 {
@@ -7351,9 +7424,7 @@ static void nc_accel(uint8_t out[3])
     }
     for (int i = 0; i < 3; i++) out[i] = (uint8_t)(v[i] < 0 ? 0 : v[i] > 255 ? 255 : v[i]);
 }
-static uint8_t nc_x = 0x80, nc_y = 0x80, nc_cz;          /* stick, C (bit 1) and Z (bit 0) held */
 static unsigned long long ext_key_writes;
-static int ext_nonzero_key;
 
 static void ext_init(void)
 {
@@ -7375,8 +7446,6 @@ static void ext_init(void)
    ft/sb come from the key through fixed tables. The game's own Wii Remote library holds the
    same tables (it needs them to unscramble), so they are looked up in the game's memory by
    their first bytes, and checked: they must rebuild the exact key the game wrote. */
-static uint8_t ext_ft[8], ext_sb[8];
-static int ext_tabs;                                     /* 1 = ft/sb are right for the game's key */
 static int enc_search = -1, enc_idx = -1;                /* -1 not looked yet; enc_search 1 = all found */
 static uint32_t enc_ans, enc_ks, enc_sbox[8];            /* where the tables are in memory 1 */
 
@@ -7522,8 +7591,7 @@ static void wm_read(uint8_t space, uint32_t addr, uint16_t size)
    rt_gestures each time the game has looked at the motion sensors. A key press during a lock is written
    straight into the game's list of gestures, so it never has to be recognised from a faked swing. */
 static int lock_kind;                                     /* 1 Blitz, 2 Shake, 3 Showdown, 4 Tactics */
-static uint64_t lock_t, lock_since, shake_until, gest_t;
-static uint32_t gest_pending;                             /* bit n: gesture n at the next look */
+static uint64_t lock_t, lock_since;
 static unsigned long long lock_frames[5], gest_given;
 void rt_lock_update(int kind)
 {
@@ -7537,27 +7605,49 @@ static int lock_on(void) { uint64_t t = host_us(); return lock_kind && t - lock_
 void rt_gestures(CPUContext *ctx, uint32_t dev)
 {
     (void)ctx;
-    if (!gest_pending) return;
-    if (host_us() - gest_t > 400000u) { gest_pending = 0; return; }
-    if (dev < 0x80000000u || MEM_READ32(dev + 4) != 0) return;     /* the first remote only */
+    if (dev < 0x80000000u) return;
+    const uint32_t who = MEM_READ32(dev + 4);             /* which remote */
+    if (who >= WM_DEVS) return;
+    const int was = wm_cur;
+    wm_cur = (int)who;
+    if (!gest_pending) { wm_cur = was; return; }
+    if (host_us() - gest_t > 400000u) { gest_pending = 0; wm_cur = was; return; }
     for (int i = 0; i < 16; i++)
         if (gest_pending >> i & 1) { mem_write_f32(dev + 0x228 + 8 * (uint32_t)i, 1.0); mem_write_f32(dev + 0x22c + 8 * (uint32_t)i, 0.0); gest_given++; }
     gest_pending = 0;
+    wm_cur = was;
 }
 static void gest_give(int id) { gest_pending |= 1u << id; gest_t = host_us(); }
 
 /* Swinging the remote: a short burst on the motion sensor (speed up, then slow down).
    kind 1 = sideways, 2 = down, 3 = thrust forward; dir +1/-1. About 0.25 s, up to ~4 g. */
-static int wm_swing_kind, wm_swing_dir;
-static int wm_pose_rest, wm_pose_now;                      /* how the remote is held: 0 flat, 1 upright (like a sword), 2 on its side */
-static uint64_t wm_swing_t0;
 static unsigned long long wm_swings;
 static uint64_t wm_last_user;                             /* when you last pressed something (also below) */
-static void wm_swing(int kind, int dir)
+#define SWING_T (60750000u / 4u)                           /* one swing */
+#define SWING_REST (60750000u / 30u)                       /* the remote is still for a moment before one that waited */
+static unsigned long long wm_swings_late;                  /* strikes that waited for the one before */
+static void wm_swing_go(int kind, int dir) { wm_swing_kind = kind; wm_swing_dir = dir; wm_swing_t0 = tb_now(); wm_swings++; }
+static int wm_swing(int kind, int dir)                     /* 1: it comes, now or right after the one before */
 {
-    if (lock_on()) return;                                 /* in a saber lock the gesture is handed over directly */
-    if (wm_swing_kind && tb_now() - wm_swing_t0 < 60750000u / 4u) return;   /* one at a time */
-    wm_swing_kind = kind; wm_swing_dir = dir; wm_swing_t0 = tb_now(); wm_swings++;
+    WmDev *d = &wm_dev[wm_cur];
+    if (lock_on()) return 0;                               /* in a saber lock the gesture is handed over directly */
+    if (wm_swing_t0 && tb_now() - wm_swing_t0 < SWING_T) {
+        const int fresh = !d->swq_kind;                    /* (only the last press waits: no long tail of strikes) */
+        d->swq_kind = kind; d->swq_dir = dir; d->swq_t = tb_now();
+        return fresh;
+    }
+    wm_swing_go(kind, dir);
+    return 1;
+}
+static void wm_swing_next(void)                            /* the strike that waits */
+{
+    WmDev *d = &wm_dev[wm_cur];
+    if (!d->swq_kind) return;
+    if (lock_on() || tb_now() - d->swq_t > 60750000u * 2 / 5) { d->swq_kind = 0; return; }
+    if (tb_now() - wm_swing_t0 < SWING_T + SWING_REST) return;
+    const int kind = d->swq_kind;
+    d->swq_kind = 0; wm_swings_late++;
+    wm_swing_go(kind, d->swq_dir);
 }
 static void wm_accel_now(uint8_t out[3])
 {
@@ -7610,7 +7700,7 @@ static void wm_output(const uint8_t *d, int n)                        /* an outp
     wm_last_out_at = tb_now();
     wm_seq_add(1, d, n);
     if (n > 1) wm_rumble = p[0] & 1;
-    ios_note("Controller: game sent report %02X", id);
+    ios_note("Controller %d: game sent report %02X", wm_cur + 1, id);
     {
         unsigned k = wm_log_n < 24 ? wm_log_n++ : (memmove(wm_log, wm_log + 1, 23 * sizeof wm_log[0]),
                                                     memmove(wm_log_t, wm_log_t + 1, 23 * sizeof wm_log_t[0]), 23u);
@@ -7798,8 +7888,6 @@ static void wm_relink(uint64_t now)                       /* the remote hangs up
 static void wm_watch(uint64_t now)
 {
     const uint64_t T = 60750000u;
-    static uint64_t open_at;
-    static unsigned long long out0;
     /* 30 s, not the usual 5: while the game loads at start-up it may take that long to accept, and asking
        again every 5 s made it accept each old request late (7 times), mess up its records and drop the remote */
     if (wm_state == 1 && wm_ask_conn_at && now - wm_ask_conn_at > 30 * T) {
@@ -7813,19 +7901,17 @@ static void wm_watch(uint64_t now)
         wm_state = 0; wm_ask_conn_at = 0;
         if (wm_scan) wm_when = now + 2 * T;
     }
-    if (wm_state != 2 || !wm_open(0) || !wm_open(1)) { open_at = 0; return; }
-    if (!open_at) { open_at = now; out0 = wm_out_reports; return; }
+    if (wm_state != 2 || !wm_open(0) || !wm_open(1)) { wm_open_at = 0; return; }
+    if (!wm_open_at) { wm_open_at = now; wm_out0 = wm_out_reports; return; }
     /* (only once the game has talked to a remote before: at start-up it may open the channels and stay
        quiet for a long time, and hanging up then made it stop taking the remote at all) */
-    if (wm_out_reports && wm_out_reports == out0 && now - open_at > 15 * T && wm_silent_relinks < 3) {
+    if (wm_out_reports && wm_out_reports == wm_out0 && now - wm_open_at > 15 * T && wm_silent_relinks < 3) {
         ios_note("Controller: channels open, but the game sent it nothing in 15 s: hangs up and connects again");
         wm_silent_relinks++;
-        open_at = 0;
+        wm_open_at = 0;
         wm_relink(now);
     }
 }
-static uint8_t wm_ask_id;                                 /* the request's number: a repeat keeps it */
-static int wm_ask_rtx;                                    /* repeats of this request so far */
 static unsigned long long wm_rtx_total;
 static void wm_link(uint64_t now)
 {
@@ -7885,7 +7971,35 @@ static unsigned long long wm_sniffs;                      /* "mode changed" answ
 static uint16_t bt_clog[8];                               /* the game's last Bluetooth commands, for the hang-up notes */
 static uint64_t bt_clog_t[8];
 static unsigned bt_clog_n;
+static void bt_command_one(uint32_t data, uint32_t len);
 static void bt_command(uint32_t data, uint32_t len)
+{
+    if (len < 3) return;
+    const uint16_t op = (uint16_t)(MEM_READ8(data) | MEM_READ8(data + 1) << 8);
+    uint8_t pr[8] = {0};
+    for (uint32_t i = 0; i < 8 && 3 + i < len; i++) pr[i] = MEM_READ8(data + 3 + i);
+    const int h = (pr[0] | pr[1] << 8) & 0x0FFF;
+    int dv = 0;
+    if (op == 0x0409 || op == 0x040A || op == 0x0419) {   /* about a remote's address */
+        for (int i = 0; i < WM_DEVS; i++) if (!memcmp(pr, wm_bds[i], 6)) dv = i;
+    } else if (op == 0x0406 || op == 0x0411 || op == 0x0413 || op == 0x041B || op == 0x041D || op == 0x041F || op == 0x040F ||
+               op == 0x080D || op == 0x0C37 || op == 0x0801 || op == 0x0803 || op == 0x0804) {   /* about a connection */
+        if (h >= 0x0100 && h < 0x0100 + WM_DEVS) dv = h - 0x0100;
+    }
+    if (op == 0x0C0D)                                     /* stored pairing keys: player 2's remote too */
+        for (int i = 1; i < WM_DEVS; i++) { uint8_t k[23] = {1}; memcpy(k + 1, wm_bds[i], 6); memcpy(k + 7, wm_key, 16); bt_ev_params(0x15, k, 23); }
+    wm_cur = dv;
+    bt_command_one(data, len);
+    wm_cur = 0;
+    if (op == 0x0C1A)                                     /* listening for remotes: player 2, if there is one, connects a little later */
+        for (int i = 1; i < WM_DEVS; i++) {
+            if (ply_dev[i] < 0) continue;
+            wm_cur = i;
+            if (wm_scan && !wm_state && !wm_when) wm_when = tb_now() + 4ull * 60750000u;
+            wm_cur = 0;
+        }
+}
+static void bt_command_one(uint32_t data, uint32_t len)
 {
     if (len < 3) return;
     uint16_t op = (uint16_t)(MEM_READ8(data) | MEM_READ8(data + 1) << 8);
@@ -7914,7 +8028,7 @@ static void bt_command(uint32_t data, uint32_t len)
         memcpy(k + 1, wm_bd, 6);
         memcpy(k + 7, wm_key, 16);
         bt_ev_params(0x15, k, 23);                        /* "return link keys" */
-        n = 5; r[1] = 0xFF; r[3] = 1;
+        n = 5; r[1] = 0xFF; r[3] = WM_DEVS;
         break;
     }
     case 0x0C12:                                          /* delete stored keys */
@@ -8061,7 +8175,11 @@ static int bt_ioctlv(uint32_t phys, uint32_t n, uint32_t nin, uint32_t nio, uint
             uint16_t h = (uint16_t)((a[0] | a[1] << 8) & 0x0FFF);
             int dl = a[2] | a[3] << 8;
             bt_acl_out++;
-            if (h == WM_HANDLE && wm_state == 2) wm_acl_from_host(a + 4, dl < (int)k - 4 ? dl : (int)k - 4);
+            if (h >= 0x0100 && h < 0x0100 + WM_DEVS) {
+                wm_cur = h - 0x0100;
+                if (wm_state == 2) wm_acl_from_host(a + 4, dl < (int)k - 4 ? dl : (int)k - 4);
+                wm_cur = 0;
+            }
             uint8_t done[5] = {1, (uint8_t)h, (uint8_t)(h >> 8), 1, 0};  /* "number of completed packets" */
             bt_ev_params(0x13, done, 5);
         }
@@ -8077,13 +8195,17 @@ static void *(__stdcall *p_GetAsyncKeyState)(int);
 static void *(__stdcall *p_GetForegroundWindow)(void);
 static unsigned (__stdcall *p_XInputGetState)(unsigned, void *);
 static int pad_seen = -2, pad_x_seen = -1;               /* what the side thread found: -2 nobody looked, -1 none, 0-3 Xbox-type, 4 read directly */
+static volatile int pad_x_mask;                           /* every Xbox-type controller plugged in (bit per slot 0-3) */
+static volatile int in_rumble[5];
 static int hid_there(void);
 static int pad_slot;
 static void pad_look(void)                                /* asking an empty slot can take many milliseconds */
 {
     uint8_t st[16];
     int slot = -1;
-    for (int i = 0; p_XInputGetState && i < 4 && slot < 0; i++) if (p_XInputGetState((unsigned)i, st) == 0) slot = i;
+    int mask = 0;
+    for (int i = 0; p_XInputGetState && i < 4; i++) if (p_XInputGetState((unsigned)i, st) == 0) { mask |= 1 << i; if (slot < 0) slot = i; }
+    pad_x_mask = mask;
     pad_x_seen = slot;
     if (pad_slot != 4) __atomic_store_n(&pad_seen, hid_there() ? 4 : p_XInputGetState ? slot : -2, __ATOMIC_RELEASE);
 }
@@ -8091,7 +8213,8 @@ static unsigned (__stdcall *p_XInputSetState)(unsigned, void *);
 static int pad_slot = -1, pad_rumble_was = -1;           /* which controller (1-4) is used; is it shaking */
 static void pad_quiet(void)                                /* never leave a controller shaking */
 {
-    if (p_XInputSetState && pad_slot >= 0 && pad_rumble_was > 0) { uint16_t v[2] = {0, 0}; p_XInputSetState((unsigned)pad_slot, v); pad_rumble_was = 0; if (pad_slot == 4) Sleep(60); }
+    for (int d = 0; d < 5; d++)
+        if (p_XInputSetState && in_rumble[d]) { uint16_t v[2] = {0, 0}; in_rumble[d] = 0; p_XInputSetState((unsigned)d, v); if (d == 4) Sleep(60); }
 }
 __declspec(dllimport) void *__stdcall LoadLibraryA(const char *name);
 __declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
@@ -8660,6 +8783,8 @@ static const char *hint_texts[HINT_N] = {
     "[F6] Test 1: Anakin gets the body of a MagnaGuard from the next fight on",
     "[F6] Test 2: Anakin gets body and moves of a MagnaGuard from the next fight on",
     "[F6] The MagnaGuard test isn't possible with this disc",
+    "Player 2 is in: their own Wii Remote connects now",
+    "Player 2's controller is gone: press [Back + Start] on one to join again",
 };
 static int hint_now;                                      /* which one */
 static uint64_t hint_from, hint_until;                    /* host_us */
@@ -8935,10 +9060,10 @@ static float pad_px, pad_py;
 /* Asking Windows about keys, the mouse and the controller can take 20-30 ms while the window is
    being painted. So a thread of its own asks, 125 times a second, and the game's thread takes the newest
    answer. Without that thread (tests) the game's thread asks itself. */
-typedef struct { uint8_t key[256], pad[16]; int front, cur_ok, cli_ok, cur[2], cli[2], slot; } InSnap;   /* front: 1 the console, 2 the game window */
+typedef struct { uint8_t key[256], pad[16], pads[5][16], kb_key[256]; int front, cur_ok, cli_ok, cur[2], cli[2], slot, pads_ok, kb_cli[2], kb_cli_ok; } InSnap;   /* front: 1 the console, 2 the game window */
 static InSnap in_snap[4], in_cur;                         /* 4 places in turn, so the one being read is never written */
 static int in_newest = -1;
-static int in_rumble, in_rumble_slot = -1;                /* what the game wants the controller to do */
+static volatile int in_rumble[5];                         /* which controllers the game wants to shake */
 /* ---- your own controls: DATA/native_controls.txt, written by the launcher menu's Controls page ----
    Two keys (Windows key numbers) and two controller buttons for every action. Controller codes:
    1..16 = the bits of XInput's button word, 17 LT, 18 RT, 0 nothing. */
@@ -8969,6 +9094,12 @@ static int pad_down(int p, const uint8_t *st)
 }
 static int pad_act(int a, const uint8_t *st) { return pad_down(bind[a].p1, st) || pad_down(bind[a].p2, st); }
 static int pad_busy(const uint8_t *st) { return st[4] || st[5] || st[6] > 60 || st[7] > 60; }
+static void in_players(InSnap *o, uint64_t hu);
+static int pad_pushed(const uint8_t *st)                  /* a stick or trigger clearly pushed (a drifting one never gets there) */
+{
+    for (int k = 8; k < 16; k += 2) { const int v = (int16_t)(st[k] | st[k + 1] << 8); if (v > 24000 || v < -24000) return 1; }
+    return st[6] > 120 || st[7] > 120;
+}
 static void in_ask(InSnap *o)
 {
     static const uint8_t keys[] = {1, 2, 4, 8, 0x0D, 0x10, 0x1B, 0x20, 0x25, 0x26, 0x27, 0x28, '1', '2', 'A', 'C', 'D', 'E', 'F', 'G',
@@ -8985,28 +9116,95 @@ static void in_ask(InSnap *o)
         o->cur_ok = w_GetCursorPos && w_GetCursorPos(o->cur);
         if (o->cur_ok && o->front == 2) { o->cli[0] = o->cur[0]; o->cli[1] = o->cur[1]; o->cli_ok = w_ScreenToClient(gx_hwnd, o->cli) != 0; }
     }
-    int s = pad_slot >= 0 ? pad_slot : __atomic_load_n(&pad_seen, __ATOMIC_ACQUIRE);
-    o->slot = p_XInputGetState && s >= 0 && p_XInputGetState((unsigned)s, o->pad) == 0 ? s : -1;
-    int other = s == 4 ? pad_x_seen : s >= 0 && hid_there() ? 4 : -1;   /* two controllers: the one whose buttons are pressed counts */
-    uint8_t q[16];
-    if (o->slot >= 0 && other >= 0 && !pad_busy(o->pad) && p_XInputGetState((unsigned)other, q) == 0 && pad_busy(q)) {
-        memcpy(o->pad, q, 16); o->slot = other;
-        __atomic_store_n(&pad_seen, other, __ATOMIC_RELEASE);
+    /* every controller, and who is which player */
+    int ok = 0;
+    if (p_XInputGetState) {
+        const int xm = pad_x_mask;
+        for (int d = 0; d < 4; d++) if ((xm >> d & 1) && p_XInputGetState((unsigned)d, o->pads[d]) == 0) ok |= 1 << d;
+        if (hid_there() && p_XInputGetState(4, o->pads[4]) == 0) ok |= 16;
     }
+    o->pads_ok = ok;
+    in_players(o, host_us());
+}
+/* Who is which player, and what player 1 gets to see. */
+static void in_players(InSnap *o, uint64_t hu)
+{
+    static uint16_t x_was[5];
+    static uint8_t push_was[5];
+    static uint64_t sb_at[5];                             /* Start or Back alone pressed first: player 1 only if no join follows */
+    static uint64_t calm_since[5];                        /* since when its buttons have all been up (a press counts only after 0.5 s
+                                                             of that: some controllers send stray buttons as they appear) */
+    static int hold_ok[5];                                /* this hold of buttons began after a calm half second */
+    static uint8_t kb_was[256];
+    static int kb_combo_was, kb_seen;
+    static uint64_t kb_at;                                /* left click or Space alone first: it counts only if no join follows */
+    static uint64_t gone[WM_DEVS];                        /* since when a player's controller has been missing */
+    const int ok = o->pads_ok;
+    int kb_new = 0, kb_other = 0;
+    if (o->front == 2) {
+        if (kb_seen)                                      /* (keys already held when the window came to the front don't count) */
+            for (int i = 0; i < 256; i++) if (o->key[i] && !kb_was[i]) { kb_new = 1; if (i != 0x01 && i != 0x20) kb_other = 1; }
+        memcpy(kb_was, o->key, 256); kb_seen = 1;
+    } else { memset(kb_was, 0, sizeof kb_was); kb_seen = 0; kb_at = 0; }
+    const int kb_combo = o->front == 2 && o->key[0x01] && o->key[0x20];   /* left click + Space */
+    for (int p = 0; p < WM_DEVS; p++) {
+        const int d = ply_dev[p];
+        if (d < 0 || d > 4 || (ok >> d & 1)) gone[p] = 0;
+        else if (!gone[p]) gone[p] = hu ? hu : 1;
+        else if (hu - gone[p] > 2000000) { ply_dev[p] = -1; gone[p] = 0; }   /* unplugged or its battery empty: free again */
+    }
+    const int alone = ply_dev[1] < 0;
+    for (int d = 0; d < 5; d++) {
+        if (!(ok >> d & 1)) { x_was[d] = 0; push_was[d] = 1; calm_since[d] = 0; sb_at[d] = 0; continue; }
+        const uint8_t *q = o->pads[d];
+        const uint16_t x = (uint16_t)(q[4] | q[5] << 8);
+        const uint8_t push = (uint8_t)pad_pushed(q);
+        if (!x) { if (!calm_since[d]) calm_since[d] = hu; hold_ok[d] = 0; }
+        else if (!x_was[d]) { hold_ok[d] = calm_since[d] && hu - calm_since[d] >= 500000; calm_since[d] = 0; }
+        const uint16_t press = hold_ok[d] ? (uint16_t)(x & ~x_was[d]) : 0;
+        const int combo = hold_ok[d] && (x & 0x0030) == 0x0030 && (x_was[d] & 0x0030) != 0x0030;   /* Back + Start, just now */
+        if (ply_dev[0] != d && ply_dev[1] != d) {
+            if (combo && ply_dev[0] >= 0 && alone) { sb_at[d] = 0; ply_dev[1] = d; }              /* joins */
+            else if (ply_dev[0] < 0 || (alone && ply_dev[0] == 5)) {   /* player 1 is free, or plays with the keyboard: this controller now */
+                if ((press & ~0x0030) || (push && !push_was[d])) ply_dev[0] = d;
+                else if (press) sb_at[d] = hu;            /* Start or Back alone: wait a moment, it may become the join */
+                else if (sb_at[d] && hu - sb_at[d] > 250000 && (x & 0x0030) != 0x0030) { ply_dev[0] = d; sb_at[d] = 0; }
+            }
+        }
+        x_was[d] = x; push_was[d] = push;
+    }
+    int kb = ply_dev[0] == 5 ? 0 : ply_dev[1] == 5 ? 1 : -1;
+    if (kb >= 0) kb_at = 0;
+    else if (kb_combo && !kb_combo_was && ply_dev[0] >= 0 && ply_dev[1] < 0) { ply_dev[1] = 5; kb = 1; kb_at = 0; }   /* joins */
+    else if (ply_dev[0] < 0 || ply_dev[1] < 0) {          /* player 1 is free, or alone with a controller: the keyboard now */
+        if (kb_other) { ply_dev[0] = 5; kb = 0; kb_at = 0; }
+        else if (kb_new) kb_at = hu;
+        else if (kb_at && hu - kb_at > 250000 && !kb_combo) { ply_dev[0] = 5; kb = 0; kb_at = 0; }
+    } else kb_at = 0;
+    kb_combo_was = kb_combo;
+    if (kb > 0) { o->kb_cli[0] = o->cli[0]; o->kb_cli[1] = o->cli[1]; o->kb_cli_ok = o->cli_ok && o->front == 2; memcpy(o->kb_key, o->key, 256); }   /* player 2's */
+    if (ply_dev[0] != 5 && (kb > 0 || ply_dev[0] >= 0)) { memset(o->key, 0, sizeof o->key); o->cur_ok = o->cli_ok = 0; }   /* they don't move player 1 */
+    const int p1 = ply_dev[0];
+    o->slot = -1;
+    if (p1 >= 0 && p1 < 5 && (ok >> p1 & 1)) { o->slot = p1; memcpy(o->pad, o->pads[p1], 16); }
+    else if (p1 < 0)                                      /* nothing used yet: a controller that is there gives the hints, but presses nothing */
+        for (int d = 4; d >= 0; d--) if (ok >> d & 1) { if (ply_dev[1] != d) o->slot = d; if (d == 4) break; }
+    if (o->slot >= 0) __atomic_store_n(&pad_seen, o->slot, __ATOMIC_RELEASE);
 }
 static unsigned long __stdcall in_thread(void *arg)
 {
     thr_name = "keys and controller";
     (void)arg;
-    int was = 0;
+    int was[5] = {0};
     for (int n = 0;; n = (n + 1) & 3) {
         in_ask(&in_snap[n]);
         __atomic_store_n(&in_newest, n, __ATOMIC_RELEASE);
-        int want = __atomic_load_n(&in_rumble, __ATOMIC_ACQUIRE), slot = in_rumble_slot;
-        if (want != was && slot >= 0 && p_XInputSetState) {
+        for (int d = 0; d < 5; d++) {
+            const int want = in_rumble[d];
+            if (want == was[d] || !p_XInputSetState) continue;
             uint16_t v[2] = {(uint16_t)(want ? 42000 : 0), (uint16_t)(want ? 30000 : 0)};
-            p_XInputSetState((unsigned)slot, v);
-            was = want;
+            p_XInputSetState((unsigned)d, v);
+            was[d] = want;
         }
         Sleep(8);
     }
@@ -9652,41 +9850,47 @@ static unsigned in_pad(unsigned slot, void *st)           /* like XInputGetState
     memcpy(st, in_cur.pad, 16);
     return 0;
 }
-static int swing_combo;                                   /* the swing button chains left, right, down */
 static void swing_combo_next(void)
 {
     static const int ck[3] = {1, 1, 2}, cd[3] = {-1, 1, 1};
-    unsigned long long before = wm_swings;
-    wm_swing(ck[swing_combo], cd[swing_combo]);
-    if (wm_swings != before) swing_combo = (swing_combo + 1) % 3;
+    if (wm_swing(ck[swing_combo], cd[swing_combo])) swing_combo = (swing_combo + 1) % 3;
 }
 /* The game's moves: hold B = block; Z + swing = strike with the Force; Z + swinging the Nunchuk = Force push;
    C + swinging the Nunchuk = pick something up and throw it; a direction + A = dodge. */
 enum { MV_NONE, MV_STRIKE, MV_PUSH, MV_GRAB };
-static int mv_now, mv_done, mv_kind, mv_dir;
-static uint64_t mv_t0;
 static int pad_motion = 1;                                /* swinging the controller itself strikes (touchpad click: off/on) */
 static void mv_start(int what, int kind, int dir)
 {
-    if (mv_now || lock_on()) return;
+    if (lock_on()) return;
+    if (mv_now) {                                         /* one is under way: this one next */
+        WmDev *d = &wm_dev[wm_cur];
+        d->mvq = what; d->mvq_kind = kind; d->mvq_dir = dir; d->mvq_t = tb_now();
+        return;
+    }
     mv_now = what; mv_done = 0; mv_kind = kind; mv_dir = dir; mv_t0 = tb_now();
 }
 static void mv_lean(int rx, int ry, int *kind, int *dir)  /* the way the right stick leans, or left and right in turn */
 {
-    static int turn;
     int ax = rx < 0 ? -rx : rx, ay = ry < 0 ? -ry : ry;
-    if (ax <= 7849 && ay <= 7849) { *kind = 1; *dir = (turn ^= 1) ? -1 : 1; }
+    if (ax <= 7849 && ay <= 7849) { *kind = 1; *dir = (wm_dev[wm_cur].mv_turn ^= 1) ? -1 : 1; }
     else if (ax >= ay) { *kind = 1; *dir = rx > 0 ? 1 : -1; }
     else { *kind = 2; *dir = ry < 0 ? 1 : -1; }
 }
 static void mv_run(uint8_t *cz)                           /* button first, the swing 0.1 s later, let go after 0.5 s */
 {
-    if (!mv_now) return;
+    WmDev *d = &wm_dev[wm_cur];
+    if (!mv_now) {
+        const int what = d->mvq;
+        d->mvq = MV_NONE;
+        if (what && !lock_on() && tb_now() - mv_t0 >= 60750000u * 3 / 5 && tb_now() - d->mvq_t < 60750000u / 2) mv_start(what, d->mvq_kind, d->mvq_dir);
+        else if (what && tb_now() - d->mvq_t < 60750000u / 2) d->mvq = what;   /* (0.1 s with the button up in between) */
+        return;
+    }
     uint64_t t = tb_now() - mv_t0;
     if (t > 60750000u / 2) { mv_now = MV_NONE; return; }
     *cz |= mv_now == MV_GRAB ? 2 : 1;
     if (mv_done || t < 60750000u / 10) return;
-    if (mv_now == MV_STRIKE) { unsigned long long n = wm_swings; wm_swing(mv_kind, mv_dir); mv_done = wm_swings != n; }
+    if (mv_now == MV_STRIKE) { if (tb_now() - wm_swing_t0 >= SWING_T) { wm_swing(mv_kind, mv_dir); mv_done = 1; } }
     else { nc_swing_t0 = tb_now(); nc_swings++; mv_done = 1; }
 }
 static int pad_ptr_on, pad_help_shown;
@@ -9717,6 +9921,8 @@ static void input_help(void)
            "    the Force      RB      R1           R            (hold it: every strike uses the Force)\n"
            "    thrust         right stick click\n"
            "    + and -        Start, Back / Options, Create / +, -;  both together = the Wii's Home button\n"
+           "  Player 1 is whoever presses first; keyboard and controller can change over at any time.\n"
+           "  Player 2: press Back + Start together on a second controller (or left click + Space if the keyboard is free)\n"
            "    PlayStation: swinging the controller itself strikes too; click the touchpad to switch that off or on\n"
            "            it shakes when the game wants it to\n"
            "  Swing with the mouse: hold Shift (or the middle button) and flick the mouse the way to swing\n"
@@ -9778,8 +9984,25 @@ static void fight_look(void)
     if (t0 && in_fight && t - t0 < 60750000u * 2) fight_s[wm_ir_on != 0] += (double)(t - t0) / 60750000.0;
     t0 = t; tr0 = gx_tris; pi0 = gx_presents + gx_skipped;
 }
+static uint64_t p2_say_until;                              /* the help bar says that player 2 came or went */
 static uint8_t lock_pad[16];                               /* the controller as last read, for the saber lock */
 static int lock_pad_ok;
+/* one press in a saber lock (1 up, 2 down, 4 left, 8 right, 16 shake / Force, 32 stab), as a gesture of the remote
+   wm_cur; returns until when the Force is held (host_us) */
+static uint64_t lock_hit(int lk, int hit, int *flip, uint64_t force_until)
+{
+    if (lk == 2) { gest_give(7); gest_give((*flip ^= 1) ? 0 : 1); shake_until = host_us() + 350000u; }   /* shake */
+    else if (lk == 4) {                                   /* attack, stab, Force */
+        if (hit & (1 | 32)) gest_give(4);
+        else if (hit & 16) { gest_give(12); force_until = host_us() + 500000u; }
+        else gest_give(hit & 2 ? 3 : hit & 4 ? 0 : 1);
+    } else {                                              /* the direction shown */
+        if (hit & 1) gest_give(2); else if (hit & 2) gest_give(3); else if (hit & 4) gest_give(0); else if (hit & 8) gest_give(1);
+        else if (hit & 32) gest_give(4);
+        else { gest_give(7); shake_until = host_us() + 350000u; }
+    }
+    return force_until;
+}
 static uint16_t input_read(void)
 {
     bind_load();
@@ -9833,7 +10056,7 @@ static uint16_t input_read(void)
                 if (ax || ay) {
                     if (!kp_on) { kp_on = 1; kp_x = mouse_ptr ? wm_ptr_x : 0.f; kp_y = mouse_ptr ? wm_ptr_y : 0.f; }
                     if (have) { kp_mouse[0] = pt[0]; kp_mouse[1] = pt[1]; }
-                    kp_x += (float)ax * 1.3f * dt; kp_y += (float)ay * 1.3f * dt;   /* across the screen in 1.5 s */
+                    kp_x += (float)ax * 1.8f * dt; kp_y += (float)ay * 1.8f * dt;   /* across the screen in 1.1 s */
                     if (kp_x < -1.f) kp_x = -1.f; if (kp_x > 1.f) kp_x = 1.f;
                     if (kp_y < -1.f) kp_y = -1.f; if (kp_y > 1.f) kp_y = 1.f;
                 } else if (kp_on && have && (pt[0] - kp_mouse[0] > 6 || kp_mouse[0] - pt[0] > 6 || pt[1] - kp_mouse[1] > 6 || kp_mouse[1] - pt[1] > 6)) kp_on = 0;
@@ -9919,12 +10142,12 @@ static uint16_t input_read(void)
                 for (int i = 0; i < 4 && slot < 0; i++) if (p_XInputGetState((unsigned)i, st) == 0) slot = i;
             }
         }
-        if (slot != pad_slot) { pad_slot = slot; pad_rumble_was = -1; }
+        if (slot != pad_slot) { if (pad_slot >= 0) in_rumble[pad_slot] = 0; pad_slot = slot; pad_rumble_was = -1; }   /* (never leave the old one shaking) */
         if (slot >= 0) {
             int want = wm_rumble && wm_state == 2;                            /* the game shakes the remote: shake the controller */
             if (p_XInputSetState && want != pad_rumble_was) {
                 uint16_t v[2] = {(uint16_t)(want ? 42000 : 0), (uint16_t)(want ? 30000 : 0)};
-                if (in_on()) { in_rumble_slot = slot; __atomic_store_n(&in_rumble, want, __ATOMIC_RELEASE); }   /* its thread does it */
+                if (in_on()) in_rumble[slot] = want;                         /* its thread does it */
                 else p_XInputSetState((unsigned)slot, v);
                 pad_rumble_was = want;
             }
@@ -9985,7 +10208,7 @@ static uint16_t input_read(void)
                     pad_ptr_on = 1;
                     if (have) { at[0] = pt[0]; at[1] = pt[1]; }
                 }
-                pad_px += fx * 1.6f * (float)dt; pad_py -= fy * 1.6f * (float)dt;   /* across the screen in ~1.2 s */
+                pad_px += fx * 2.2f * (float)dt; pad_py -= fy * 2.2f * (float)dt;   /* across the screen in ~0.9 s */
                 if (pad_px < -1.f) pad_px = -1.f; if (pad_px > 1.f) pad_px = 1.f;
                 if (pad_py < -1.f) pad_py = -1.f; if (pad_py > 1.f) pad_py = 1.f;
                 if (pad_ptr_on) { wm_ptr_x = pad_px; wm_ptr_y = pad_py; mouse_ptr = 1; }
@@ -10026,7 +10249,7 @@ static uint16_t input_read(void)
             if (ed & 64) { wm_swing(2, -1); hit = 1; }
             if (ed & 128) { wm_swing(2, 1); hit = 1; }
             if (edge & 0x0800) pad_motion = !pad_motion;                      /* touchpad click */
-            int turned = __atomic_exchange_n(&hid.swing, 0, __ATOMIC_ACQ_REL);
+            int turned = slot == 4 ? __atomic_exchange_n(&hid.swing, 0, __ATOMIC_ACQ_REL) : 0;
             if (turned && slot == 4 && fight && pad_motion) { wm_swing(turned >> 1, turned & 1 ? 1 : -1); hit = 1; }
             if (ed & 256) { wm_swing(3, 1); hit = 1; }                       /* right stick click = thrust */
             if (edge & 0x0040) wm_pose_rest = wm_pose_rest == 1 ? 0 : 1;      /* left stick click = upright / flat */
@@ -10081,16 +10304,7 @@ static uint16_t input_read(void)
             const int hit = (now & ~was) | clicked;
             was = now;
             if (hit) {
-                if (lk == 2) { gest_give(7); gest_give((flip ^= 1) ? 0 : 1); shake_until = host_us() + 350000u; }   /* shake */
-                else if (lk == 4) {                      /* attack, stab, Force */
-                    if (hit & (1 | 32)) gest_give(4);
-                    else if (hit & 16) { gest_give(12); force_until = host_us() + 500000u; }
-                    else gest_give(hit & 2 ? 3 : hit & 4 ? 0 : 1);
-                } else {                                  /* the direction shown */
-                    if (hit & 1) gest_give(2); else if (hit & 2) gest_give(3); else if (hit & 4) gest_give(0); else if (hit & 8) gest_give(1);
-                    else if (hit & 32) gest_give(4);
-                    else { gest_give(7); shake_until = host_us() + 350000u; }
-                }
+                force_until = lock_hit(lk, hit, &flip, force_until);
                 wm_user_presses++; wm_last_user = tb_now(); wm_ulog_add(0xFFFF);
             }
             sx = sy = 0;
@@ -10106,6 +10320,7 @@ static uint16_t input_read(void)
     if (sx < -0x60) sx = -0x60;  if (sx > 0x60) sx = 0x60;
     if (sy < -0x60) sy = -0x60;  if (sy > 0x60) sy = 0x60;
     mv_run(&cz);
+    wm_swing_next();
     nc_x = (uint8_t)(0x80 + sx); nc_y = (uint8_t)(0x80 + sy); nc_cz = cz;
     wm_ptr_vis = mouse_ptr;
     {   /* the help bar follows the way this screen is played */
@@ -10120,6 +10335,7 @@ static uint16_t input_read(void)
         const int lk = lock_on();
         if (lk) which = (icon_style() ? HINT_QP_DIR : HINT_Q_DIR) + (lk == 2 ? 1 : lk == 4 ? 2 : 0);
         if (host_us() < ins_key_until) which = ins_can ? HINT_F6_OFF + ins_mode : HINT_F6_NO;
+        if (host_us() < p2_say_until) which = ply_dev[1] >= 0 ? HINT_P2_IN : HINT_P2_OUT;
         if (which != was) { was = which; since = tn; }
         if (gx_presents && (lk || tn - since > 60750000u * 3 / 5)) hint_say(which, (any && !any_was) || (b & ~b_was));
         b_was = b; any_was = any;
@@ -10128,6 +10344,194 @@ static uint16_t input_read(void)
 }
 
 static void ipc_update(void);
+
+/* ---- player 2: a controller (your layout from the Controls page) or the keyboard and mouse, with player 1's moves ---- */
+static struct { int act_was, flick_was, lock_was, live, flip, kb_ptr; uint16_t x_was; int mx[2], my[2]; uint64_t mt, ok_t, t, force_until; uint32_t sent_nc; int p1_points; } p2;   /* p1_points: player 1 is in a menu you point in */
+static uint8_t p2_pad[16];
+static int p2_act(int a)
+{
+    if (ply_dev[1] == 5) return (bind[a].k1 && in_cur.kb_key[bind[a].k1]) || (bind[a].k2 && in_cur.kb_key[bind[a].k2]);
+    return pad_act(a, p2_pad);
+}
+static int p2_toward(int x, int y, int least, int *kind, int *dir)   /* down = +; 1: clearly one way */
+{
+    const int ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+    if (ax <= least && ay <= least) return 0;
+    if (ax >= ay) { *kind = 1; *dir = x > 0 ? 1 : -1; } else { *kind = 2; *dir = y > 0 ? 1 : -1; }
+    return 1;
+}
+static void p2_read(uint64_t now)                          /* (wm_cur is player 2's remote) */
+{
+    const uint64_t T = 60750000u;
+    const int d = ply_dev[1], kb = d == 5, fight = in_fight && !p2.p1_points, lk = lock_on();
+    const uint8_t *k = in_cur.kb_key;
+    const float dt = p2.t && now - p2.t < T / 10 ? (float)((double)(now - p2.t) / (double)T) : 0.f;
+    p2.t = now;
+    memset(p2_pad, 0, sizeof p2_pad);
+    if (d >= 0 && d < 5 && (in_cur.pads_ok >> d & 1)) memcpy(p2_pad, in_cur.pads[d], 16);
+    const uint8_t *q = p2_pad;
+    const uint16_t x = (uint16_t)(q[4] | q[5] << 8), edge = (uint16_t)(x & ~p2.x_was);
+    p2.x_was = x;
+    const int lx = (int16_t)(q[8] | q[9] << 8), ly = (int16_t)(q[10] | q[11] << 8), rx = (int16_t)(q[12] | q[13] << 8), ry = (int16_t)(q[14] | q[15] << 8);
+    uint16_t b = 0;
+    uint8_t cz = 0;
+    int sx = 0, sy = 0;
+    /* moving */
+    if (lx > 7849 || lx < -7849) sx += lx / 341;
+    if (ly > 7849 || ly < -7849) sy += ly / 341;
+    if (kb) {
+        sx += 0x60 * ((p2_act(C_RIGHT) || k[0x27]) - (p2_act(C_LEFT) || k[0x25]));
+        sy += 0x60 * ((p2_act(C_UP) || k[0x26]) - (p2_act(C_DOWN) || k[0x28]));
+    }
+    /* where the mouse was 0.1 to 0.2 s ago: the way it moves */
+    int mdx = 0, mdy = 0;
+    if (kb && in_cur.kb_cli_ok) {
+        if (now - p2.mt > T / 10) { p2.mx[1] = p2.mx[0]; p2.my[1] = p2.my[0]; p2.mx[0] = in_cur.kb_cli[0]; p2.my[0] = in_cur.kb_cli[1]; p2.mt = now; }
+        mdx = in_cur.kb_cli[0] - p2.mx[1]; mdy = in_cur.kb_cli[1] - p2.my[1];
+    }
+    /* what is pressed, one bit each, and what is new */
+    static const int one[] = {C_STRIKE, C_FSTRIKE, C_PUSH, C_GRAB, C_SW_L, C_SW_R, C_SW_U, C_SW_D, C_THRUST};
+    int act = 0;
+    for (int i = 0; i < 9; i++) if (p2_act(one[i])) act |= 1 << i;
+    if (kb && k[0x01]) act |= 1 << 9;
+    if (q[7] > 80) act |= 1 << 10;
+    const int ed = act & ~p2.act_was;
+    p2.act_was = act;
+    const int big = rx > 19660 || rx < -19660 || ry > 19660 || ry < -19660, flick = big && !p2.flick_was;
+    p2.flick_was = big;
+    int kind = 0, dir = 0;
+    /* the remote's buttons */
+    if (d >= 0 && d < 5 && (p2_act(C_HOME) || (x & 0x0030) == 0x0030)) {}   /* (the Home menu is player 1's: Back + Start is how you joined) */
+    else { if (p2_act(C_PLUS)) b |= WB_PLUS; if (p2_act(C_MINUS)) b |= WB_MINUS; }
+    if (!lk) {
+        if (p2_act(C_OK)) {
+            if (!p2.ok_t) p2.ok_t = now;
+            b |= WB_A;
+            if (kb && !fight && !wm_ir_on && now - p2.ok_t > T * 2 / 5) b |= WB_B;   /* held in a menu: A and B together */
+        } else p2.ok_t = 0;
+    }
+    if (!fight) {
+        if (p2_act(C_BACK)) b |= WB_B;
+        if (p2_act(C_ONE)) b |= WB_ONE;
+        if (p2_act(C_TWO)) b |= WB_TWO;
+        if (kb && k[0x01]) b |= WB_A;
+        if (kb && k[0x02]) b |= WB_B;
+        if (!wm_ir_on) {
+            if ((x & 0x0001) || (kb && k[0x26])) b |= WB_UP;    if ((x & 0x0002) || (kb && k[0x28])) b |= WB_DOWN;
+            if ((x & 0x0004) || (kb && k[0x25])) b |= WB_LEFT;  if ((x & 0x0008) || (kb && k[0x27])) b |= WB_RIGHT;
+        }
+        if (flick && !wm_ir_on && p2_toward(rx, -ry, 7849, &kind, &dir)) wm_swing(kind, dir);
+        if (ed & 1 << 10) swing_combo_next();             /* RT swings, as player 1's */
+        if (p2_act(C_BLOCK)) { if (kb) cz |= 1; else b |= WB_B; }
+        if (p2_act(C_GRAB)) cz |= 2;
+        if (p2_act(C_FORCE) && !kb) cz |= 1;
+    } else if (!lk) {
+        if (p2_act(C_DODGE) || (kb && k[0x09])) b |= WB_A;
+        if (p2_act(C_BLOCK) || (kb && k[0x02])) b |= WB_B;
+        if (kb && k[0x1B]) b |= WB_PLUS;                  /* Esc: pause */
+        if (p2_act(C_FORCE)) cz |= 1;
+        if (p2_act(C_GRAB)) cz |= 2;
+        if (ed & 1) { if (p2_toward(rx, -ry, 7849, &kind, &dir)) wm_swing(kind, dir); else swing_combo_next(); }
+        if (ed & 1 << 9) { if (p2_toward(mdx, mdy, 20, &kind, &dir)) wm_swing(kind, dir); else swing_combo_next(); }
+        if (flick && p2_toward(rx, -ry, 7849, &kind, &dir)) wm_swing(kind, dir);
+        if (ed & 2) { mv_lean(rx, ry, &kind, &dir); mv_start(MV_STRIKE, kind, dir); }
+        if (ed & 4) mv_start(MV_PUSH, 0, 0);
+        if (ed & 8) mv_start(MV_GRAB, 0, 0);
+        if (ed & 16) wm_swing(1, -1);
+        if (ed & 32) wm_swing(1, 1);
+        if (ed & 64) wm_swing(2, -1);
+        if (ed & 128) wm_swing(2, 1);
+        if (ed & 256) wm_swing(3, 1);
+    }
+    if (d == 4) {                                         /* a PlayStation controller: its touchpad and motion are player 2's then */
+        if (edge & 0x0800) pad_motion = !pad_motion;
+        const int turned = __atomic_exchange_n(&hid.swing, 0, __ATOMIC_ACQ_REL);
+        if (turned && fight && pad_motion && !lk) wm_swing(turned >> 1, turned & 1 ? 1 : -1);
+    }
+    /* the pointer, in menus you point in */
+    if (!wm_ir_on) wm_ptr_vis = 0;
+    else if (kb) {
+        const float mx = gx_pic_w > 0 ? (float)(in_cur.kb_cli[0] - gx_pic_x) / (float)gx_pic_w * 2.f - 1.f : 9.f;
+        const float my = gx_pic_h > 0 ? (float)(in_cur.kb_cli[1] - gx_pic_y) / (float)gx_pic_h * 2.f - 1.f : 9.f;
+        wm_ptr_vis = in_cur.kb_cli_ok && mx >= -1.f && mx <= 1.f && my >= -1.f && my <= 1.f;
+        if (wm_ptr_vis) { wm_ptr_x = mx; wm_ptr_y = my; }
+    } else if (d >= 0) {
+        float fx = rx > 7849 || rx < -7849 ? (float)rx / 32768.f : lx > 7849 || lx < -7849 ? (float)lx / 32768.f : 0.6f * (float)(((x & 8) != 0) - ((x & 4) != 0));
+        float fy = ry > 7849 || ry < -7849 ? (float)ry / 32768.f : ly > 7849 || ly < -7849 ? (float)ly / 32768.f : 0.6f * (float)(((x & 1) != 0) - ((x & 2) != 0));
+        wm_ptr_x += fx * 2.2f * dt; wm_ptr_y -= fy * 2.2f * dt;
+        if (wm_ptr_x < -1.f) wm_ptr_x = -1.f; if (wm_ptr_x > 1.f) wm_ptr_x = 1.f;
+        if (wm_ptr_y < -1.f) wm_ptr_y = -1.f; if (wm_ptr_y > 1.f) wm_ptr_y = 1.f;
+        wm_ptr_vis = 1;
+    } else wm_ptr_vis = 0;
+    /* a saber lock: each new press is one gesture (as player 1's) */
+    if (!lk) p2.live = 0;
+    else {
+        static const int arrow[4] = {0x26, 0x28, 0x25, 0x27}, mv[4] = {C_UP, C_DOWN, C_LEFT, C_RIGHT}, sw[4] = {C_SW_U, C_SW_D, C_SW_L, C_SW_R};
+        int nowp = 0;                                     /* 1 up, 2 down, 4 left, 8 right, 16 shake / Force, 32 stab */
+        for (int i = 0; i < 4; i++)
+            if (p2_act(C_Q_UP + i) || (kb && (p2_act(mv[i]) || p2_act(sw[i]) || k[arrow[i]])) || (x >> i & 1)) nowp |= 1 << i;
+        if (p2_toward(rx, -ry, 19660, &kind, &dir) || p2_toward(lx, -ly, 19660, &kind, &dir)) nowp |= kind == 1 ? (dir > 0 ? 8 : 4) : (dir > 0 ? 2 : 1);
+        if (p2_act(C_Q_SHAKE) || (kb && p2_act(C_PUSH)) || (lk == 2 && ((x & 0x0300) || q[6] > 80))) nowp |= 16;
+        if (p2_act(C_THRUST)) nowp |= 32;
+        if (!p2.live) { p2.lock_was = nowp; p2.live = 1; }
+        int hit = nowp & ~p2.lock_was;
+        p2.lock_was = nowp;
+        if (ed & 1 << 9) hit |= !p2_toward(mdx, mdy, 20, &kind, &dir) ? 16 : kind == 1 ? (dir > 0 ? 8 : 4) : (dir > 0 ? 2 : 1);
+        if (hit) p2.force_until = lock_hit(lk, hit, &p2.flip, p2.force_until);
+        sx = sy = 0;
+        cz = host_us() < p2.force_until ? 1 : 0;
+    }
+    if (sx < -0x60) sx = -0x60;  if (sx > 0x60) sx = 0x60;
+    if (sy < -0x60) sy = -0x60;  if (sy > 0x60) sy = 0x60;
+    mv_run(&cz);
+    wm_swing_next();
+    wm_pose_now = wm_pose_rest;
+    wm_buttons = b;
+    nc_x = (uint8_t)(0x80 + sx); nc_y = (uint8_t)(0x80 + sy); nc_cz = cz;
+    if (b || act || flick) wm_last_user = now;            /* (somebody is playing) */
+}
+/* Player 2's remote: connects once they have joined, then sends what they do. Before that nothing here happens. */
+static void p2_tick(uint64_t now)
+{
+    static uint64_t last;
+    static int dev_was = -1, joined, shaking = -1;
+    const int d = ply_dev[1];
+    const int beat = now - last >= 60750000u / 100u;
+    if (beat) last = now;
+    if (d != dev_was) {
+        if (d < 0 || dev_was < 0) p2_say_until = host_us() + 5000000u;
+        if (shaking >= 0) { in_rumble[shaking] = 0; shaking = -1; }
+        if (d >= 0) { ios_note("Controller: device %d is player 2", d); joined = 1; }
+        dev_was = d;
+    }
+    if (!joined) return;
+    p2.p1_points = wm_ir_on;
+    wm_cur = 1;
+    if (d >= 0 && wm_scan && wm_state == 0 && !wm_when) wm_when = now + 60750000u / 2;
+    wm_watch(now);
+    if (wm_scan && wm_state == 0 && wm_when && now >= wm_when) { wm_connect(); bt_pump(); ipc_update(); }
+    if (wm_state == 2 && (!wm_link_at || now >= wm_link_at) && !wm_open(1)) {
+        wm_link_at = 0;
+        const unsigned before = bt_acl_n;
+        wm_link(now);
+        if (bt_acl_n != before) { bt_pump(); ipc_update(); }
+    }
+    if (beat && bind_ready) {
+        p2_read(now);
+        if (d >= 0 && d < 5) { const int want = wm_rumble && wm_state == 2; in_rumble[d] = want; shaking = want ? d : -1; }
+        const uint32_t nc = (uint32_t)nc_x << 16 | (uint32_t)nc_y << 8 | nc_cz;
+        if (wm_reporting && wm_open(1) && bt_acl_n <= 32 &&
+            (wm_buttons != wm_sent_buttons || nc != p2.sent_nc || wm_swing_kind || now - nc_swing_t0 < 60750000u / 4 || host_us() < shake_until || wm_ptr_vis ||
+             (wm_cont && now >= wm_next_report))) {
+            wm_sent_buttons = wm_buttons; p2.sent_nc = nc;
+            wm_next_report = now + 60750000u / 100u;
+            wm_send_input();
+            bt_pump();
+            ipc_update();
+        }
+    }
+    wm_cur = 0;
+}
 
 /* A try is up to 4 presses in a row (each held 0.2 s, 0.45 s apart): menus often need
    "move, then A". "Go on" tries first; B and - (often "back") last. */
@@ -10535,9 +10939,25 @@ static int map_step(uint64_t now, int npt, int ntries)
     return a;
 }
 
+/* The presser that tries buttons by itself when nobody has pressed anything for 3 s found the way through the menus
+   while the port was being made. It plays for player 1, so it is off (as in the TFU2 port) unless native_autopress.txt
+   says "on" or NATIVE_AUTO_PRESS is set. */
+static int auto_press(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        char path[1200], w[8] = {0};
+        snprintf(path, sizeof path, "%s/../native_autopress.txt", nand_root);
+        FILE *f = fopen(path, "r");
+        if (f) { if (!fgets(w, sizeof w, f)) w[0] = 0; fclose(f); }
+        on = getenv("NATIVE_AUTO_PRESS") != NULL || !strncmp(w, "on", 2);
+    }
+    return on;
+}
 /* About 100 times a second: connect when the game listens, read the buttons, send reports. */
 static void wm_tick(uint64_t now)
 {
+    p2_tick(now);
     wm_watch(now);
     if (wm_scan && wm_state == 0 && wm_when && now >= wm_when) { wm_connect(); bt_pump(); ipc_update(); }
     if (wm_state == 2 && (!wm_link_at || now >= wm_link_at) && !wm_open(1)) {
@@ -10665,7 +11085,7 @@ static void wm_tick(uint64_t now)
     }
     uint8_t auto_cz = 0;
     int auto_sx = 0, auto_sy = 0;
-    if (!wm_user_presses && g_idle_since && now - g_idle_since > 3 * T && wm_reporting) {
+    if (auto_press() && !wm_user_presses && g_idle_since && now - g_idle_since > 3 * T && wm_reporting) {
         int go = -3;
         if (now >= auto_next && (go = map_step(now, npt, ntries)) == -2) { auto_next = now + 2 * T / 5; goto auto_wait; }
         if (now >= auto_next) {
@@ -10866,11 +11286,13 @@ static uint32_t sysconf_find(const uint8_t *f, const char *name, int *type, uint
    then the slots of remotes in use. Each slot: address (reversed) + name (0x40). */
 static int dinf_add_remote(uint8_t *dinf)
 {
-    uint8_t want[6];
-    for (int i = 0; i < 6; i++) want[i] = wm_bd[5 - i];
     int changed = 0;
+    const int nd = WM_DEVS;                               /* both paired: player 2 may join any time */
+    for (int r = 0; r < nd; r++)
     for (int e = 0; e < 2; e++) {
-        uint8_t *d = dinf + 1 + (e ? 10 * 0x46 : 0);
+        uint8_t want[6];
+        for (int i = 0; i < 6; i++) want[i] = wm_bds[r][5 - i];
+        uint8_t *d = dinf + 1 + (e ? 10 * 0x46 : 0) + r * 0x46;
         if (memcmp(d, want, 6) || memcmp(d + 6, "Nintendo RVL-CNT-01", 19)) {
             memset(d, 0, 0x46);
             memcpy(d, want, 6);
@@ -10878,7 +11300,7 @@ static int dinf_add_remote(uint8_t *dinf)
             changed = 1;
         }
     }
-    if (dinf[0] < 1) { dinf[0] = 1; changed = 1; }
+    if (dinf[0] < nd) { dinf[0] = (uint8_t)nd; changed = 1; }
     return changed;
 }
 
@@ -11814,7 +12236,7 @@ static void show_status(void)
     g_snap = 1;
     if (snapped) {}
     else if (idle_watch && tb_now() - idle_from >= idle_limit && gx_frames > idle_frames + 60 &&
-             (wm_stuck_stop = wm_reporting && !wm_user_presses,
+             (wm_stuck_stop = auto_press() && wm_reporting && !wm_user_presses,
               (wm_stuck_stop && wm_auto_worked[0]) ? wm_dead_add_stuck() : (void)0, 1))   /* it ended where nothing worked */
         rt_stop("the game keeps drawing frames (%llu in the last %llu s) but ran no new code for %llu s.\n"
                 "It is most likely showing a screen and waiting for a button (the game keeps running).\n"
@@ -11836,7 +12258,7 @@ static void show_status(void)
             rt_stop("a newer version was waiting in the update folder and nobody was playing,\n"
                     "so the game closed to let the launcher build it (it starts again by itself).");
         uint64_t calm = map_new_at > idle_from ? map_new_at : idle_from;   /* a screen never seen before is progress too */
-        if (fresh_due(tb_now() - calm, wm_user_presses > 0, wm_stuck_stop)) {
+        if (auto_press() && fresh_due(tb_now() - calm, wm_user_presses > 0, wm_stuck_stop)) {
             g_exit_code = FRESH_CODE;
             rt_stop("nothing new happened for 8 minutes and nobody was playing, so the game closed\n"
                     "and starts again by itself to try another way (fresh start %d).", g_fresh_round + 1);
@@ -12142,7 +12564,7 @@ static unsigned long __stdcall spd_thread(void *arg)
         Sleep(5);
         spd_sample();
         if (n % 32 == 0) side_jobs();
-        if (n % 64 == 7 && (pad_slot < 0 || pad_slot == 4)) pad_look();
+        if (n % 64 == 7) pad_look();                      /* (every controller: player 2 too) */
         if ((double)tb_now() / 60750000.0 - spd_base.at >= 10) spd_close();
     }
     return 0;
@@ -12591,6 +13013,19 @@ static void rt_stop(const char *fmt, ...)
     if (wm_hangups)
         snprintf(hang, sizeof hang, " (last: reason %02X, %.1f s before the stop)", wm_hang_reason,
                  (double)(tb_now() - wm_hang_at) / 60750000.0);
+    {   /* who is which player (devices: 0-3 the Xbox-type slots, 4 PlayStation / Switch read directly, 5 keyboard and mouse) */
+        static const char *const dn[6] = {"Xbox-type slot 1", "Xbox-type slot 2", "Xbox-type slot 3", "Xbox-type slot 4", "PlayStation / Switch", "keyboard and mouse"};
+        const int a = ply_dev[0], b2 = ply_dev[1];
+        wm_cur = 1;
+        const int st2 = wm_state, md2 = wm_mode, ct2 = wm_cont, ir2 = wm_ir_on, vis2 = wm_ptr_vis, x2 = (int)(wm_ptr_x * 100.f), y2 = (int)(wm_ptr_y * 100.f), nk2 = ext_reg[0xF0] != 0xAA || !ext_nonzero_key || ext_tabs;
+        const unsigned long long got2 = wm_out_reports;
+        wm_cur = 0;
+        out("Players: P1 %s, P2 %s (its remote: %s, %llu messages from the game, mode %02X%s, camera %s, pointer %s at %d/%d, Nunchuk %s); Xbox-type controllers plugged in:", a < 0 ? "nothing used yet" : dn[a], b2 < 0 ? "-" : dn[b2],
+            st2 == 2 ? "connected" : st2 == 1 ? "asked to connect" : "not connected", got2,
+            md2, ct2 ? " (continuous)" : "", ir2 ? "on" : "off", vis2 ? "shown" : "hidden", x2, y2, nk2 ? "OK" : "NOT understood");
+        for (int d = 0; d < 4; d++) if (pad_x_mask >> d & 1) out(" slot %d", d + 1);
+        out("%s; PlayStation / Switch read directly: %s; strikes that waited for the one before: %llu\n", pad_x_mask ? "" : " none", hid_there() ? "yes" : "no", wm_swings_late);
+    }
     out("Controller: %s, data channel %s, mode %02X%s, %llu reports sent, %llu output reports from the game,\n"
         "            add-on: %s, set-up: %s\n"
         "            channel openings refused by the game: %llu, times the controller started over: %llu%s\n"
@@ -13202,7 +13637,8 @@ int main(int argc, char **argv)
     nand_init(dir);
     input_init();
     CreateThread(NULL, 0, in_thread, NULL, 0, NULL);      /* keys, mouse and controller */
-    ext_init();
+    for (wm_cur = 0; wm_cur < WM_DEVS; wm_cur++) ext_init();   /* each remote's Nunchuk */
+    wm_cur = 0;
     gx_show = 1;                /* the picture goes into a window */
     const char *shape = getenv("LSD_SHAPE");              /* the picture shape chosen in the start menu */
     if (shape && shape[0] >= '0' && shape[0] <= '2') shape_mode = shape[0] - '0';

@@ -3,6 +3,18 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
+## 0.1.5 (not released yet)
+
+**Controls** (after the TFU2 port's concept; players and joining there are by Wastelander121)
+- Two players on one PC: player 2 presses Back + Start together on a second controller, or left click + Space if the
+  keyboard and mouse are free. Each player has their own Wii Remote and Nunchuk, and the same moves.
+- Whoever presses first is player 1. Keyboard and controller can change over at any time, and a second controller can't
+  disturb player 1 any more. A controller that is unplugged for 2 seconds gives its place up.
+- A strike or Force move pressed while the last one is still running isn't lost any more: it comes right after it.
+- In the menus the game's hand is now exactly where the mouse points. It used to sit a fifth of the picture too low and
+  move too far sideways, so the top of the screen was hard to reach.
+- The game doesn't press buttons by itself any more when nobody plays (that was for building the port).
+
 ## 0.1.4
 
 **Controls**

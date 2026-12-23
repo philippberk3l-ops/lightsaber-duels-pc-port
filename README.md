@@ -61,6 +61,8 @@ Press **F1** in the game for the help bar. You can change every key and button o
 | Grab and throw | 3 or E | RT | R2 |
 | Hold the Force | Ctrl | RB | R1 |
 
+**Two players:** whoever presses first is player 1. Player 2 joins with **Back + Start** together on a second controller, or with **left click + Space** if the keyboard and mouse are free. Playing alone, you can change between keyboard and controller at any time.
+
 **In a saber lock**, press the direction the game shows (WASD, arrows, D-pad, sticks or face buttons), and Space for shake.
 
 | Key | What it does |

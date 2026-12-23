@@ -929,7 +929,7 @@ static void page_controls(HDC dc)
     button(dc, B_RESET, L"Reset all to defaults", 0, 14);
     const int pad_wait = cap_act >= 0 && cap_col >= 2;
     ONE(MX + 226, 508, pad_wait ? L"PlayStation pad: turn the mouse wheel to pick the button." : L"Click a box, then press. Right-click empties it.", 13, 400, MID);
-    ONE(MX + 226, 528, cap_act >= 0 ? L"Esc: cancel    Del: empty" : tab == 0 ? L"The left stick always moves. In the game, F1 shows all keys and buttons." : L"In the game: F1 all keys, F7 picture shape, F9 sharpness, F11 full screen.", 13, 400, DIM);
+    ONE(MX + 226, 528, cap_act >= 0 ? L"Esc: cancel    Del: empty" : tab == 0 ? L"Player 2 joins with Back + Start (keyboard: left click + Space)." : L"In the game: F1 all keys, F7 picture shape, F9 sharpness, F11 full screen.", 13, 400, DIM);
 }
 
 /* the controller hints at the bottom: A Select  B Back  LB RB Page  START Launch */
