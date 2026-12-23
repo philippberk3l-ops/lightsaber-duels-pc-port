@@ -13,6 +13,7 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
 - A strike or Force move pressed while the last one is still running isn't lost any more: it comes right after it.
 - In the menus the game's hand is now exactly where the mouse points. It used to sit a fifth of the picture too low and
   move too far sideways, so the top of the screen was hard to reach.
+- The help bar shows the fight controls in a fight. It used to keep showing the menu's buttons there.
 - The game doesn't press buttons by itself any more when nobody plays (that was for building the port).
 
 ## 0.1.4

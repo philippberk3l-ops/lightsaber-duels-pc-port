@@ -8848,7 +8848,7 @@ static void hint_build(int which, int dw)                 /* paints the bar once
             H_GET(ellipse, "Ellipse") && H_GET(poly, "Polygon") && H_GET(lineto, "LineTo") && H_GET(moveto, "MoveToEx") && H_GET(pen, "CreatePen") && (hint_bar.dc = cdc(NULL)) != NULL) state = 1;
 #undef H_GET
     }
-    hint_bar.which = which; hint_bar.for_w = dw;
+    hint_bar.which = which; hint_bar.for_w = dw; hint_bar.px = NULL;   /* (or a text too long for the first size would leave the bar before it) */
     if (state < 0) { hint_bar.px = NULL; return; }
     const char *s = hint_texts[which];
     void *dc = hint_bar.dc;
