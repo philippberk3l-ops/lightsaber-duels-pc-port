@@ -8648,13 +8648,13 @@ static const char *hint_texts[HINT_N] = {
     "[WASD] move   [Left click] strike   [Right click] block   [Space] dodge   [F] Force strike   [2] Force push   [3] grab + throw   [R] thrust",
     "[Stick] or [D-pad] point   [A] choose   [B] back   [F1] help on/off",
     "[A] OK   [A + B] together = start   [D-pad] move   [B] back   [F1] help on/off",
-    "[X] strike   [LB] block   [A] dodge   [Y] Force strike   [RT] Force push   [LT] grab + throw   [Right stick] strike that way",
+    "[X] strike   [LT] block   [A] dodge   [Y] Force strike   [B] Force push   [RT] grab + throw   [Right stick] strike that way",
     "[Stick] or [D-pad] point   [Cross] choose   [Circle] back   [F1] help on/off",
     "[Cross] OK   [Cross + Circle] together = start   [D-pad] move   [Circle] back   [F1] help on/off",
-    "[Square] strike   [L1] block   [Cross] dodge   [Triangle] Force strike   [R2] Force push   [L2] grab + throw   [Right stick] strike that way",
+    "[Square] strike   [L2] block   [Cross] dodge   [Triangle] Force strike   [Circle] Force push   [R2] grab + throw   [Right stick] strike that way",
     "[Stick] or [D-pad] point   [A] choose   [B] back   [F1] help on/off",
     "[A] OK   [A + B] together = start   [D-pad] move   [B] back   [F1] help on/off",
-    "[Y] strike   [L] block   [A] dodge   [X] Force strike   [ZR] Force push   [ZL] grab + throw   [Right stick] strike that way",
+    "[Y] strike   [ZL] block   [A] dodge   [X] Force strike   [B] Force push   [ZR] grab + throw   [Right stick] strike that way",
     "", "", "", "", "", "",                              /* saber locks: written from your controls */
     "[F6] MagnaGuard test off: Anakin is himself again from the next fight on",
     "[F6] Test 1: Anakin gets the body of a MagnaGuard from the next fight on",
@@ -8943,17 +8943,19 @@ static int in_rumble, in_rumble_slot = -1;                /* what the game wants
    Two keys (Windows key numbers) and two controller buttons for every action. Controller codes:
    1..16 = the bits of XInput's button word, 17 LT, 18 RT, 0 nothing. */
 enum { C_UP, C_DOWN, C_LEFT, C_RIGHT, C_OK, C_BACK, C_ONE, C_TWO, C_PLUS, C_MINUS, C_HOME,
-       C_STRIKE, C_SW_L, C_SW_R, C_SW_U, C_SW_D, C_THRUST, C_BLOCK, C_FSTRIKE, C_PUSH, C_GRAB, C_FORCE,
+       C_STRIKE, C_SW_L, C_SW_R, C_SW_U, C_SW_D, C_THRUST, C_BLOCK, C_FSTRIKE, C_PUSH, C_GRAB, C_FORCE, C_DODGE,
        C_Q_UP, C_Q_DOWN, C_Q_LEFT, C_Q_RIGHT, C_Q_SHAKE, C_N };
 enum { P_LT = 17, P_RT, P_N };
 typedef struct { const char *id; uint8_t k1, k2, p1, p2; } Bind;
+/* The controller buttons sit where the TFU2 port has them (its layout, by Wastelander121, is like the Xbox 360 version):
+   A dodge (TFU2: jump), X strike, B Force push, Y Force strike (lightning), RT grab and throw (grip), LT block, LB dodge (dash). */
 static const Bind bind_default[C_N] = {
     {"move_up", 'W', 0, 0, 0}, {"move_down", 'S', 0, 0, 0}, {"move_left", 'A', 0, 0, 0}, {"move_right", 'D', 0, 0, 0},
     {"ok", 0x0D, 0x20, 13, 0}, {"back", 0x1B, 0x08, 14, 0}, {"one", '1', 0, 15, 0}, {"two", '4', 0, 16, 0},
     {"plus", 0xBB, 0x6B, 5, 0}, {"minus", 0xBD, 0x6D, 6, 0}, {"home", 'H', 0, 11, 0},
     {"strike", 0, 0, 15, 0}, {"swing_left", 'X', 0, 0, 0}, {"swing_right", 'C', 0, 0, 0}, {"swing_up", 'T', 0, 0, 0},
-    {"swing_down", 'G', 0, 0, 0}, {"thrust", 'R', 0, 8, 0}, {"block", 'Z', 0, 9, 0}, {"force_strike", 'F', 0, 16, 0},
-    {"force_push", '2', 'Q', P_RT, 0}, {"grab", '3', 'E', P_LT, 0}, {"force_hold", 0x11, 0, 10, 0},
+    {"swing_down", 'G', 0, 0, 0}, {"thrust", 'R', 0, 8, 0}, {"block", 'Z', 0, P_LT, 0}, {"force_strike", 'F', 0, 16, 0},
+    {"force_push", '2', 'Q', 14, 0}, {"grab", '3', 'E', P_RT, 0}, {"force_hold", 0x11, 0, 10, 0}, {"dodge", 0, 0, 9, 0},
     {"qte_up", 'W', 0x26, 16, 0}, {"qte_down", 'S', 0x28, 13, 0}, {"qte_left", 'A', 0x25, 15, 0}, {"qte_right", 'D', 0x27, 14, 0},
     {"qte_shake", 0x20, 0, P_RT, 0}};
 static Bind bind[C_N];
@@ -9116,12 +9118,15 @@ static void bind_load(void)                                /* at the start, then
     FILE *f = fopen(path, "r");
     bind_own = 0;
     if (f) {
+        int has_dodge = 0;                                 /* a layout saved before there was a dodge button: LB may be block there */
         while (fgets(line, sizeof line, f)) {
             unsigned k1, k2, p1, p2;
             if (sscanf(line, "%31s %u %u %u %u", id, &k1, &k2, &p1, &p2) != 5 || k1 > 255 || k2 > 255 || p1 >= P_N || p2 >= P_N) continue;
+            if (!strcmp(id, "dodge")) has_dodge = 1;
             for (int a = 0; a < C_N; a++)
                 if (!strcmp(id, fresh[a].id)) { fresh[a].k1 = (uint8_t)k1; fresh[a].k2 = (uint8_t)k2; fresh[a].p1 = (uint8_t)p1; fresh[a].p2 = (uint8_t)p2; bind_own = 1; }
         }
+        if (bind_own && !has_dodge) fresh[C_DODGE].p1 = 0;
         fclose(f);
     }
     if (!bind_ready || memcmp(fresh, bind, sizeof bind)) {
@@ -9704,11 +9709,11 @@ static void input_help(void)
            "    left stick = move, right stick = strike that way; in menus both sticks and the D-pad move the pointer\n"
            "    In a fight     Xbox    PlayStation  Switch       In menus\n"
            "    strike         X       Square       Y            1\n"
-           "    block          LB      L1           L            back\n"
-           "    dodge          A, B    Cross, Circle  A, B       OK\n"
+           "    block          LT      L2           ZL           back\n"
+           "    dodge          A, LB   Cross, L1    A, L         OK (not LB / L1 / L)\n"
            "    Force strike   Y       Triangle     X            2\n"
-           "    Force push     RT      R2           ZR           back\n"
-           "    grab + throw   LT      L2           ZL\n"
+           "    Force push     B       Circle       B            back\n"
+           "    grab + throw   RT      R2           ZR\n"
            "    the Force      RB      R1           R            (hold it: every strike uses the Force)\n"
            "    thrust         right stick click\n"
            "    + and -        Start, Back / Options, Create / +, -;  both together = the Wii's Home button\n"
@@ -9852,7 +9857,7 @@ static uint16_t input_read(void)
             if (esc_pause) b |= WB_PLUS;
             else if (held(C_BACK) || alias('B')) b |= WB_B;           /* Backspace / Esc / B */
         }
-        if (fight && alias(0x09)) b |= WB_A;                          /* Tab: dodge too */
+        if (fight && !lock_on() && (alias(0x09) || held(C_DODGE))) b |= WB_A;   /* Tab: dodge too */
         if (fight && held(C_FORCE)) cz |= 1;                          /* Ctrl: hold the Force */
         if (held(C_ONE)) b |= WB_ONE;    if (held(C_TWO)) b |= WB_TWO;
         if (held(C_PLUS)) b |= WB_PLUS;                               /* + */
@@ -9937,7 +9942,7 @@ static uint16_t input_read(void)
                 if (!fight) b |= WB_B;
                 else if (!lock_on()) {                                /* B / Circle: dodge, unless you gave that button a move */
                     int taken = 0;
-                    for (int a = C_STRIKE; a <= C_FORCE; a++)
+                    for (int a = C_STRIKE; a <= C_DODGE; a++)
                         if ((bind[a].p1 && pad_down(bind[a].p1, st) && (bind[a].p1 == bind[C_BACK].p1 || bind[a].p1 == bind[C_BACK].p2)) ||
                             (bind[a].p2 && pad_down(bind[a].p2, st) && (bind[a].p2 == bind[C_BACK].p1 || bind[a].p2 == bind[C_BACK].p2))) taken = 1;
                     if (!taken) b |= WB_A;
@@ -9948,9 +9953,10 @@ static uint16_t input_read(void)
             int16_t lx = (int16_t)(st[8] | st[9] << 8), ly = (int16_t)(st[10] | st[11] << 8);
             if (lx > 7849 || lx < -7849) sx += lx / 341;                      /* left stick -> Nunchuk stick */
             if (ly > 7849 || ly < -7849) sy += ly / 341;
+            if (fight && !lock_on() && pad_act(C_DODGE, st)) b |= WB_A;       /* L1 / LB = dodge, in a fight only */
             if (pad_act(C_BLOCK, st)) b |= WB_B;                              /* L2 / LT = block */
-            if (pad_act(C_FORCE, st)) cz |= 1;                                /* L1 / LB = the Force (Nunchuk Z): every strike meanwhile uses it */
-            if (pad_act(C_GRAB, st)) cz |= 2;                                 /* R1 / RB = Nunchuk C */
+            if (pad_act(C_FORCE, st)) cz |= 1;                                /* R1 / RB = the Force (Nunchuk Z): every strike meanwhile uses it */
+            if (pad_act(C_GRAB, st)) cz |= 2;                                 /* R2 / RT = Nunchuk C */
             int rx = (int16_t)(st[12] | st[13] << 8), ry = (int16_t)(st[14] | st[15] << 8), hit = 0;
             static int flick_was, pad_was;
             static uint64_t pad_t;
@@ -10068,6 +10074,7 @@ static uint16_t input_read(void)
                 }
                 if (pad_act(C_Q_SHAKE, st)) pad_now |= 16;
                 if (pad_act(C_THRUST, st)) pad_now |= 32;
+                if (lk == 2 && ((x & 0x0300) || st[6] > 80)) pad_now |= 16;   /* "shake": LB, RB and LT do it too, so any button does */
             }
             now |= pad_now;
             if (!live) { was = now; live = 1; }          /* (what was already held when the lock began doesn't count) */

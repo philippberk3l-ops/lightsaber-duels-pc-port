@@ -46,19 +46,19 @@ The first start builds the game on your PC. That takes about 10 minutes or more.
 
 ## Controls
 
-Press **F1** in the game for the help bar. You can change every key and button on the launcher's Controls page.
+Press **F1** in the game for the help bar. You can change every key and button on the launcher's Controls page. The controller buttons sit where the [TFU2 port](https://github.com/philippberk3l-ops/tfu2-wii-pc-port) has them: its layout, by [Wastelander121](https://github.com/Wastelander121/tfu2-wii-pc-port), is like the Xbox 360 version.
 
 | Action | Keyboard and mouse | Xbox | PlayStation |
 |---|---|---|---|
 | Move | WASD | Left stick | Left stick |
 | Strike | Left click | X | Square |
 | Strike in a direction | Left click and move the mouse | Right stick | Right stick |
-| Block | Right click | LB | L1 |
-| Dodge | Space | A or B | Cross or Circle |
+| Block | Right click | LT | L2 |
+| Dodge | Space | A or LB | Cross or L1 |
 | Thrust | R | Right stick click | R3 |
 | Force strike | F | Y | Triangle |
-| Force push | 2 or Q | RT | R2 |
-| Grab and throw | 3 or E | LT | L2 |
+| Force push | 2 or Q | B | Circle |
+| Grab and throw | 3 or E | RT | R2 |
 | Hold the Force | Ctrl | RB | R1 |
 
 **In a saber lock**, press the direction the game shows (WASD, arrows, D-pad, sticks or face buttons), and Space for shake.

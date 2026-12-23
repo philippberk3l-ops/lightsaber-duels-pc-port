@@ -3,6 +3,16 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
+## Next (not released yet)
+
+**Controls**
+- The controller buttons sit where the TFU2 port has them (layout by Wastelander121, like the Xbox 360 version):
+  B / Circle is Force push, RT / R2 grabs and throws, LT / L2 blocks, and LB / L1 dodges as well as A / Cross.
+  Strike (X / Square), Force strike (Y / Triangle) and hold the Force (RB / R1) stay where they were.
+- When a saber lock asks you to shake, every button on the controller counts now.
+- If you changed a key or button yourself, your own layout stays. "Reset all to defaults" on the launcher's Controls page
+  gives you the new one.
+
 ## 0.1.3
 
 **For other launchers and front ends**

@@ -134,7 +134,7 @@ static int write_text(const wchar_t *name, const char *text)
    Keys are Windows key numbers; buttons 1..16 are the bits of XInput's button word, 17 LT, 18 RT, 0 nothing.
    The defaults here are the game's (dol2c.py, bind_default). */
 enum { C_UP, C_DOWN, C_LEFT, C_RIGHT, C_OK, C_BACK, C_ONE, C_TWO, C_PLUS, C_MINUS, C_HOME,
-       C_STRIKE, C_SW_L, C_SW_R, C_SW_U, C_SW_D, C_THRUST, C_BLOCK, C_FSTRIKE, C_PUSH, C_GRAB, C_FORCE,
+       C_STRIKE, C_SW_L, C_SW_R, C_SW_U, C_SW_D, C_THRUST, C_BLOCK, C_FSTRIKE, C_PUSH, C_GRAB, C_FORCE, C_DODGE,
        C_Q_UP, C_Q_DOWN, C_Q_LEFT, C_Q_RIGHT, C_Q_SHAKE, C_N };
 enum { P_LT = 17, P_RT, P_N };
 static const struct { const char *id; BYTE def[4]; } acts[C_N] = {
@@ -142,14 +142,14 @@ static const struct { const char *id; BYTE def[4]; } acts[C_N] = {
     {"ok", {0x0D, 0x20, 13, 0}}, {"back", {0x1B, 0x08, 14, 0}}, {"one", {'1', 0, 15, 0}}, {"two", {'4', 0, 16, 0}},
     {"plus", {0xBB, 0x6B, 5, 0}}, {"minus", {0xBD, 0x6D, 6, 0}}, {"home", {'H', 0, 11, 0}},
     {"strike", {0, 0, 15, 0}}, {"swing_left", {'X', 0, 0, 0}}, {"swing_right", {'C', 0, 0, 0}}, {"swing_up", {'T', 0, 0, 0}},
-    {"swing_down", {'G', 0, 0, 0}}, {"thrust", {'R', 0, 8, 0}}, {"block", {'Z', 0, 9, 0}}, {"force_strike", {'F', 0, 16, 0}},
-    {"force_push", {'2', 'Q', P_RT, 0}}, {"grab", {'3', 'E', P_LT, 0}}, {"force_hold", {0x11, 0, 10, 0}},
+    {"swing_down", {'G', 0, 0, 0}}, {"thrust", {'R', 0, 8, 0}}, {"block", {'Z', 0, P_LT, 0}}, {"force_strike", {'F', 0, 16, 0}},
+    {"force_push", {'2', 'Q', 14, 0}}, {"grab", {'3', 'E', P_RT, 0}}, {"force_hold", {0x11, 0, 10, 0}}, {"dodge", {0, 0, 9, 0}},
     {"qte_up", {'W', 0x26, 16, 0}}, {"qte_down", {'S', 0x28, 13, 0}}, {"qte_left", {'A', 0x25, 15, 0}}, {"qte_right", {'D', 0x27, 14, 0}},
     {"qte_shake", {0x20, 0, P_RT, 0}}};
 typedef struct { int act; const wchar_t *label; } Row;
-static const Row rows[4][11] = {
-    {{C_UP, L"Move forward"}, {C_DOWN, L"Move back"}, {C_LEFT, L"Move left"}, {C_RIGHT, L"Move right"}, {C_OK, L"Dodge (with a direction)"},
-     {C_BLOCK, L"Block"}, {C_FSTRIKE, L"Force strike"}, {C_PUSH, L"Force push"}, {C_GRAB, L"Grab and throw"}, {C_FORCE, L"Hold the Force"}, {-1, NULL}},
+static const Row rows[4][12] = {
+    {{C_UP, L"Move forward"}, {C_DOWN, L"Move back"}, {C_LEFT, L"Move left"}, {C_RIGHT, L"Move right"}, {C_OK, L"Dodge (and OK in menus)"},
+     {C_DODGE, L"Dodge (fights only)"}, {C_BLOCK, L"Block"}, {C_FSTRIKE, L"Force strike"}, {C_PUSH, L"Force push"}, {C_GRAB, L"Grab and throw"}, {C_FORCE, L"Hold the Force"}, {-1, NULL}},
     {{C_STRIKE, L"Strike"}, {C_SW_L, L"Swing left"}, {C_SW_R, L"Swing right"}, {C_SW_U, L"Swing up"}, {C_SW_D, L"Swing down"}, {C_THRUST, L"Thrust / stab"}, {-1, NULL}},
     {{C_Q_UP, L"Lock: up"}, {C_Q_DOWN, L"Lock: down"}, {C_Q_LEFT, L"Lock: left"}, {C_Q_RIGHT, L"Lock: right"}, {C_Q_SHAKE, L"Lock: shake / Force"}, {C_THRUST, L"Lock: stab"}, {-1, NULL}},
     {{C_OK, L"OK / confirm"}, {C_BACK, L"Back"}, {C_PLUS, L"Pause  (+)"}, {C_MINUS, L"Minus  (-)"}, {C_ONE, L"Button 1"}, {C_TWO, L"Button 2"}, {C_HOME, L"Home"}, {-1, NULL}},
@@ -166,6 +166,7 @@ static void load_controls(void)
     static char b[4000];
     for (int a = 0; a < C_N; a++) memcpy(cur[a], acts[a].def, 4);
     if (!HAS_CONTROLS || !read_text(L"native_controls.txt", b, sizeof b)) return;
+    if (strstr(b, "block ") && !strstr(b, "dodge ")) cur[C_DODGE][2] = 0;   /* saved before there was a dodge button: LB may be block there */
     for (char *l = b; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
         char id[32];
         unsigned v[4];
@@ -923,13 +924,12 @@ static void page_controls(HDC dc)
                  wait ? RGB(16, 50, 70) : word[0] ? TXT : RGB(90, 100, 120), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
     }
-    if (tab == 0) ONE(MX, ROW_Y + r * ROW_H + 4, L"The left stick always moves.", 13, 400, DIM);
     if (tab == 1) ONE(MX, ROW_Y + r * ROW_H + 8, L"The right stick always strikes the way you push it; the left mouse button strikes too.", 13, 400, DIM);
     if (tab == 2) ONE(MX, ROW_Y + r * ROW_H + 8, L"During a saber lock the game shows these keys or buttons itself. D-pad and both sticks work too.", 13, 400, DIM);
     button(dc, B_RESET, L"Reset all to defaults", 0, 14);
     const int pad_wait = cap_act >= 0 && cap_col >= 2;
     ONE(MX + 226, 508, pad_wait ? L"PlayStation pad: turn the mouse wheel to pick the button." : L"Click a box, then press. Right-click empties it.", 13, 400, MID);
-    ONE(MX + 226, 528, cap_act >= 0 ? L"Esc: cancel    Del: empty" : L"In the game: F1 all keys, F7 picture shape, F9 sharpness, F11 full screen.", 13, 400, DIM);
+    ONE(MX + 226, 528, cap_act >= 0 ? L"Esc: cancel    Del: empty" : tab == 0 ? L"The left stick always moves. In the game, F1 shows all keys and buttons." : L"In the game: F1 all keys, F7 picture shape, F9 sharpness, F11 full screen.", 13, 400, DIM);
 }
 
 /* the controller hints at the bottom: A Select  B Back  LB RB Page  START Launch */
