@@ -3,7 +3,7 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
-## Next (not released yet)
+## 0.1.4
 
 **Controls**
 - The controller buttons sit where the TFU2 port has them (layout by Wastelander121, like the Xbox 360 version):
