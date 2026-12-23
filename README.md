@@ -1,59 +1,147 @@
+<p align="center"><img src="docs/banner.svg" alt="Lightsaber Duels, from the Wii to Windows" width="100%"></p>
+
+<p align="center">
+  <a href="https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/releases/latest"><img src="https://img.shields.io/github/v/release/philippberk3l-ops/lightsaber-duels-pc-port?label=latest%20version&color=2f81f7" alt="Latest version"></a>
+  <a href="https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/releases"><img src="https://img.shields.io/github/downloads/philippberk3l-ops/lightsaber-duels-pc-port/total?label=downloads&color=2ea043" alt="Total downloads"></a>
+  <img src="https://img.shields.io/badge/Windows-64--bit-555" alt="For 64-bit Windows">
+</p>
+
+<p align="center">
+  <b><a href="https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/releases/latest">Download</a></b> ·
+  <a href="#play-in-three-steps">Install</a> ·
+  <a href="#controls">Controls</a> ·
+  <a href="#something-not-working">Help</a> ·
+  <a href="CHANGELOG.txt">What's new</a>
+</p>
+
 # Lightsaber Duels PC Port
 
-An unofficial, work-in-progress native Windows port of **Star Wars: The Clone Wars - Lightsaber Duels** for the Wii, made by static recompilation.
+Play **Star Wars: The Clone Wars - Lightsaber Duels** as a native Windows program. Saber locks, Force powers and strikes are all on buttons. It's a work in progress: not every part has been played through yet.
 
-**No game files are included, and none will ever be provided. Bring your own copy.**
+> [!IMPORTANT]
+> **You need your own copy of the game.** No game files are included, and none will ever be provided.
 
-## How it works
+## Play in three steps
 
-`dol2c.py` reads the game's own `main.dol` from **your** extracted disc and translates its PowerPC code into C. It also writes the C runtime that stands in for the Wii hardware: graphics, sound, the Wii Remote and Nunchuk over emulated Bluetooth, the disc and the save memory. The Zig C compiler then builds that into a Windows program on your PC.
+1. **Extract your own disc** with [Dolphin](https://dolphin-emu.org): right-click the game > Properties > Filesystem > right-click the disc > *Extract Entire Disc*.
+2. **Put [LightsaberDuelsPC.exe](https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/releases/latest) in that folder**, the one with `sys\main.dol` in it.
+3. **Double-click it and press LAUNCH** (or START on a controller).
 
-When the game reaches code that wasn't translated yet, the program saves the address (`native_learned.txt`) or the code it loaded while running (`native_modules\`) and closes. The launcher translates that too, builds again and starts the game again. So the port keeps learning the game's code as it is played.
+The first start builds the game on your PC. That takes about 10 minutes or more. After that it starts in seconds.
 
-## What you need
+| You need | |
+|---|---|
+| Game | The European Wii version (RLFP64) |
+| Processor | One with AVX2: Intel Core 4th generation (2013) or newer, AMD from 2015 on, every Ryzen |
+| Disk | A few GB free |
+| Anything else | No, the exe brings the rest |
 
-- Your own copy of the game, extracted with Dolphin: right-click the game, then Properties > Filesystem > right-click the disc > Extract Entire Disc. The folder must contain `sys\main.dol`.
-- Python 3.12 or newer.
-- A PC with an x86-64-v3 processor (AVX2 and FMA).
+## What you get
 
-## Building and playing
+- **No motion controls needed.** Keyboard and mouse, or an Xbox, PlayStation or Switch controller. The game's own prompts show your buttons.
+- **Optional motion controls.** With a PlayStation controller, swinging it strikes too. Click the touchpad to turn that off or on.
+- **Lightsaber colours.** F5 changes all the lightsabers, and `native_sabers.txt` sets each one.
+- **Everything unlocked**, with a tick in the launcher. Untick it to get your old save back.
+- **Picture.** Full screen, 4:3 or 16:9, and [an HD texture pack](#good-to-know) made from your own copy.
 
-Put this folder, as `LightsaberDuelsPC_update`, next to the extracted disc (the folder that holds `sys` and `files`). Then run:
+## Controls
+
+Press **F1** in the game for the help bar. You can change every key and button on the launcher's Controls page.
+
+| Action | Keyboard and mouse | Xbox | PlayStation |
+|---|---|---|---|
+| Move | WASD | Left stick | Left stick |
+| Strike | Left click | X | Square |
+| Strike in a direction | Left click and move the mouse | Right stick | Right stick |
+| Block | Right click | LB | L1 |
+| Dodge | Space | A or B | Cross or Circle |
+| Thrust | R | Right stick click | R3 |
+| Force strike | F | Y | Triangle |
+| Force push | 2 or Q | RT | R2 |
+| Grab and throw | 3 or E | LT | L2 |
+| Hold the Force | Ctrl | RB | R1 |
+
+**In a saber lock**, press the direction the game shows (WASD, arrows, D-pad, sticks or face buttons), and Space for shake.
+
+| Key | What it does |
+|---|---|
+| F1 | Help bar: by itself, always or never |
+| F5 | One colour for all lightsabers |
+| F7 | Picture shape: as the game draws it, 4:3 or 16:9 |
+| F11 | Full screen |
+
+## Something not working?
+
+**The window closed and came back by itself.** That's normal. The game reached code that wasn't translated yet, so the port is building it in. Leave LightsaberDuelsPC.exe open and it starts the game again.
+
+**Windows warns about an unknown program.** The exe isn't signed. All of its code is in this repository, it never connects to the internet, and [SECURITY.md](SECURITY.md) shows how to check it.
+
+**Texture packs stop loading after a video.** This should be fixed since 0.1.2, but it hasn't been tested in this game yet. Please open an issue if you still see it.
+
+Still stuck? [Open an issue](https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/issues) and add `native_report.txt` from the game's folder. Please never attach game files.
+
+The latest versions were tested in the menus and loading screens, not in a full duel. If something goes wrong in a fight, please open an issue.
+
+## Good to know
+
+<details>
+<summary><b>Use your own button pictures</b></summary>
+
+The game draws its own button icons. To use others, put 32-bit TGA files named `cus_button_a.tga`, `_b`, `_x`, `_y` (and `_aps`, `_bps`, `_xps`, `_yps` for PlayStation) in a `LightsaberDuelsPC_buttons` folder.
+
+</details>
+
+<details>
+<summary><b>Make an HD texture pack</b></summary>
+
+1. Make the folder `LightsaberDuelsPC_textures\dump` next to the game and play. Every picture the game shows is saved there once.
+2. Get [`hdpack.py`](hdpack.py) from this repository. It needs Python and NumPy (`python -m pip install numpy`).
+3. Run `python hdpack.py <the game's folder>`. It makes the pictures 4 times as big (at most 1024 pixels a side) and puts them in `LightsaberDuelsPC_textures`, where the game uses them instead of its own. It leaves out video frames and pictures you made yourself. Run it again after playing more: only new pictures are made.
+4. To undo it, `python hdpack.py <the game's folder> --remove` takes out only the pictures it made.
+
+It uses Real-ESRGAN (`realesrgan-ncnn-vulkan`, on the graphics card) when it finds it, and otherwise Lanczos with a light sharpening.
+
+The pack is made from the game's data: keep it to yourself, and don't share it or add it to this repository.
+
+</details>
+
+<details>
+<summary><b>How it works</b></summary>
+
+This is a static recompilation, not an emulator. `dol2c.py` reads the game's own `main.dol` from **your** extracted disc and translates its PowerPC code into C. It also writes the C code that stands in for the Wii hardware: graphics, sound, the Wii Remote and Nunchuk over emulated Bluetooth, the disc and the save memory. The Zig C compiler turns all of that into a Windows program on your PC.
+
+When the game reaches code that wasn't translated yet, the program saves the address (`native_learned.txt`) or the code it loaded while running (`native_modules\`) and closes. The launcher translates that too, builds again and starts the game again. So the port keeps learning the game as you play it.
+
+</details>
+
+<details>
+<summary><b>Build it from the source</b></summary>
+
+You need Python 3.12 or newer, [Zig](https://ziglang.org) on the PATH, and a processor with AVX2 and FMA (x86-64-v3).
+
+Put this folder, as `LightsaberDuelsPC_update`, next to the extracted disc's `sys` and `files` folders. Then run:
 
 ```
 python LightsaberDuelsPC_update\launcher.py
 ```
 
-The launcher builds the game and starts it, and builds again by itself whenever the game learns new code. `--build` only builds, and `--clean` builds everything again from scratch.
+It builds the game, starts it, and builds again whenever the game learns new code. `--build` only builds, and `--clean` builds everything again from scratch.
 
-`menu.c` is the launcher window (the release's one exe, with the packed `launcher.py` appended to it), laid out like the Battlefront III PC launcher (LAUNCH, settings, controls, controller support), with settings (graphics, picture shape, controls) that starts the launcher. Its first lines show how to build it.
+`menu.c` is the launcher window. `make_release.py` builds it and adds the packed `launcher.py`, so a release is one exe.
 
-## Features
+</details>
 
-- Keyboard and mouse, and Xbox, PlayStation and Switch-style controllers. Their buttons are shown in the game's prompts and in a help bar.
-- Saber locks, Force powers and strikes on buttons or on the right stick, without motion controls.
-- Full screen, 4:3 or 16:9, smooth picture and a choice of processor or graphics chip for drawing.
+## More ports
 
-## HD texture pack
-
-`hdpack.py` makes an HD texture pack from your own copy of the game, on your own PC:
-
-1. Make the folder `LightsaberDuelsPC_textures\dump` next to the game and play. Every picture the game shows is saved there once.
-2. Run `python hdpack.py <the game's folder>`. It upscales the dumped pictures 4x (at most 1024 pixels a side) and puts them
-   into `LightsaberDuelsPC_textures`, where the game shows them instead of its own. Video frames are left out, and so are pictures you
-   made yourself. Run it again after playing more: only new pictures are made.
-3. `python hdpack.py <the game's folder> --remove` takes out only the pictures it made.
-
-It uses Real-ESRGAN (`realesrgan-ncnn-vulkan`, on the graphics card) when it finds it, and otherwise Lanczos with a light
-sharpening. The pack is made from the game's data: keep it to yourself, and don't share it or add it to this repository.
+- [The Force Unleashed II](https://github.com/philippberk3l-ops/tfu2-wii-pc-port) (Wii)
+- [The Force Unleashed](https://github.com/philippberk3l-ops/force-unleashed-psp-pc-port) (PSP)
+- [Lethal Alliance](https://github.com/philippberk3l-ops/lethal-alliance-pc-port) (PSP)
 
 ## Credits
 
-- The launcher window's layout (side bar, LAUNCH button, controller hints) and the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y version
-  numbers follow **xbenjames**' Star Wars Battlefront III PC port: https://github.com/xbenjames/SWBF3-PC
-  No code from it is used here.
-- The Dolphin emulator project: the documentation of the Wii hardware.
-- Zig (the C compiler that builds the game on your PC; the release exe carries it, MIT licence) and PyInstaller (which packs the launcher into an exe).
+- **[xbenjames](https://github.com/xbenjames/SWBF3-PC)**: the launcher's look, the release layout and the version numbers follow their Star Wars Battlefront III PC port. No code from it is used.
+- **The Dolphin emulator project**: the documentation of the Wii hardware.
+- **Zig** (the C compiler that builds the game on your PC; the release exe carries it, MIT licence) and **PyInstaller** (which packs the launcher into an exe).
 
 ## Legal
 
