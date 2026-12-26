@@ -31,6 +31,8 @@ game starts. Some of them:
     A / Cross or LB / L1 = dodge     X / Square = strike            B / Circle = Force push
     Y / Triangle = Force strike      RT / R2 = grab and throw       LT / L2 = block
     RB / R1 = hold the Force         right stick = strike that way  right stick click = thrust
+  TWO PLAYERS: whoever presses first is player 1. Player 2 joins with Back + Start together on another controller, or
+  left click + Space if the keyboard and mouse are free. Then choose Multiplayer in the menu.
   F1 = the help bar: by itself / always / never
   F5 = all lightsabers one colour (the colours are in native_sabers.txt)
   F7 = picture shape: as the game draws it / 4:3 / 16:9
@@ -47,7 +49,7 @@ are never changed.
 CREDITS: the launcher window's look (side bar, LAUNCH button, controller hints), the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y
 version numbers follow xbenjames' Star Wars Battlefront III PC port (github.com/xbenjames/SWBF3-PC); no code from it is
 used. The controller layout follows the one Wastelander121 (github.com/Wastelander121/tfu2-wii-pc-port) made for the TFU2
-port. Thanks also to the Dolphin emulator project (the Wii hardware notes), Zig (the C compiler the exe carries, MIT licence: ZIG_LICENSE.txt) and PyInstaller.
+port, and so do two players and joining. Thanks also to the Dolphin emulator project (the Wii hardware notes), Zig (the C compiler the exe carries, MIT licence: ZIG_LICENSE.txt) and PyInstaller.
 
 LEGAL: not affiliated with, endorsed by or sponsored by Lucasfilm, LucasArts, Disney, Nintendo or any other rights
 holder. Star Wars, The Clone Wars and all related names and marks belong to their owners. Wii is a trademark of

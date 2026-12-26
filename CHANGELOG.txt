@@ -3,7 +3,7 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
-## 0.1.5 (not released yet)
+## 0.1.5
 
 **Controls** (after the TFU2 port's concept; players and joining there are by Wastelander121)
 - Two players on one PC: player 2 presses Back + Start together on a second controller, or left click + Space if the
