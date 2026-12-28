@@ -18,6 +18,9 @@
 
 Play **Star Wars: The Clone Wars - Lightsaber Duels** as a native Windows program. Saber locks, Force powers and strikes are all on buttons. It's a work in progress: not every part has been played through yet.
 
+<p align="center"><img src="docs/screenshots.jpg" alt="Nine screenshots of duels in four arenas: Anakin against Ventress and Dooku, Obi-Wan against Dooku and Grievous" width="100%"></p>
+<p align="center"><sub>Screenshots taken while playing the port, version 0.1.6. The characters and arenas shown belong to Lucasfilm and Disney.</sub></p>
+
 > [!IMPORTANT]
 > **You need your own copy of the game.** No game files are included, and none will ever be provided.
 >
