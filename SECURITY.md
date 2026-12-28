@@ -17,6 +17,10 @@ Everything in the releases is built from the code in this repository, and you ca
 
 ## What they never do
 
+- No extracting: the game's files and archives are read in place from your extracted disc, and no unpacked copies of them are saved.
+  Apart from your saves, settings and reports, only the game's program, translated and built on your PC, lands on
+  your disk. Textures are saved only if you switch
+  that on yourself, to make an HD pack.
 - No network: nothing connects to the internet, nothing is downloaded, no data is sent anywhere. (You can check:
   there's no socket, HTTP or download call in `dol2c.py`, `launcher.py` or `menu.c`.) The window's Releases button
   only hands the project's GitHub address to your own browser.

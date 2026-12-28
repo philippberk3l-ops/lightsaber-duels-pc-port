@@ -1,6 +1,9 @@
 Star Wars: The Clone Wars - Lightsaber Duels - PC (a native PC version of the Wii game)
 
 This is an unofficial fan project. No game files are included, and none will ever be provided. Bring your own copy.
+- No game data is included.
+- The port extracts nothing. You extract your disc once with Dolphin. The game's archives stay packed after that: the port
+  reads them in place and never changes them.
 
 HOW TO INSTALL: you only need LightsaberDuelsPC.exe and your own copy of the game.
 
