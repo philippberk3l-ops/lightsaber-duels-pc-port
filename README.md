@@ -156,6 +156,6 @@ This repository holds only original source code: the translator, the runtime it 
 
 It's free, made by a fan for fun, and not meant to replace the original game or to harm anyone.
 
-**For rights holders:** if Nintendo, Lucasfilm, Disney or any other rights holder has a problem with this project, please [open an issue](https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/issues). I'll take it down.
+**For rights holders:** if Nintendo, Lucasfilm, Disney or any other rights holder has a problem with this project, please contact me first: [open an issue](https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/issues) and I'll answer. If you want it gone, I'll take it down myself.
 
 The port is provided as it is, with no warranty of any kind.
