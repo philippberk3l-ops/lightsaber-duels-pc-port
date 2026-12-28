@@ -7,9 +7,12 @@ Everything in the releases is built from the code in this repository, and you ca
 - **The exe** (`LightsaberDuelsPC.exe`, built from `menu.c`) is the launcher window. It writes the settings files
   (`native_gpu.txt`, `native_menu.txt`, ...), reads the processor's name from the registry to show it, and carries the
   builder, which it puts in `LightsaberDuelsPC_update\LightsaberDuelsPC_launcher.exe` and starts when you press LAUNCH. It also
-  carries the official Zig compiler, unchanged and zipped, which the builder unpacks once into `LightsaberDuelsPC_update\zig`.
+  carries the official Zig compiler, unchanged and zipped, which the builder unpacks once into `LightsaberDuelsPC_update\zig`,
+  and the source of glslang, the Khronos Group's shader compiler, unchanged (`make_glslang.py --compare` checks it
+  against their own release).
 - **The builder** (`LightsaberDuelsPC_launcher.exe`, built from `launcher.py`) reads your own extracted disc, runs the translator
-  (`dol2c.py`) on it, compiles the result with the Zig compiler, and starts the game it built.
+  (`dol2c.py`) on it, compiles the result with the Zig compiler, and starts the game it built. If you choose the Vulkan
+  renderer and your graphics card can do it, it also builds `glslang.exe` from that source (once) and makes the shaders with it.
   It writes only into the game's folder (`LightsaberDuelsPC_update`, `LightsaberDuelsPC_recomp`,
   `LightsaberDuelsPC_build`, `LightsaberDuelsNative.exe`, `native_*.txt`).
 - **The game** (`LightsaberDuelsNative.exe`, built on your PC) reads the game files, and writes its saves, settings and reports
@@ -22,11 +25,11 @@ Everything in the releases is built from the code in this repository, and you ca
   your disk. Textures are saved only if you switch
   that on yourself, to make an HD pack.
 - No network: nothing connects to the internet, nothing is downloaded, no data is sent anywhere. (You can check:
-  there's no socket, HTTP or download call in `dol2c.py`, `launcher.py` or `menu.c`.) The window's Releases button
+  there's no socket, HTTP or download call in `dol2c.py`, `launcher.py`, `menu.c`, `make_glslang.py` or `make_release.py`.) The window's Releases button
   only hands the project's GitHub address to your own browser.
 - No changes to Windows: no registry writes (the launcher window only reads the processor's name), no services, no start-up entries, no administrator rights needed.
 - The game files themselves are never changed.
-- The only programs started are Zig (to compile), the game it built, and the builder. The launcher window also opens
+- The only programs started are Zig and `glslang.exe` (to compile), the game it built, and the builder. The launcher window also opens
   the game's folder or a report in Explorer or Notepad when you press those buttons.
 
 ## Checking a release

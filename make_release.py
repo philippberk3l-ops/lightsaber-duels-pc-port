@@ -3,10 +3,11 @@
   python tools/make_release.py <game folder> <out folder>
 
 <game folder> is the folder with the update folder (TFU2PC_update or LightsaberDuelsPC_update) in it.
-Needs PyInstaller (pip install pyinstaller) and Zig.
+Needs PyInstaller (pip install pyinstaller) and Zig. Nothing is downloaded.
 Writes into <out folder>: the one exe (the window launcher from menu.c, carrying the builder: launcher.py with the
-translator, VERSION.txt and, for TFU2, the font inside), a zip with the exe(s) and the small files beside them, and SHA256SUMS.txt.
-No game file is ever put in: only the files named below.
+translator, VERSION.txt and, for TFU2, the font inside, and the source of glslang, which the player's PC
+builds if Vulkan is chosen), a zip with the exe(s) and the small files beside them, and SHA256SUMS.txt.
+No game file and no compiled shader is ever put in: only the files named below.
 """
 import hashlib
 import os
@@ -17,14 +18,20 @@ import tempfile
 import zipfile
 
 GAMES = {
-    "TFU2PC": {"inside": ["TFU2PC_update/dol2c.py", "TFU2PC_update/VERSION.txt", "TFU2PC_font_western.bin", "TFU2PC_font_license.txt"],
+    "TFU2PC": {"inside": ["TFU2PC_update/dol2c.py", "TFU2PC_update/VERSION.txt", "TFU2PC_update/VULKAN_LICENSE.txt",
+                          "TFU2PC_update/GLSLANG_LICENSE.txt", "TFU2PC_update/tools/glslang-16.0.0-source.tar.xz",
+                          "TFU2PC_font_western.bin", "TFU2PC_font_license.txt"],
                "beside": ["TFU2PC_update/README.txt", "TFU2PC_update/CHANGELOG.txt", "TFU2PC_update/VERSION.txt",
+                          "TFU2PC_update/VULKAN_LICENSE.txt", "TFU2PC_update/GLSLANG_LICENSE.txt",
                           "TFU2PC_font_western.bin", "TFU2PC_font_license.txt"],
                "launcher": "TFU2PC_update/tools/launcher.py", "menu": "TFU2PC_update/tools/menu.c",
                "menu_flags": ["-DGAME_TFU2"], "zip": "TFU2-Wii-PC"},
-    "LightsaberDuelsPC": {"inside": ["LightsaberDuelsPC_update/dol2c.py", "LightsaberDuelsPC_update/VERSION.txt"],
+    "LightsaberDuelsPC": {"inside": ["LightsaberDuelsPC_update/dol2c.py", "LightsaberDuelsPC_update/VERSION.txt",
+                                     "LightsaberDuelsPC_update/VULKAN_LICENSE.txt", "LightsaberDuelsPC_update/GLSLANG_LICENSE.txt",
+                                     "LightsaberDuelsPC_update/glslang-16.0.0-source.tar.xz"],
                           "beside": ["LightsaberDuelsPC_update/README.txt", "LightsaberDuelsPC_update/CHANGELOG.txt",
-                                     "LightsaberDuelsPC_update/VERSION.txt"],
+                                     "LightsaberDuelsPC_update/VERSION.txt", "LightsaberDuelsPC_update/VULKAN_LICENSE.txt",
+                                     "LightsaberDuelsPC_update/GLSLANG_LICENSE.txt"],
                           "launcher": "LightsaberDuelsPC_update/launcher.py", "menu": "LightsaberDuelsPC_update/menu.c",
                           "menu_flags": [],
                           "zip": "Lightsaber-Duels-PC"},
@@ -71,7 +78,7 @@ def main(game_dir, out):
         # [window exe][builder][8 bytes builder size][b"NATIVELA"]. The window puts the builder in the update folder.
         exe = os.path.join(out, prefix + ".exe")
         subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-O2", "-municode", "-Wl,--subsystem,windows",
-                        *g["menu_flags"], src(g["menu"]), "-lgdi32", "-luser32", "-lshell32", "-ladvapi32", "-o", exe], check=True)
+                        *g["menu_flags"], src(g["menu"]), "-lgdi32", "-luser32", "-lshell32", "-ladvapi32", "-lole32", "-o", exe], check=True)
         if os.path.isfile(exe[:-4] + ".pdb"):
             os.remove(exe[:-4] + ".pdb")
         with open(os.path.join(tmp, prefix + "_launcher.exe"), "rb") as f:

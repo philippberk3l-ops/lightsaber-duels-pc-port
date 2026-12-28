@@ -444,6 +444,12 @@ class Translator:
         if op == 31:
             xo = (w >> 1) & 0x3FF
             names = {"d": R(d), "a": R(a), "b": R(b), "s": R(d), "sh": b}
+            if xo == 20:  # lwarx: one guest CPU owns the reservation at a time
+                return f"{{ uint32_t ea = {ea_x(a, b)}; g_reservation_addr = ea & 0x3FFFFFFFu; g_reservation_valid = 1; {R(d)} = MEM_READ32(ea); }}  /* lwarx */", True, False
+            if xo == 150:  # stwcx.
+                return (f"{{ uint32_t ea = {ea_x(a, b)}; int success = g_reservation_valid && g_reservation_addr == (ea & 0x3FFFFFFFu); "
+                        f"g_reservation_valid = 0; if (success) MEM_WRITE32(ea, {R(d)}); "
+                        f"ctx->cr[0] = (uint8_t)((success ? CR_EQ : 0) | ((ctx->xer >> 31) & 1u)); }}  /* stwcx. */"), True, False
             if (xo & 0x1FF) in X_CARRY:
                 return X_CARRY[xo & 0x1FF].format(**names) + (cr0(R(d)) if rc else ""), True, False
             if xo in X_LOADS_U:
@@ -1219,7 +1225,8 @@ def write_output(dol, outdir, per_file=400, log=print, extra=(), progress=None, 
     tr = Translator(set(entries), save_ctx, load_ctx)
     stats = {"total": 0, "ok": 0, "missing": collections.Counter()}
     files = {"runtime.h": RUNTIME_H, "runtime_main.c": RUNTIME_MAIN_C.replace("@@SELF_SUM@@", "%08X" % SELF_SUM).replace("@@GPU_API@@", GPU_API),
-             "recomp_gpu.c": GPU_C.replace("@@GPU_API@@", GPU_API)}
+             "recomp_gpu.c": GPU_C.replace("@@GPU_API@@", GPU_API).replace("@@SMAA@@", smaa_c()).replace("@@TAA@@", taa_c()),
+             "recomp_vk.c": VK_C.replace("@@GPU_API@@", GPU_API).replace("@@VK_CODE@@", vk_code_c())}
 
     funcs_h = ['#pragma once\n#include "runtime.h"\n\n'
                'void rt_gestures(CPUContext *ctx, uint32_t dev);\nvoid rt_lock_update(int kind);\n']
@@ -1249,7 +1256,8 @@ def write_output(dol, outdir, per_file=400, log=print, extra=(), progress=None, 
     disp += [f"    {{0x{s.addr:08X}u, 0x{s.end:08X}u}},\n" for s in dol.text_sections()]
     disp += ["};\n", f"const unsigned g_text_n = {len(dol.text_sections())}u;\n",
              f"const uint32_t g_entry_point = 0x{dol.entry:08X}u;\n",
-             f"const uint32_t g_func_count = {len(table)}u;\n\n", DISPATCH_C]
+             f"const uint32_t g_func_count = {len(table)}u;\n",
+             "const uint32_t g_save_ctx_fns[] = {" + "".join(f"0x{a:08X}u, " for a in sorted(save_ctx)) + "0};\n\n", DISPATCH_C]
     files["dispatch.c"] = "".join(disp)
 
     probe = dol.text_sections()
@@ -1349,6 +1357,7 @@ void *rt_savepoint(CPUContext *ctx, uint32_t context_addr, uint32_t resume_pc);
 void rt_save_context(CPUContext *ctx);
 void rt_load_context(CPUContext *ctx);
 int rt_has_function(uint32_t addr);
+void (*rt_lookup_fn(uint32_t addr))(CPUContext *);
 void rt_psq_load_int(CPUContext *ctx, int fd, uint32_t ea, int w, int i);
 void rt_psq_store_int(CPUContext *ctx, int fs, uint32_t ea, int w, int i);
 extern uint32_t g_spr[1024];
@@ -1407,22 +1416,47 @@ uint32_t rt_far_read(uint32_t a, int bits);
 void rt_far_write(uint32_t a, uint32_t v, int bits);
 #define RT_NEAR(a) __builtin_expect(((a) & 0x3FFFFFFFu) < 0x01800000u, 1)
 #define RT_M1(a) (mem1 + ((a) & 0x3FFFFFFFu))
-static inline uint8_t MEM_READ8(uint32_t a) { return RT_NEAR(a) ? *RT_M1(a) : (uint8_t)rt_far_read(a, 8); }
+/* The second memory (64 MB at 0x90000000) straight too: only the hardware and bad addresses go to the runtime. */
+extern uint8_t mem2[];
+#define RT_MEM2(a) (((a) & 0x3FFFFFFFu) - 0x10000000u < 0x04000000u)
+#define RT_M2(a) (mem2 + (((a) & 0x3FFFFFFFu) - 0x10000000u))
+static inline uint8_t MEM_READ8(uint32_t a) { return RT_NEAR(a) ? *RT_M1(a) : RT_MEM2(a) ? *RT_M2(a) : (uint8_t)rt_far_read(a, 8); }
 static inline uint16_t MEM_READ16(uint32_t a) {
     if (RT_NEAR(a)) { uint16_t v; memcpy(&v, RT_M1(a), 2); return __builtin_bswap16(v); }
+    if (RT_MEM2(a)) { uint16_t v; memcpy(&v, RT_M2(a), 2); return __builtin_bswap16(v); }
     return (uint16_t)rt_far_read(a, 16);
 }
 static inline uint32_t MEM_READ32(uint32_t a) {
     if (RT_NEAR(a)) { uint32_t v; memcpy(&v, RT_M1(a), 4); return __builtin_bswap32(v); }
+    if (RT_MEM2(a)) { uint32_t v; memcpy(&v, RT_M2(a), 4); return __builtin_bswap32(v); }
     return rt_far_read(a, 32);
 }
-static inline void MEM_WRITE8(uint32_t a, uint32_t v) { if (RT_NEAR(a)) *RT_M1(a) = (uint8_t)v; else rt_far_write(a, v, 8); }
+/* The graphics write pipe (0xCC008000): millions of command words a second at high frame rates - straight into its 32 bytes
+   here (each one called the runtime before: a tenth of the game thread); rt_pipe_full hands a full block over. */
+extern uint8_t rt_wgp[40];
+extern unsigned rt_wgp_n;
+extern int rt_pipe_on;
+void rt_pipe_full(void);
+#define RT_PIPE(a) (((a) & ~0x1Fu) == 0xCC008000u && rt_pipe_on)
+static inline void MEM_WRITE8(uint32_t a, uint32_t v) {
+    if (RT_NEAR(a)) *RT_M1(a) = (uint8_t)v; else if (RT_MEM2(a)) *RT_M2(a) = (uint8_t)v;
+    else if (RT_PIPE(a)) { rt_wgp[rt_wgp_n++] = (uint8_t)v; if (rt_wgp_n >= 32) rt_pipe_full(); }
+    else rt_far_write(a, v, 8);
+}
 static inline void MEM_WRITE16(uint32_t a, uint32_t v) {
-    if (RT_NEAR(a)) { uint16_t b = __builtin_bswap16((uint16_t)v); memcpy(RT_M1(a), &b, 2); } else rt_far_write(a, v, 16);
+    uint16_t b = __builtin_bswap16((uint16_t)v);
+    if (RT_NEAR(a)) memcpy(RT_M1(a), &b, 2); else if (RT_MEM2(a)) memcpy(RT_M2(a), &b, 2);
+    else if (RT_PIPE(a)) { memcpy(rt_wgp + rt_wgp_n, &b, 2); rt_wgp_n += 2; if (rt_wgp_n >= 32) rt_pipe_full(); }
+    else rt_far_write(a, v, 16);
 }
 static inline void MEM_WRITE32(uint32_t a, uint32_t v) {
-    if (RT_NEAR(a)) { uint32_t b = __builtin_bswap32(v); memcpy(RT_M1(a), &b, 4); } else rt_far_write(a, v, 32);
+    uint32_t b = __builtin_bswap32(v);
+    if (RT_NEAR(a)) memcpy(RT_M1(a), &b, 4); else if (RT_MEM2(a)) memcpy(RT_M2(a), &b, 4);
+    else if (RT_PIPE(a)) { memcpy(rt_wgp + rt_wgp_n, &b, 4); rt_wgp_n += 4; if (rt_wgp_n >= 32) rt_pipe_full(); }
+    else rt_far_write(a, v, 32);
 }
+extern uint32_t g_reservation_addr;
+extern int g_reservation_valid;
 #ifdef NAN_SAME                                           /* (for tests) "not a number" always looks the same in memory */
 #define NAN_FIX(d) ((d) != (d) ? (double)__builtin_nanf("") : (d))
 #else
@@ -1448,21 +1482,25 @@ static inline void rt_psq_store(CPUContext *ctx, int fs, uint32_t ea, int w, int
     if (!w) mem_write_f32(ea + 4, ctx->ps1[fs]);
 }
 /* The same for the translated code: only an access outside the first memory notes where it is (g_pc). */
-static inline uint8_t P_MEM_READ8(uint32_t pc, uint32_t a) { if (RT_NEAR(a)) return *RT_M1(a); g_pc = pc; return (uint8_t)rt_far_read(a, 8); }
+static inline uint8_t P_MEM_READ8(uint32_t pc, uint32_t a) { if (RT_NEAR(a)) return *RT_M1(a); if (RT_MEM2(a)) return *RT_M2(a); g_pc = pc; return (uint8_t)rt_far_read(a, 8); }
 static inline uint16_t P_MEM_READ16(uint32_t pc, uint32_t a) {
     if (RT_NEAR(a)) { uint16_t v; memcpy(&v, RT_M1(a), 2); return __builtin_bswap16(v); }
+    if (RT_MEM2(a)) { uint16_t v; memcpy(&v, RT_M2(a), 2); return __builtin_bswap16(v); }
     g_pc = pc; return (uint16_t)rt_far_read(a, 16);
 }
 static inline uint32_t P_MEM_READ32(uint32_t pc, uint32_t a) {
     if (RT_NEAR(a)) { uint32_t v; memcpy(&v, RT_M1(a), 4); return __builtin_bswap32(v); }
+    if (RT_MEM2(a)) { uint32_t v; memcpy(&v, RT_M2(a), 4); return __builtin_bswap32(v); }
     g_pc = pc; return rt_far_read(a, 32);
 }
-static inline void P_MEM_WRITE8(uint32_t pc, uint32_t a, uint32_t v) { if (RT_NEAR(a)) *RT_M1(a) = (uint8_t)v; else { g_pc = pc; rt_far_write(a, v, 8); } }
+static inline void P_MEM_WRITE8(uint32_t pc, uint32_t a, uint32_t v) { if (RT_NEAR(a)) *RT_M1(a) = (uint8_t)v; else if (RT_MEM2(a)) *RT_M2(a) = (uint8_t)v; else { g_pc = pc; rt_far_write(a, v, 8); } }
 static inline void P_MEM_WRITE16(uint32_t pc, uint32_t a, uint32_t v) {
-    if (RT_NEAR(a)) { uint16_t b = __builtin_bswap16((uint16_t)v); memcpy(RT_M1(a), &b, 2); } else { g_pc = pc; rt_far_write(a, v, 16); }
+    uint16_t b = __builtin_bswap16((uint16_t)v);
+    if (RT_NEAR(a)) memcpy(RT_M1(a), &b, 2); else if (RT_MEM2(a)) memcpy(RT_M2(a), &b, 2); else { g_pc = pc; rt_far_write(a, v, 16); }
 }
 static inline void P_MEM_WRITE32(uint32_t pc, uint32_t a, uint32_t v) {
-    if (RT_NEAR(a)) { uint32_t b = __builtin_bswap32(v); memcpy(RT_M1(a), &b, 4); } else { g_pc = pc; rt_far_write(a, v, 32); }
+    uint32_t b = __builtin_bswap32(v);
+    if (RT_NEAR(a)) memcpy(RT_M1(a), &b, 4); else if (RT_MEM2(a)) memcpy(RT_M2(a), &b, 4); else { g_pc = pc; rt_far_write(a, v, 32); }
 }
 static inline double P_mem_read_f32(uint32_t pc, uint32_t a) { uint32_t v = P_MEM_READ32(pc, a); float f; memcpy(&f, &v, 4); return f; }
 static inline double P_mem_read_f64(uint32_t pc, uint32_t a) {
@@ -1559,15 +1597,28 @@ static int func_matches(const FuncEntry *e)
     return 1;
 }
 
+/* The last places looked up: (address << 32 | table index + 1), for the code that was there from the start
+   (chk < 0, never replaced) - a pointer call then needs no search of the 27000 entries. */
+static uint64_t g_ic[8192];
 void call_indirect(CPUContext *ctx, uint32_t addr)
 {
+    uint64_t *slot = &g_ic[(addr >> 2) & 8191u];
+    const uint64_t c = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if ((uint32_t)(c >> 32) == addr && (uint32_t)c) {
+        g_funcs[(uint32_t)c - 1u].fn(ctx);
+        return;
+    }
     size_t lo = 0, hi = sizeof g_funcs / sizeof g_funcs[0];
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
         if (g_funcs[mid].addr == addr) {
             while (mid > 0 && g_funcs[mid - 1].addr == addr) mid--;
             for (; mid < sizeof g_funcs / sizeof g_funcs[0] && g_funcs[mid].addr == addr; mid++)
-                if (func_matches(&g_funcs[mid])) { g_funcs[mid].fn(ctx); return; }
+                if (func_matches(&g_funcs[mid])) {
+                    if (g_funcs[mid].chk < 0 && (mid + 1 >= sizeof g_funcs / sizeof g_funcs[0] || g_funcs[mid + 1].addr != addr) && (mid == 0 || g_funcs[mid - 1].addr != addr))
+                        __atomic_store_n(slot, (uint64_t)addr << 32 | (uint64_t)(mid + 1), __ATOMIC_RELAXED);
+                    g_funcs[mid].fn(ctx); return;
+                }
             break;
         }
         if (g_funcs[mid].addr < addr) lo = mid + 1; else hi = mid;
@@ -1585,6 +1636,23 @@ uint32_t rt_nearest_function(const void *at, uintptr_t *off)
         if ((uintptr_t)at >= (uintptr_t)g_funcs[i].fn && d < *off) { *off = d; best = g_funcs[i].addr; }
     }
     return best;
+}
+
+/* The translated function for this address (NULL: none): the interpreter calls known code natively */
+void (*rt_lookup_fn(uint32_t addr))(CPUContext *)
+{
+    size_t lo = 0, hi = sizeof g_funcs / sizeof g_funcs[0];
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (g_funcs[mid].addr == addr) {
+            while (mid > 0 && g_funcs[mid - 1].addr == addr) mid--;
+            for (; mid < sizeof g_funcs / sizeof g_funcs[0] && g_funcs[mid].addr == addr; mid++)
+                if (func_matches(&g_funcs[mid])) return g_funcs[mid].fn;
+            return NULL;
+        }
+        if (g_funcs[mid].addr < addr) lo = mid + 1; else hi = mid;
+    }
+    return NULL;
 }
 
 int rt_has_function(uint32_t addr)
@@ -1632,6 +1700,647 @@ def newer_self(log=print):
     return mod
 
 
+
+# SMAA 1x (Jorge Jimenez et al., MIT licence - see SMAA_LICENSE): its shader and its two lookup pictures, packed. They go into
+# recomp_gpu.c as they are (the launcher's Anti-Aliasing: SMAA).
+SMAA_LICENSE = """Copyright (C) 2013 Jorge Jimenez (jorge@iryoku.com)
+Copyright (C) 2013 Jose I. Echevarria (joseignacioechevarria@gmail.com)
+Copyright (C) 2013 Belen Masia (bmasia@unizar.es)
+Copyright (C) 2013 Fernando Navarro (fernandn@microsoft.com)
+Copyright (C) 2013 Diego Gutierrez (diegog@unizar.es)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software. As clarification, there is no
+requirement that the copyright notice and permission be included in binary
+distributions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+"""
+SMAA_PACKED = {
+    "hlsl": (
+    "eNrtfft3GkeW8O/+KyqZ863BBiSQ7GTkeCZYwrJm9DpCjpNN/Ok00EDHQDPdYITW87/vfVV1VT94yNJM9uz6+Eii6br1unXf99bOs2dP1DN1GE6XUTAYzlTp"
+    "sKwau/U99bcwGvjqb8HYn/h3qvQ7fvwxiJbhp3mtG47Lhc1iX53UVKs79D97URR42Db2g8HE6wahbx7/OBh7wWgVqDf+yJ+oMy9GGJ0x/v5xPgnuvKjmx0WN"
+    "3vrRxJv0QnXuYT+hKvX5yeTHcdCNwjjsz1Z1ehT4g1Adz2eBH0U48R4+GLgdY9tLPxoHcRyEExXEauhHfmepBpE3mfm9iupHvq/CvuoOPVi3ipqFypss1dSP"
+    "YmgQdmZeMAkmA+WpLowB4c2GAAZHt/AiH17uKS+Ow27gATzVC7tz2IiZN8P++sHIj1VpNvTVt21p8W2ZOun53kgFEwboK/2tWgSzYTifqciPZ1HQRTAVeK87"
+    "mvdwGPrrUTAOpBNsTmsTA1yEN49hHjjaihqHvaCPv32a3HTeGQXxsKJ6AULvzGfwMMaHXX+CrWA2O2GkYn80QgiBHyNAWB57jPQazmGKKzuTtcLe1WIYjt35"
+    "wFr159EEevV7Mj7Y8zikfn/3uzNshi364WgULnCO3XDSC3Bq8YFs4TV873XCzz5NixFhEs5g1DwU3JFpss3yVTz0YBodX5YP+uf19szkFM513olngAwB7Mc0"
+    "jKjf9Ixrqhmr7siLgn7Q9XhPZohJCA76noSwX/+YB5GPew9feTNqnztaa6DZsXWCiRctk/3JHY1elXct1b54e/2hedVSJ211eXXx08lR60h922zD528r6sPJ"
+    "9buL99cK3rhqnl//oi7equb5L+rvJ+dHFdX6+fKq1W6riyuEdnJ2eXrSgscn54en749Ozo/VG2h6fnGtTk/OTq4B7vUF9SnQTlpthHfWujp8Bx+bb05OT65/"
+    "qSCstyfX5wj57cWVaqrL5tX1yeH70+aVunx/dXnRbsEgjgDy+cn52yvoqHXWOr+uQcfwTLV+gg+q/a55eoq9Ibjme5jGFQ5UHV5c/nJ1cvzuWr27OD1qwcM3"
+    "LRhf881pi3uD2R2eNk/OKuqoedY8blGrCwBEk8Q3eZjqw7sWPsVem/D/8Prk4hznc3hxfn0FHysw3atr0/rDSbtVUc2rkzauzNurizOaKa4uNLogOND0vMWA"
+    "cOXdDYJX8PP7dsvAVEet5imAa2Njmat+Hzd558mTJztM9zP/bvgf/SE/9HP3rbzWO/L7yxf48Rt++mKe/+a89VtOc3y3VIV/+Ndv9N4Xef//J+3lU173v+lu"
+    "oNmX33a+cHtosHPzmwZgPmUAYM9lGcYX6/+OLApDsD6lIXyRtduRD1/k5448Ur/dQM/OJwSRuw3Ov5Y6V+8A4QET4O+jpEFbvVdv1KU6UT/DF6fw5ExdKDgO"
+    "8PoFfL5Qx/DdITTF7xDANXzGT/gT0AOeHMupL/o3nM2mBzs7i8WiljD/nXjseTvS8l1QUQt/BI+JmnpR7xs9r3dAy9QynD8F0tgPJkiNgADNu0x/gEIPfKZo"
+    "QFN7fqTmUyJl0XzCzBGIvBfP4DcCm4ZA3TojQ6eAssBJAhLRQmpyctg6AD4BAsN82gNaOhlUFNLNcQfgQk/01FedcDZkwo5MVMg80dtp5MMUpnNktzP/djYH"
+    "VvkNsoilGntLZOQTkIf6EXCiz8CZiEWG+s+axVFkLkMY/WyIYsAUGLkfVxBEMCF2BdMGMk/zI/ZkOFLxvy/BBMb2pZr5tx6BPucDLGj3q2qfNZvPWr2Bf+TP"
+    "fNor9XF9u/v2J9/60F987d9+2a7dNv3xzN6AUIkyzwcfOeihN+rOR541yUeaXwe7fdz56Rme48w6YTQMw56eLUzuh43xZQ0mgqCIqCgoex7CsSLRxPe6Q/Ur"
+    "YvtHwv4ARMdwMcEzAgeKhZTg1h/JCampK/t8xnQKQzpQd3hKQEeYDFDQRaLhez2UV/4x93pEOLzPYdDjtwEYEYtRCD/lMPcCbxBOvJE+l78ADfrsy3lEVANB"
+    "WeP2GA5jyFC7sGQxH/IDNZqPPRR4RyDNwf+eP50Na3LIl0BbgGDEKJaBKAwqBv4FoxsFs+UOiGL9MBp7ExHNUAyswlegwUwGOzDgaDrxYyJqswiWIuz3gTzE"
+    "oQrnkSIyBPJej5ESKRX0DkTUGiCSzHAiy94BkR5BxXNc8CXCmHogcCJegxwKIjgImKGmMFV1hBNJLwJ0M49h+KMlS81AdgGsAlERtpEIIAqXMMYxr19cM/BO"
+    "YZ1WgBuHwAP82yloAgFtgTfhtUy1qTDWYY8gC4OaGKvPARF87pAnm9cS3p/Q8JIxHdKurZ7jOIQJJgPD9bQ659F0h4AKXjWcQBtn2m8BPEjm3U8g5AN2R/GB"
+    "+n0O8ACNCXFSfdv8YQAKdQRagdf7jLJ7QJgHgjywvXhIIwtAhwRNkgY9jcIu4ArhEYx0josJ54w2fOZPsXkPh94NQV3tzmCcJfj8FNgqyPsAWMPyiTSo68Yt"
+    "KXvI7nqodMBJw6HSoTErRVyO+DLO7ptyTV18ws+gn4z82dNYDcJvNMeq12hW/SCC6eshIapGPvY6W4Tq6vhNE3jqGPQgmDccFeSPM1SMZ4zdw3CEZ1jTHYsZ"
+    "4LQT2lmz2OTJRB39XN/Fowm/6xU6IogJuAUe9Ol2RP3glASZmMPXLGikWXkxqe3noPGcNNXx5Xs4mHM8thmAcBh8f8zEqDtjtOr4Gl4MXB1InDXeC+7h5054"
+    "q/Ze7rrjpbX24GxlxwxUJhx9xhGg7LJ2iSqK5A6gUKDSIR5MfB/1wDgYz0egkPrhPB4tzcAaNfWGRKKC3SnsR40R3UHT7I586KmnB0ZMoB/BXGrqiPG6H9Jk"
+    "ECfwXZqsN5oOPRKqJv7I4NIe49IENseg0ihk+o6tEJni+ZT0aXiEIpvwb0toq+ihPIVxeTDWpzT0pzH03R3i5xrxAy2TAuAxHBPq4Om1AHmKklmPZDQN7vD5"
+    "czDzIOeK2VThjYBkw2pH/oBI7dFRm00zNIvlU7YSyPoL+pmxrRRFnpLM6GB7n/BF44ozFuiE6AIsMC6WMyHiQ7CYU78LRoZkm4CnBj1fTABju6dfBC1pdigR"
+    "R0h+CtdSTsebwxf0zZvDfQ0I2k2Rnnz2R2AqCngCQ++zsK1wykR5wiwLrDMz5KFC72C1psHUH4HAbM7oB5Tu9YgEJSZ8jhC/PEC2SRV4bxd4BPEN4cdA2JAY"
+    "iSFKeRreGHAc7CIjZfNrMJzQu2ZJ9sFKAzsJp3M6guU2eB8zSuMIYe9h34ELkBwCXYBNZzy1F7XZh2/NSAmVwRI6Cf4xB9NcGH1KqSu4Pi/3qx1gvST2x7Ru"
+    "GhjYn/pVIumZzmFBjw/PU4hDhB9OkjedjgLSPzRwFm46cxRgUAIBztAd0sqCFS4E1pGA1vBIxfK6sEeyA2PgJ6ORWTeanLWgNdUmXEFMdJC/TQt6ib08xf6A"
+    "mgLwoDs0B5nEjg5wyz4MlVgSjUlDMUPjbV2g4UyVGATMtgPSVtcwe54pLaY+Gprt4b+E9ZH+SSRXK25ls5wvGBVkfPAaCqPYgFdQLaJg5icYgugYA++rMMel"
+    "Pm8JOcOJ7lhscDwwBKhVUsVSNsMUK55ZuzwJ/6kqYVMSVWiGaLyECSD3BiTAgciIE2D00ghVbHwTOQYRbK1pV9KYihuN6Iq27IUHpxoEJoMY+KVsvGLDJwu8"
+    "OJqBNwaZKJ56Xd9BTq3CHxB9REkWFx8YVZxeFs2+aSN3EhEru4MxWLJHPfUMjALP6KDCzE2nL4Hf+X0USRPjN65obajtFEyhEB9nYI4gK7jDk0FdAAN6wmVo"
+    "ifgrlvWXQto8NAdP+sFgLqJcDxB5gtzhQr6HnRIhQANj2YU0i1maKAvptE3amkuDqyMYebBjB452hxO7eXfaPr3Zy3+8X/D4pp754pjAuFaK5It9+sL+7pkq"
+    "tX0WOm/Y9Nu6+alNS+Q8u2zDHsF0yg65nOCGoyJDK0HmEbdXNDG3rm9OLz4kimnp/73c1QdKSH+5qOFZ6+jk/Zlp+P3GDd+Bldjq8c8vNm34/hTsv1bDP+c0"
+    "1G1Ru/BviUA6U/8ToxDDvcJZXF+dHILUAXx/tl+q13bBQFlvfL9bA/mSP33X4A/ykD6WC2FmscL52loD5x3xNoA3io7St9ZUEvNAetC90I+1gIoHroOoP/bA"
+    "R1dBnRNlEHxkjsYkINICXr0AUZ1FxW7YIxWqB/xowMY1UAUn4Ma648MSjIHozHCtgbIlx0z73ibkpAGgo7lf0eouOuJmAYlvsxmbJ0Bn73FfzrkEXVrsK3C+"
+    "h+GCzrM/wTd7xTITyyzI3YTYaHBer8dUvAssJMQ5lFMnXmgIjCyXiDnY4u4dGP+b162fb9qtU3AmlFieKYtcU4sGxS3brSb4Yla0zcipgL2TAbZHqWOE9Hsp"
+    "a65Fd9rnOFGCuD8Nhbo9fN++vji7aZ8yf5cRkXghQPrziZiSO0RJI3Aw9s32fEcYwgJiPmFn/o4iPOgBogyLcBCDDWAs3sFaWjSeeZ8QV0dh+An165AXv39b"
+    "0XIMYsIC1H8wUQWsxeGa9PxxaGAdDv3uJ3S50v7KRIDbg5BGspjGkAWiJ6pO4POrTtEsQ0KXUZm+B+6OGrkxG/EZAIQOyOBN84zC3rwLX6xUrJ0pMiOKQaYD"
+    "o8MwFPnL3toZawcoM2AfCWiDzK6+aAbhqB4ampGQNPtnF3misFgvkLWt65v1pFf+XMsRshPRBp3IILggZYHFmkFUAz5CRo2nzCiEtphNxpOA5Jg7WgzQT7rB"
+    "SAt7WsEiuwf1AaECcRfohI31tqzF1KpMUhUYrLz4ExB5v0veWMRgPiGBeER89FezHkiUDueiYVF3Iud0fIHCyIteaLKyavWRPJ20MiwSklivj522J4awD0hU"
+    "bbMQGktjscyQtGNsBKCCA47i4dcKzzjkSYzmkW290kZHr6wVWI3OiF9FfWXOl0xbs6Cjk8MmekNf6ZOtOQgLsRNYDzCrGjE9K+4nsqKtZncyg5Q1KZh3SRvU"
+    "ynqaRaYwESB5fyEwgK3gvwfIXGB3TwA1kREOQnu2MEgQ6jRPekpkCow4U/RagY4RkkmIrC1iXwepPdAqdWJpkC/Z5F6xNh7Ij6FTIXG9CVEpMqrZR6th0VHW"
+    "bRIKapmNSGWig+TQLWsvZUSGYl6JmuVaucBACeElKCa75xlGaDRl3neBB4SlA/u0JMo7GIJVl1YGJr4knRAkfljCPirKIAIkS6B31yzVYbRsnR+fnLfsaQH0"
+    "3wVZOtjFbKaNUSzPtCA84m/inSempkkpEXjU4vjFo9bhBYrArdOLQwgUEHtIBPszgiAfMFJoshJr+UGvf55RDI2OoM0vWbdHVEVESKEWWp3QEFdh07SxZJG9"
+    "GBe9fqv7QCPHLE0ghMBoUkb8Ex0AMzIRzGOPVETET628SQe2CgfrN0UzGsCwFHvLhtKzRajuPCJPCk9AL+XbkIlXRbg2TgpR4ykG2ZAMcoL8G612YV/arDaw"
+    "XbafOoNIPLEVw67hZAssxEfLQ/tj+/2bdhPiWlqgxQAxarWT776o9p8wauAQhgg06G80D44oSA/WduI9R8/c86xzN+cRPjWdqV38UVK7tcaLiqrirzI91xoB"
+    "SP70f7ecdAZf16lZlZupTLNGRfF/3UxaAh4C3ebNMfQGKVM8R2EJLdQgtlZnIfyfKjBB3wZwjmFFUMruxSkjKK+GmszR6KUx8YzFWrZbkkGmQ1JSPg3G861l"
+    "XolUsKIUPK9LQuFOD9yQaBqNd+p71SZ645pinKiesfevGkyq5vxX92rTXl8G1C1iC2DNoOgutKsHKa7QznIFdMT5BumYJcAJZaZw1oZGjVt+Uz5oiiBNZJbs"
+    "VumRPJRI+1Ui2wfsegAySCq1Kj0rp96o1fGdo72j+u5NGwwvR82ro5szUE1PBKEvm9fXratzlRjruGWdYWPL+sqWNrKQHISHileNjdQ6iM0cB+gLueNYnH5s"
+    "T8EFNrJT9sBZOhhMMu29wZliTArLiiI1UlDGLLTXDLfq4IClAVz0CxoIYGrmnXHseVc+DTR9GhIlhOZKCihORfvPwJELImGCJEjA8PyQ1uIKJMJY0iuDp8bT"
+    "JvwuOqUqYqak7xPjLFljgS8AyY0wbjTx8wAPb+rAFIOCc4pgETujZiDSMzFp6NRHaotxM4SLeslJRghiHZ3YK9ccxYHMu7plP9SS5zwCkgEcAx4QQ+ppUYeF"
+    "DxLcAubeLE/3EzNIRYtxM2ReY5ikfq0iVuOh4W/kX+p9htPqDQgf+iAfslVb2qI/TE+VkBNHrAGRIXMZ+CONBmIFEK5WTvHl/hxep0NfvzU+C2eRaRq0vLIm"
+    "2mAMFvdZ6O6f4Z1GvUA7Ir8udIQVAwRsGDT60kjTIrJgQTMLasMx5o+ODg7pg4kEuV4fWMELzXVzuKueldfDDfR7rDobaYi8y3QIS0iEbGt9xyxbb0sxm+Ks"
+    "pjg2TVk1FvJ2GecroBi9se+QXnlEph5Yi5jgSU/QiHmZNqAgdArEmKXFeL2moPRqj6NpQRusJRdxfZ6IBb5LbqfsUmrJIlcGObDlibd/MkJFRqrgAMlzaJw8"
+    "omc5skZW1MgVLp5XN5VCMmKIkUXqIlXUtViBD/e+YwmFHiaiBjzcIwllz5VQdhMxJRdiNXkIkG2I+xX1koQXG+KjzJqG13CGU03NWj9MjRGm/IJmvZ8jl+0V"
+    "Q6zKOqrMOsKU92nW+w8hsr0tENkIu7XElhXs8kW6hlbl9NGxj1v28MDB1raeib9IUNmoj4TRYEYB+8HnAMIZpFkiWonOZuiToU0oyBNt0qoj6ToJbfKJNjnG"
+    "DIwZwoSOtD2uFxqrQsqeYEiFRHnSbCyYNZaMKD4U4hkMp4otqnVJFhyweVMkqe99XmoIYhYH4/BsRgqeROqkB8JudFeDQkxg2xAKRwiJ+DAyIbDdQ7YBAvm2"
+    "wvaFZA2IIaIer0VQtPlZkQNiIVAg4BKSkQo686YsIeDy1TKxgoFFHyWoCwPOyEBi7FrY1I7+Ewuctkd5NA1t1mVHKZq/SEnkaQpzsmdjm3yuYShPMVDxGw6L"
+    "39mpPuQ/gMe4d8luLBN2b61DEteBwgmvKtvGsEUlm8OSOBQREtvReYsw7WMwCVGrALDIUmT63x7qZshnj9iF8C1KEjo2Deb+J2jDNvZeKeViKz9x/AHX7+Ab"
+    "zJNAKvTC/e6s+bP4C0BLaIFzb9/9/gjUBUiqgN/NY7CJXLPlJP+dw4ur89aV/RbIVvmDZHfeqnGuGeb3/5JhouPsKwZZf7n6BRpueioyvKuL9+eUfdN4sWKA"
+    "5KRcMcLdddu919hkiOmJ5I4R6Hz/UY5k3mkwRzM1ZR04JXqpNlNThhcGjkJ4ExrvZmESHqpOMfSPlTmgcORaZHlXDilLu6FQawmQpahEUY05KNUXY5YTTCOE"
+    "6wqTEQ7Ur6DmgsT+kQkzIBC5HlDZhcw56kYcmxyuplVxCnHl+FcnxLam4ey+EEAecTAMs/6EgxdoRLnS4J6i7jkaJZo5cNICkd4wVTA8AUkTap87boz/W0gs"
+    "LkSIRejQkbWKtHERxHiOBULFask8rXHLZA2oGvDQfmpbVx5BjXgWPhy1Lq/fbYAVfR0nnhP+q6x9Y5sn6yJDzf8iSjARtxhZi3KmkBpJiiKlhllCjEijdDl3"
+    "hpmD7E5xDGLheD4mbSjWGGm8pQhlCIrsHeyQN9pBlwOGXmlDh2LPN6bA6CwB2wNIrNok9UxEeMRvmYmLz87oebRi4ZxCANqhMzxSvUGpHbASjOPkmGiIM+2N"
+    "CD3YvitWBSBEFcTGl/uQYLxM3ifj0dj3JOkSYWF2AYxqRN539teQf8rDYOiwx3ZwjhowwU9oGMke2Hq98TG7sekN2IAVbLCNTG633UudPbHVBjoqL67f7/Px"
+    "lFI6JvIKkbdgTLYcI9OBCJyzRo3dj/IQwqaHYLyvonEDhJ0hrT/HaMCIQMgsgXlm4WNQIhzf7znNZLf251sJwWZHx0ulA+ZRcZAwDxSASXoEOxcITpSECzuu"
+    "I0bAHTZiwyT3qod5tFZOIOIekH/EWkuWyIH+1dbvPgHckNnnoEGanyYIgB6/8Rw3ELNQMGtggkGtmjVFIaocvTys3TVbcrSBEGQvAXeyegFSI95cPOBZn/Q5"
+    "cZrYFpAQiY9kMkzsCtUtAgb+t+bpDafjtq9v3kJOLiTOIl7GnCk9wHNumA3lq2j9FMFVnE9m5cT3n6xd2vyNqfUTNBvFYAgltRUld7LEEUNjJs2Bq35Pswa0"
+    "zHEyvzejIGozzVkY8k6aoaINFcYRST4Nz5vGN4TTKgQR40+ZjtrtKOCUeL1eujhnk1JL1zxqXl6TJ15W0d21dW+D2rib3sfL/JAAax3FGEv6UYSan3j52V0e"
+    "Sw0BSqCHQHHM7bfkpwrKBxINrq3tCbthdi0JMbG2knJuf49LByQ21FHwiQNfRpSIDxHR87FOJNTW3ZArEQQ9qggAHumEwhLHF1ClRAYwBlq0XHP4M9dk4AAH"
+    "sH2EnI0GKxPNWGQgyobiQmKaPkHmxMHPOvadaT/FzaLBhcKhE8EFEAvN74jQlHA2n3AwScHkS2IiHYzA9T6y4Ih1Aim2H5Wdo8BpdmA/wWA99HpPWVy7HHnL"
+    "WGpOtI6OW+rsFF3avjfmEyFGACLgfwdkvkN+sldJAmZWbkIt61C0fYabOQ13X1ZxUJAGVr1sg29wOrtV2dNhRaY8SUdN6i9UBuOvzdpxCKSeLjsxzMLrWBl7"
+    "Zi6RTsmUFDpNtuxU+JvOeQH0GoA3SdBfizkYYmEyDmsrJ1kkhea+gkpFRrZ+p5kRhs0Buvr5SEVLgkNysTebtsbp37GkBun1SjMzsLq++Lh6Zm2gXK3iWdHX"
+    "eeTLnlD6ALqqQh6HXTeo6ytwT1+/WzEueQMWez+DZ7khLQldheQTJJYmfgYzSJH5xNaqFgeB1dQHP0lOAj86R/XtmVPPrhpMKQKLK0cCErs14S8LCtEgUEQu"
+    "IF6Ho7eoTglGdGE8ZoCdzyhRh0zO4QzXGAHR+HHgegZrTv4jRQsklr1UbBrHTHmZeB/SRlDnxbHbe1PTaaZEHLsQA4WhNxHoJrH3WdM9YwJ32Afp7p8pSpoL"
+    "06AQ72EmVs6JtiOYXNRyYpt2cwVN+5WbDy2soCKng6SLcMRsJ2+XTywTgtlACwFBNkF+3vGHhmDxBjNX1d5anbPCzXviU5dc3Myaqvf0DP30ZGEQyde/HQaY"
+    "D6U7J+AjP8F6ZGhOCy3bFlg42HDPZmd91N8kM2F2XclZF5lHXAQYD6Mu7mRaa5tB4tLmnHRwoaMSK8hCGaFWtjqvY5ynon6/+3E1ojh7XYw1Lkrs7WYpJqh3"
+    "lFOOocTBiCKfdRQtyBK4sRZPdGIZKSx2zhbyJR0zWhdiogKtZzzuHAmRmlCSluLOwEpXMSwrt+FlQcNLq+FjGDAlSVU1u5QabkyYziDdeP+seZ/zglK23jVJ"
+    "Ah6ajqFQw3aJBXoJZUGcUaZzC55smXmQCzQVa5k2kjlfFo/3MXbuHETIfPNz7pKizg8aNoRbHbYyRvO8l9go0NjNf/Py5OfW6U375D9bSnKFyHncKNVfUnLQ"
+    "C/xVLkKJ92/ol9X6O0wlKtowfE/Av3yJ0Pf2Vrx+2Tz8e+vIbbVPiUsvM61S5oCb84urMwgWwlalvBfKmBS1S3lPj7Gnl5KN8lYHgj3Z7LDJKW4clYCoafyL"
+    "Gkeo0ua9eAmOS/1y+hVOpj1Fveo//SjEl7B0CcSH0buNo1HY44cSLkDfoQGePAjpTU+BoyTdB4Z5ATVPfBsoqMv0aBVw9VxeMvKHSSer3S7XdJ2dgP0kp0HB"
+    "tNe0Wjcx65vV00lh/dtTDLA8V7/2R2iVnXx0v34DtfMO36lfO2AT6A4/WnwrBxMhRgRqtOU8v6mXn/A0ovYMjVWnlGEuj9QB1jqAKCo/KsW75Vfuq7RceW/W"
+    "4c0ViG8+PgLi16zvS85czObsbo/6DlR72hsCXY0im4zZNNgAzwVeLqiN0V4DyZnt9odg1YjyZ7Y19ueh21m7kcK4s/YPTF7A4/CXDG6dgg7IU5hiqqIWFHAC"
+    "9JX9tOig4YGyYR6TRzWzuvK4GEMdESrTFydnZw8152b/29gONj/VdDzhDtsfuPsAWo2CAjHnJeIhm58uBHQfPrJBu/UzyPsu99zknRbzDLZ/WoJSZx3QpcqQ"
+    "PX1rPphXYjTGAJEvQSYfFTfBV3SWebkAIS3EG8NxYaCQTtEfe+bDBocDJ5r9JqWJOB2UPHTkAHftJidH3mPZEjTJbsN9tofP9txn+/gsCWCCXWyowGkKj/bo"
+    "0Z79aJ8eJQ07YThqqI7TEp/t0bM959k+Pdu3FRv1TZ4sqf7jP/K+2C/8AkhR9qvjImDHRcBMWjauLRTYjpK8QCtFW1flG4FRYe6hXSEZybOKVTniGRp0XcCP"
+    "qYCdgXEhSdkwZgjGr9i49shfXTG1WCA0tjry+7O0d0wwJ8FdKcwCZsSSYBqgLJ/PJ6tKLgq68RH+de/j6rezZLys/usJV2Loay2YB/SE8/Hg1UnmiOmhwUHJ"
+    "Sp+wKKKHQcwxhyG/KJdrg6jzinui42fGDjVnX+eTPN1LuRa9st+n9SxoI+uw+xHF4FQ7DFNe3+5uYdrJ7HmvSpcV7rpCkMp6MoRw/zT40KQEh3R4D7ic0J5G"
+    "FumUg0FwoUHj0omGfuLONG6e7fDi/jhSjC/WyK8t1BFcnhgMlkXOILYZuQylkiMtpPuwdrABZAIK0QF0rxOXku5qt7eQbmV9Xt65zdgr+5qiOErFnqYKwy+/"
+    "SqN+jgsnE+73jE0b1RW+lWc8EICfoMuhLi2P6YBgvj0gjKASpQjoLPzcLTETwNwdjH/BnEbNi6SgSSV5AHZmvS2O9Au8oIQQaiCLmToot7Am1KR2+2pFk6XV"
+    "ZGmaLGka2ZHuZ0e6nx7pfnak1J5HCOp4MkT6QENcll/lvH23sN7mD/g2nGIaH3HBtM32EbjDT2xgbrOB2Wwv1kJWSTFk5y13p52qyT+1tzjs1jKbE65X1pA1"
+    "2DYUdLLUGhdYDCXVuhhB5Ad+LidkmF6WPRC49Y3gqhRctRZuY7PxNlLjbeTCTQ4bJXUrTulWdv3mFftSmAi+1R7l7lcDhYV7tczZaQ0KFs5w56xt6G7x6gm9"
+    "Dij7QUKQxPlKUcMI1MrJkeA9hRwpwvgAys778bLden90cXPcxDsD9jFnbmtUM2nnnIpVtz4+BMpZKVCZfnLg6yVpstQW+5klEGeRrvYjBWh65ioMiOicxgeb"
+    "4fDtcpm/4Q5eNzRK059lLVWVckP6yisBWkLRXSVZyNpyUXbOh10cUJn63ysOR141wfuciwxiu/TrAYnMP0VFUJJgY7OFLK+4fBRekWIKlLGlOYcqvaXkUZSG"
+    "ymZjqFC22yx9lYG5ySCnhrTOto65mmJVKj6Dl5PiYTiAkH3DEBDwlB5S9bEkocozNSntAsiO7IqDdLjY5faYsLWk6gqoeuTldc3MTtuhV2vaVFZLw2u7ZE1h"
+    "zVsa8THZxKQLO7rEwZOVE9ArblSP1+sVi/vL5Sldzu1XtEBXUK6kkwocPSo7d0RnIayiZ3DEQ6w72INchUa98RLP/Xf1Fw06/981GrYKAPeWvIbIfyaetu6n"
+    "EcZRNgediu5E8waBIprnakgpFdSFZgETdXRTYKSX5gyNObkklVKV+jSuyKEi5YZHQH+iqs6q1CmoLbJZp6zh4uDKK5Qo00PFwLLGg0WfTDCGHXksiaI8LNQv"
+    "cPISw6wdyto0WFavX7OpVp8NgfgqB0v4TisqqEtZyTwqG2/UKb+z4YLX1+2e9LMFvJwNTPbibpGzFzTiiu6rXM6buZ2XweqxhIByOLexOyGLPrD3ExodiToN"
+    "f5b0NlbMgHK7Q/RggxaHS08p+TtntfGdbY5LY4Pjgl1tDm6z9c7B+9RpSL6RQ5G/CVwnw9kKXpDUQuuP6bVOpkqQ8ptUDLSafeBOMWI0Ccv3et50psvoYWV9"
+    "StFDy5wc36SHyoYR988y51zsIwTbtWhgiO2Gwko377aNf4m0QsP8WnHlHpa1ewos95JYvlZk2VBm+aMILanZ/askFMbhDAl0GK6ILoc55ucCEcQWPKBhgc17"
+    "hdThdDwTaneIN9wgLIcY3iZ0pjSrgft4Vhug7lTrlFPDKDChr5BXuB+n/8R6zt0v13a/oYzzP15IgRXWUsoWEkrOEhMUl+FtvMeJZLOFVJMzBpFa7EEsNtnp"
+    "P7psI6eRXtxkkRqrNkpDuudeGaFoC4Eo/0SmD+U9tur/JKBnkuWKGRUZCcgRP+idf7v4Qbkfj+bKS6Bv7MQT+mr78iq2Z++uvM6zl6pkkPj0HoKcZ3f84a2D"
+    "RzrtW26/SQUHuyEV+VnkieGwabK0IJkMS1hh3Si50lmSUqgOFFTzCvhKoKopiEFX9cS1LOYiIBzlG2nCyQQae31LGtRvCCyyqvd9uSnoqf9UJ9Gjld4gEl3J"
+    "42PKiQaDdcHx+vEkv/GK3jrmnTiQ9/TrWH7t2CrD9lx/gfXtbhXcKke/qdhZ0qKa08KWFSiH2qm0pJNeuQphTw8DflzBJ6wzCBapF7ALP0OcBE0RKnQBiv1F"
+    "5hshziWNjrFi/oFpVE8a/SyNvks1SoZHl5rrmwDIqTOBUgSfONmH9xloKMZrQJYr/KRs/bIZ8SIcYSU0KgeJGW0H/ELpFnPA4JjiIPB44m8cBhyU6QgybHYR"
+    "s+pMYWsRnEP8KU3AGf6MPkMz+psaOr517sRnH4TQsvUotp+gGIDvcK+ddLedTfs12bQ5JVljuVSerg8prG2ROSJ8cnH89ZJLcPVVB2Xjsk8IqSaPAeZ/Jz5C"
+    "36HN+0p7+cTvkbSvGjKWEf3FUJoX+J68z4lrHC4PIsgPq/xNnC1SVRQYZjMdbr1QiK5/1iNPvrhd3okzZ1bRo6IJs7fGvCRDoj12pJskYlQvZdIKpZtXT9Ij"
+    "YYORiZEoUUwShSTxu/+0MUMmv0gwMr2jjX/jjspE1fPXmjJkdvQVObbQSWsN+YIvq5DSb//zUcO0hLmunKe88xZZDl/gbaplhZgJzHmemvUl98IdfDX26XaF"
+    "pMxPzQPzu/SlIj19OfiB/YZfG2wxGGss1DbKbyuRwlkIFQpaLVEBeAqIe8CDBSSXijK0YbZ4/aWUUW5CtntFVwISxYID6egOALIDxtNwIhWZ8RYmcE17XOzb"
+    "UGeQ2Gbm/mS3UAqKHBlijb3i/qTOtdzAVLZOcTwzH/SsU+7qFAUQfLatTIWpd5U1qXkwEJ8yXGcZo4gnJRDIshB4LGbpQtd4kYZPV2fjFXqMUKnxFWT6VSxK"
+    "BtuqqU32RWtARnjF5eNKa1JVQopP4w2UOmZCTLPumDR5e5EAPQu5/oRcCDEdeViPBURKeF1PkZOYuVgU70kK7BLBFqYlPpNG1kxCLu6ZigRMpazmnUbBHMue"
+    "lxI08JIwHVlDdd9SgkUsNdqx11hu/7FRX/wZxcGjuAscrxQXc6s16J7hYknsXrpEdAr7U/5ZJAySW5esbnKzpxRhmXA4jWs/dVW9iXxGHQ7p2V8IpsVHAHfu"
+    "NJXLl8BEMbVWIT1NCYITpgN9WpKI4CbzPh8DI4WXCb1TxtRsjSa7BvzlcvHVQ61bQXo80iSIUxI1jM6LQ1c8Yoom+i/cheTpc1A3/qL2skyTsM8hoglPssWX"
+    "2KZ1EMLEoDn6qodWmx5q8lXsq8q3hlRUfjxPXuyX3Zsl4bEHe2OuFidsrVrHStjllMTIXsEt4GG8KcFT+fCWt4u7dYIAziIxSG4sDaxZ/PSqb73cVhfOwy55"
+    "C75qzQcpgPfdRExm1NKJA/Dua3cxPcKvQYtqPSU/IUfz4fbVtHDiFEjUt2jA17qmaergQUR41xUwTKxgBXfpDn8u04h1xbVSMscaqQTfO4j1KbmMl8Q4mhBH"
+    "wNpkDG50eokMcEALEeUAm3EI3UqG+KUGk5AYFhfMhR9uV5qhCAPPE9iEWiZcjEVYHEOaW9XujHy6GTfKZSuNe7GVapqtIG3eBLESeI5UnscDcxhL4z6MJZ8D"
+    "LrfigDSWAingj8KmiD5qUnkfSpnLmNQDEkmkkF9BIjUBekg2N4he/R81ehBqtEgW85+Ok0H6SUKWH8Xb8C4pvvyTLr6cdTzYqotnuRRAWxkjsTS1YbmCso7E"
+    "WVAhQm2zpytVcWeotG/fCa+nol54UQTrO9oiQxfSQyfTcOTp8pqcg4Aw0nkIUqy8B6cc6RfayhsV95ZArvwl/JajiNJcGFRWKF5nKp6xmp/Q01OaYUqtMhc0"
+    "l9dZCNiZkNwwCmg2CuhaKV37mmpI48UfxhPNIQFdLsXpfaLb60CN1vD0UqJ+bxXTHi0dlzibCF7nFtt55phwqikTcoONCmuaau9N3dXzXMMEyjTsCWKbBN/7"
+    "IbSaR/j8dY4mxqMhENYLKkkvtVzS4QRXkt1abA8gKkYVdGMxhzBdM+6PkpQgXFFZqON3PV2l0No8QB7cvLI1AfAwc42jYmjWdDZ6O3FyQ8XBqXVwXBOKbafI"
+    "1L/Ks1QYtK0Q4abxk5kJh1Z2zRbvcqq0yyASp4mWoBr6/uHcI/TzKWD2poaJnKOVkldIRtHHCweL/zLUQT8mGmYMYFjbuYMlwCXRBPJ03dyksqZeTgU5KjzI"
+    "8OTeIl1KnOs8U2SicXT26e5roi5UaDkKFzXdvG3K8+GRt0rsSSoWNCClwBRntukvXgsIVafngNkankPgDClLLvuhsdDIqFI0Oa+o5Y5ja0mJbRlPgGWt+wtx"
+    "ZUj2t239aKtGyfD7xvd1/A6Q9ySWECuq2keUHIv00QCRuP/VbR9pVzzLgBdUm5IBeClhgYpmdoDZfoqNaPDXLSz4dtxdItakjKRVW6zZJbEmz2diYDks3eYE"
+    "Gl6p8eIFnfx64zsDrojHiERhHwZfD2MPrSmOfzM3WSqJ1Eg2z6KbKywObGiWMFy3eGj6sMgUkfHDJcOB5RRP23cL3Fd2eF5iJUVMJnIJ57NOpYn5HkExjpJg"
+    "b+zBmvFlOl3R25F1lBiHWJABYYJrTTsCTAH8Brmb811y76H+ti0BZdpXc8aHSeUulgj87dHkle7yHiiiXaE2Cb9CmeRxaPg9aNAP/zto0D1J0KNSoBeFFKj6"
+    "Ffj1y/vpvwq56q5lPo1cyyIGF30lcg3+oAxuN9Hb/73YBXrxdixumYNfywL8OoJK3X8YDPvhfweG/UERbAsKtgLDdEzDxadKcrckhapb4QgUguIaHPAmKiwa"
+    "jveiRX5ifqLy66krk+zrY/6aF8ewRQyD8uvmr0ahreIKTW9yKwJcQgIKCfzRDVA2VFTCiwogFAXQ3C8cYkUkBMyEY/f2SdQSSDgTv4FWPgmPwL7/sCESDxTN"
+    "kDMuK6ChAE8fMbjhMS5bpMufkkIJlkHSVKDgbxPjBDe65ECKYgLvlFESS6uJb8gG8FlF0goCsNO3WJXtA4CWvCvJ6yHTNNuDYU9uXUNbpI/ba6eaVF7ZalQF"
+    "DFwdnq6b77xOviPnSfJp+YoN73iPhnWNexilLr6VK3nhdHvEDWpP7IHKte+vMx4jmQ59zVqNHhSpM9v4uhIvBpkBEydGLvTlttCNU6OeC335cGOvNtZA/6qx"
+    "a+hPbOcEprnowpvcZaZeXeoIaev//x2gtQfo33gSlHh+B49yEhB6PQP9oU5CtZE39oc6CQhdxr7tSXgE3mWKJ+UUG7Pr/YD3n+Mipd6PlQRRWHjssn3vSpD3"
+    "Kzv2FQUki+jH/dobefZ+zS3hf8uJ50Q8Ihf9G5og0c+h7gBJiYnSpe11wFAqlAYSWbt5dgnk7QQIz2GrXbPjG1OBkvulXbeElRUsYSmVVkHpIv2rML5Cm8S0"
+    "Skg5iiD3w9XveO+tVWpgszQzy3uuI39jVn1I0yGwks+lb18m6y3vhBY8QNwYq8CJ2E/yrAAS0AYo8IjeE8y1CueDYS3tjYdpp2sGFATBZsNfVjnuE07mZ333"
+    "qfgB0DQG6GuZwh2dkVztrUN7edoc1UDX6HlJ1C88ij8FU2XDyr0T2b4F1UJwe5P1RptlQRNAVX8ayLYn3z43f2tjwZNU7Yd0mEcvFTShL6Yyeq7oL8gwUzE4"
+    "e2KqT+XoxElEYb57cJMtsxV7uxSCk4VdzvSMepRVD+8V+9PNZ6uYoglczTHxg9Pwx8Ori3YbZYuLt2/breuyEzX82sw0Hea5YGecWbLM1a6YsIm2AbpnNpWw"
+    "4gRratW7lvgUoR35Z6RsY3qIkrgYG28mQ8KUV0xvI5sE30FPVggyFA29dGQVGBI2S0uJdUnmjfCHgh4O0vvlBuJlvRD3RxUUJBJUWaaC3swG3mXO/ILv+k5m"
+    "IJfNoiLFGvx8EgCVh7xjvk4NqBjb4NCRm1p7uaOWgl5GPiXHAikZwvV9cI8fEtIxRExB7i5HUQAJSlaoJynVbCDJs4/eQRAWZpVp9g8p1+V0EJS2JMFIcHR4"
+    "ORpeCRj/I8LM3NgKj7KjIODStAjH07NB/WPu9SJPYloywasI8QbHjH+UeoWxWBL8siq2D4w/W8azrchuQkMpm/A+TWABMLKJtkwnfeLV7THd4QuJ6fAlXyhO"
+    "hxN52QA2kG7+S8DRktEV9LRyB8W8K23Cy7AjXrSKYotXTjTZMr2Owa2+qfsgj/Yl1O2Vw1M2NqtkD1wyK+vc44o7e7y9jJEKLk1yjoFpcdYjMtGV3NIqZ/TP"
+    "VUJSlCskoQxzX24I1TU2ZYZLh8SlHGH3pG/1NCu8K+cyYYtzpljhrY0st8Ws8PZVPuNbFp1vLF+y5nRvxV8GG+4IV6dZw2AybqL7r7/LXxYPzl+2YQSLRYoR"
+    "LJcPzQjUw3MCqUv0sKwAA5O1nc42H0jvx/4sSUA1AcEmGCtLyzveg9Hy2y1ouXs882j5WvteMSXveNYJwwVLRTdlA5Yf5QLM3OLUrjEFgvuiPFtKXp3q+5lR"
+    "HEvIJg0K6v1t35Rs9RtV7bMK7TlXNK9vl/Z863uCN+12s3KBTsFA63zrPdV2ETxvzrU6TnaoVNbzUvloZp00uSWu4LHXA+FKq+WaVlgsa0CtrsOptFncFTVK"
+    "7C+3d9ToDRMriNkFpc743YwD35ss0/PlCFBPNK4B0AnUBMAxP0FZ5K/FOTOQhO+ZMuja/Jz8gFotP6i6X31hpwmZnJhRWFAYIK8uYUp+K8Ywc1eWXDP9Ov8C"
+    "3bxuLZRznYw2KbzE2jYGOuXKEZXG+jWqC0s20cjCNBJmUvM0h+GqMBzgZ7orWww5bfkwJQwAjJ3oZK0npp2ooRQroyplUNOsDGIkf17iZ+D5OHZ8kph39Dta"
+    "bi0783TrqxmEkeDgTIqTfuFCx0nYdkUahfy1KGfSdzqOuRlFCEjXeZWfYLNfGlaU/Ac+4XZrUJGWQTq8Mxk3BRk7KVA8Cmx5a4uqqUHucAmKdKNMVa9XKxZV"
+    "Sy9WkkDhuh5aEQEFk86LaKnm3NBacAdFIvb5t1BhCZTLbGwFin9jlAVs0sjUgxy3cBO97xhTdZnEg6Lj7y5gkYvHogjOgtScbDiG+TwDdLklUDclejW5oZs7"
+    "ZoE3wsgOQxbIp81BFpEPf/wuYQQUg883moBAPcjm1Vpkq2BltqdkmRWzlsz0V7xqX9vh3eIPR0IfSUy89sfTMAIDwJUfhyMwoLkSIpYIIqt7VkiUBhvLhSnJ"
+    "jk/j4RoBL1OPmeLoD1eXgd5CnNteglsltNlu+/wB0NVXGolAQYzj+djviYZqqvj0ON4qpPPXGc0jcoeAjQ3VSm0CpUJ/mHjgo1ENG9jH1okos05odc3x4HKo"
+    "+VIF2KisoCiWRIsFTv1NTrFVd++zEhNF3MhcDBw7LQ1Nu+wIMKkV2QGYr7IjSCOSc0WjOaDWRUd4E7JJdnD7lGLIFnGIk8Qku8a/XchTJlXD+1OTv6sGNH2R"
+    "fCiDZAxExK75utCCBwfSGac9h3GwbYBKeRqrk4WLNx9aJ8fvrvlyPmuefOMXzZGjmzJxdhaO8gicXDq64FbmUzHj16pxpsS49gl3Ut0+AB59LR640a1F8+Jc"
+    "ykcPj2j7Uw83V53NR7OAzR7xGkptXVCKd2gn8UsamCbc+3jpNt2puOJSrHXU3bqRauZBsY7Z7obv1fPfy1wnruWes7Ypvku3BMPYYV/JJKWnkQhYMhTZeLpK"
+    "PIEjl43vOu/WV75bLz9mennBTVuX7Sf/DaCUjUM="),
+    "area": (
+    "eNrUvYd/HNd1/j3bsQXbsbvoHVjsLrANfVGIRe+9VwIkARJg70ViVCiKpChKVJesYluWZMuyHTvushM7bknsJHbiJE4+7//yPufO7GIBApgBAepH7/0ktjnA"
+    "DO53n3POnVvO4TiRTza3p88ef507UN9UH2X/F034z+gD/7vlatNsdKSpP9od7Yx2NLVH26KtaC2sNTc1R4WmvJ5X760P1IfrK+qr6qvra9Bq0SKs1cXbgevS"
+    "nivagUZOt5f+7/HXuSaJ/BZzej0dgZZwS0VLZXNVtLq5JloTrUWLUGuKROv4xs0aOh3NmU15B4oaSxp9jWUN/oZgQ6ghjFbeUIFW2VCFJvW5oh04AgSKh+//"
+    "Hn9dMr/j+nFHf2ZXXkdRe0mbt6W0xd8SaAm2hJrDzeXN5dGK5spoZbQqWsWtqEeSu+3tqS2ZzTlN+U1FB4oPlDR6QbK0sazR3xhoDDCe+8bvDDfDlXKyh+3/"
+    "Hn+di0rsxxn1fPKYvT+1N7MrpzO/vbCtuK2k1dPqA8myFn9zgGg2gyZ3XDmtHTT22DqcbWlgmB3NixY0FTYVH3AfKDngiZOM7he/S9wxroPLe9j+7/HXJevv"
+    "vOKQdso4Yht09qX1ZHZmd+Z1EMWiNncrOLZ4W3iSZdwp+YJmTD9g6rF2OtpdbemtmS3ZzbkCRVIjz3Hf9HeFO81NcrVc+sP1f4+/LpnfRfmKel4/YRqxDqb0"
+    "u3rSuzO7sjtzOwSKrcWtAkfujPyQajppxDBg6rV22Tuc7ak8w5acaJwi1Lhv/K5x57klrosLcI6H6f8ef10yv0vyVdVi0rRhnAja+5y9qYxhVmdOByi2FbSR"
+    "Fotbi7lzsiPKOc24bji539xr7bZ3OjpcbWmtxDCrJYcpMR8U95EfmeAYwoCbsz0Mvz39umR+l2XHlYc1c7qp5DFGsN/R5+pJ6+YZZnfwSsxvK+TOy44qDqqn"
+    "ksb0QwLBLgdTYVprBmOYzSjuG78nuMvcCW6O6+aquHzOvNv+7/HXuaYNf+/2/bgiO6lYVi8kzeonk8fMw5ZB+0AKUyFj2AGGvBK5C7JVxZJqVjOhHTEMGUHQ"
+    "0mPrSul0driYJccYSn2uBABXEEQPcSNcFEaYzRl3y29Pvy6Z31XZaflR1ZJmXjttmDCOguCQDQRJhWDYldGd2ckYche5Nflh5TwUOK4bMQyuE4QdkyXzDFv3"
+    "jd+T3FXuHHeUm4aEIpwXgSB5N/3f469L54fAsKo8pD6YNKubMozFCcKOnb2u7jQ0YpgJfifkR5QHVTOaSe2Yfjh50NRv7gNB2HFKh6BCMNxHfte4C9xx7iA3"
+    "zLVwFVwxl8oZdsNvT78umd817qx8TXEECpzTzugnDOMxgvZ+2HEPUyExBL+T8hVY8BxT4CgIDiQQFFSY2rav/PBM7jCGIT1cA4wwH6FUvxt+e/j1XfA7Jz+h"
+    "WFEdIh+om9JPJMc1CE/YS3bMGCKcnUIEOaRcUPMKhBdcJwg7FlS4j/yewDNPcysIAkNcK1fD+bgcLkXqa+0ef10yvycQWE/KjyoPqxfJB+qnDAkEbdAgRRMw"
+    "pD9GdkxBFjwLBU5oSYFDxgFTHyPYwwhChfvK7zJ3llvlFrlxSOgAV86VcFkYjGil8tvDr++C3wXZKfkxxbJqiRQIgpOG8eRRgWA/eUIWTfDHnJatwQMuquaZ"
+    "AnkbHiSCFp4g2XHXvvK7gkHwCZjgNDfItSEMBLgiBAIrl8Q96l/fFb/T8IBkwQfJB8KGJ8kLGkctQ5ZB6yDvCVPA74zsOHlAWPCsZhoKJBtOIGhlBCXzy8bQ"
+    "9giGGJfQzWtoT6A9mdCe4Ca4U3BhlxFIt7ouNv8ncn+x69L5XZSdkR9XHFUeUWMUk0RRBDZMBE0jlkHLECM4QPzOgt9RxWFY8FxcgSPJFIkTCO5Cfzr0YAYv"
+    "Cachk0u4/5UEUkSvhRvlliGgM1teF5//2/H+Ytel87sEfieYBSOGwAfO6MgLjtNYxgQb5gnaGL8T4MdbcEyBzAsijvAEe609u7JfBaaYOhAgl9AL4nQOQ46L"
+    "Ql9OgV4OAucAN7XldSnzfzvcX+y61PeoJ8HvLPitwoIPw4Ln2TiG2TDiyAg0yBPEPc9hBEMRZEm1AAVOQ4EURUYNGwju8v1NhimmWrzmjyFMHsJw9ziGHKfh"
+    "9s+jH8ugl4zX162vS5v/2/b+Ytd3wQ9TAyfJAyoPqxaJoHaG4jCNBSmOCAQZv1OyVfkyxjAH4wpkNix4QUbwId5/0+HYG/GaMAJHfxDufgVB8wR7fR0APdk2"
+    "16XP/235+2LXc2cNK+rjytPyM/JzsvOyC7KL3EWmTVLnersSPeAcNSwkHVEdUx5XnJSflp+VnZVt/g1qV6U1qc/d0FkHOFXhRbUbLwuTUMIieoEXI1guTeDJ"
+    "try+m/m/LX5f7Lq30zGcPK1d0BxSLSuPKlYVazDSk/JTstNoZ2SMEhR1ftxR6kuPWFuTe/XDSeOaadWc6qBySXlYsSxfkR+Vr8rXZMdlJ2QnpfKT+txN3bXh"
+    "9SCAIUYLhmpDGLBNb5rAe/D67ub/Hvh9sevB5sxu+6BxTD+dNKc5qF5SHVYuK1cURxXH0KPjaHyvTh00RNLd7syQo9bSZGw3dOv6tcOaUfWEako1o5pTLihB"
+    "U3FIfkQqP6nPfaDDZoxovHhRbcDLQg8GbJsn8DZf3+3836bfF7sebsprS+2xDZhGDOO6qaRZzbz6oGpJdUh5BI36Qz2CupY1rdZQZlFRVpmr3F5raTS1GNr1"
+    "3bpe7aBmCBzHVYykclYqP6nP3aLLRhhTMVRQg5eFti0m8DZe3/3834bfF7tecaC4JbPD2WMdMA0nj+kntFNJM5o59QJ6s6iCfbL+LCtWVlW9yRFHWVZhYbY3"
+    "LeiotNWaG0zR5FZDu65L16Pt1xDHEfWYVH5Sn7tlp5MxSZKPF9VyWNJWE3iJ1x9m/i/h98WuVzWWNOe2pXU6eq0D5qFkUsMk68usej7em0PKwyeUw7omS7nL"
+    "m11QkF2SXuYMp1RZa831pgPJzYZWQwej2Kfpl8pP6nO36bYB7igHL6qBbSbw1q8/3Pxf/PfFrlc3+pryWzLbU7vsvdZ+85BxxDCmj/cFiiC7Qm9OKSaS2o21"
+    "9mBaCQjmuDNKU4OOcjvPsNEYNbQY2vTQolR+Up+7bcf1mCTJwovqdhN4sesPO/8n/L7Y9ZrGsqai5py29A5nN+vJoHE4eVRPFjWpnU6aFvqycFo+rekxNFoq"
+    "HWXpJTkF+TnuTG+q3xlyVFiJYR0YNhmihlap/KQ+d4eu6+DQ03eYwOOvP/z8H/t9ses1Df4D7mheK5TQ6UBPLOgJPNKIYRRqiPUFnumsfE7Vr2sx1drCrtKM"
+    "4pz8/JziTE9aqSvgCNsrrNWMYYOpSTI/ic/dsfNaTJLsNIFH1/cy/4ffF7te2xA8UBLNb8mGElxdKT026smAaSiZV0O8L+dki6rhpHZDg6UqJZjqzWQEizI9"
+    "6b5UvwOWbCOGEVNEKj+pzxXpfpLIBF7SHuf/ksSu1zaEGr1Nhc25rZltaR1O6kkf3xMjrwayKPTlvOyQckzTrY+aaq3lDn+qJ7MIBHOLMkvSvallUGEopcIK"
+    "htL5SXvu/+v5P7HrkYYwPHlxNK8luzUDtpTQk0GhJ8yiLmBZfELdq2tNbjBX2UPO0jQQzM3LA0F3hjfVlxpwMEuWyk/qc7nH/EP9KIUnKmjJYUpwkTeinvRR"
+    "T+CRyJ6ghouyZcWUalDbYTgABVY4Ai5fekmMYHGmNw0qdAYcwd3wk/Lcx59feWPZgRKypJYsUgJ5I6EnFporIY8ENVyUrchnVUOaLl1zcr252hqGDXvT3QLB"
+    "LHhCEEQ0kc5P2nMfd351DRWN/gOepiJYEikB3py8UbdtY0+GL3LH5HPKUU2PrpVXoD3oKEv1ZhRnFuXl5uUWZvGe0CuVn9Tn/jXwCzR6DxRHC3gl8LZE3mi9"
+    "J/BIl7hV+YJyXN0PC44a66DActhwKSJxUVZhjCA84W74SXnu48+vEv3wHXA3FTJfDiXwtrSpJ5e44/KDygnVICy4xdDIFBhyBFK9FInXCRZL5yftuY8/v6qG"
+    "IDx5CSwpH5YkKIFsqQveqMcq9IT4LSmnVMOw4DZDk6nOVE1RhGw4rSROMLtIOj9pz/1r4BeCJ/c08ZbEK0GwJfLnvXxPLnEnZIcVM6oRTZ+2Q99saDBFrJWI"
+    "IgFnKR9HeIIFu+En5bl/DfzC2I/sFSyJV0J6B9mSg/fnrCeXuZOyI/JZ5Zi6HxbcCgVGSIGIIgGXl48j2QUguBt+Up77uPNb5NbYgtxFYbnh6obF02vxheKn"
+    "uKe5Z/D/n2HtaeE/Y+2p+H9LwizFGGYrltnizSm2SEXT8BfYkt/6QkkLZsXX2JLqVk++Fl+kftw/Pfpx9bxiCYsYq2wB4zRorvf4gtDbyyAmjR93wOn0GSKa"
+    "VlWvclgxLp+Rz8kOypZkR2TLshXMo62C2nGQbcrp1U+o5zDlT09ek53c8OTzcc6P+6c9pT95TDupnlctssUgthQkx0KQjJZyTsn4Pp0TmEngN2rwpacXW0PJ"
+    "tfqmpHZNj6pfNawcU04opuSz8jn5gpxoHpI1edod/ckj2mn25EObnkzP5p/8uH9aM7vsA8YR/SSmLTHdhgUIUFSsyI+x3rBFMdYfyfwWkiJWd2ZmkaPMUm6s"
+    "NTTqWkCxW92rGlQNKUeV48oJ5ZRiRh4NtGIBqd84yp48h8nSxCev8gtIeO7jzq8lryO1N76MMxNfxmF9iXM8LpfM74iqNTnkKMrKKnR57UFLpanW0KCP6lq1"
+    "7ZouTY+6nziqRpRNYXpyj22QPXkyYQGJnrysOCo8+XHn11zUntnl7LWiH2wZZ5r1ZEG9mNAXLIfJN3Lagd8xZa++1lLmKszOLkgrcZTZwpYqU21yveGArhkU"
+    "O4iipk/dVEFP7nT2sSdDhRuevBR/8mPPr6Q1pzOtO6Vf6MeEbireE1rEOYSF2cOKIwrJ/I4rhpKajOV2b1oBCKa7naUpQWu5WWAIJbbo2qDFpsrmkracjrQe"
+    "9mS2BJfw5IX4kx97ft7W/I7MTlevHf0wDxtHDeP6SfRkhnpCNsUrUSWZ30n5uKbdUGsJOkrSC3Jy8jPcqV6H3x6yVpirTbXGOkOjoQkUm6roydD+lk+e0ywI"
+    "Txbb/pedvfN18fXLnbcPit2/ubSlsC27I73b2WsfiPdjQg8toCfwh3xP1JL5YaFJ1a1rNFXaylwlGfkgmFmc6nGWOgLWMGMYAcMGQ1M1Pbk1u5M9ud+y8cm0"
+    "KYF/stj2P65Rp9vxushHdPugyP2j/pbitjzoILXH0WfrtwxRP5LHDBNMC2ComWM63MhtB35nZVhoSmox1JrDKaWp7kxGsCjN4/JBhbBka4UJDE1NNfTk1rwO"
+    "9mR8dxuePIm9XfyTxbb/0QY+hWKH6yIf0e2DIvePBlpKWvPbSAeunhRE4ng/YE3k1YWe7ILfQeWQpl3fYKqyBh3e1GKBYHoJ7LjMEbDBkq2VxA9PbslvF57c"
+    "t+HJ47z+8WSx7X/8Bj6ZLO/htv+Jbx8UuX801OJpLWzLhQ7Sup2J/YA1oSdTvAq1kvmdw0LTqLpLF02uNZfb/U5PWlFmfm5uHgjCE0KFgRSy5KZaenJL/Mm9"
+    "G55MKuSfLLb9b30D30Nt/xPfPihy/2io2ddSBDsiHZANp/TH+mGkfpAKqSeS+Z3HNM2EqlfbaiAFhhylLk96UWYeI5hRjPlCpkI78aMnt7End2168gj77ujJ"
+    "Ytv/EjfwPcT2P/HtgyL3j4bhx92IhDmkgy4X+mFP6EfyOO/T9ZL5XZAty6dUA5p23QEosMIacPhSS+IEyROmehFNkDEh4ckYQW148ghUyD9ZbPvfxg18u97+"
+    "J759UOT+0fLmMnhAsqMspgOyJPsA9cMyZBL8EXoimd9FbkU+wy80GeqhwLDdDy/oziCCeblZhSAIT+gCv4Qnd5D2E56MsajwZLHtf5s38O1y+5/49kGR+6MX"
+    "fvgh2FF7tqADZx/5ok392AW/o7TQpO6BBTcaSYFYaHJRHCnKihGEJ2T8/M2eVuHJXRuejPMQwpPFtv89uIFvV9v/xLcPitwfmTMCyF5Q3FrAdJDRzVsS9cMa"
+    "7wc84UZeO/JjC02qfk2HLmqgaf5yO9mwN7UoszBOMAP88ORm4cntWZ2bnjwkPFls+99WG/h2sf1PfPugyP2jleDngx8qJE/OFJja44IlkTdP6Mcu+K1tXGiC"
+    "ArHQBBumSBwnCH54crPwZIxiNjwZbyTCk8W2/229gU/y9j/x7YMi90fWliD8eAnsCJ48rgPmixL7Idl+sdAkW8RWhSFNj7ZN38QUSFGkzOllcYQnmN1Ul/hk"
+    "vAlveDJpkH+y2Pa/7TbwSdz+J759UOT+yHkTQi88yKCRDzuK64BZEsVDoR+S9UcLTYfk08oRdR9icJQWmkwViCIBBxaaWBwpzAZB8Nvw5I4NT+6lOMKeLLb9"
+    "b/sNfJK2/4lvHxS5v9T8Vwcl5m9S1kvMf7UP+SPY9r4dNuhJ2P4nvn1Q5P5SzwGtSc3f9IXmv0oS2cCXxO1t/5/4/Zv2O3/TF53/6lGf/xX5geh+52/6gvNf"
+    "7XX+T+x8L/dF52/6ovNf7XH+T+x87xeev+mLzn+1x/k/sfO9X3j+pi86/9Ue5//EzvfuFz/J+Zu+6PxXe5z/Ezvfu7/5mxbF8zd90fmv9jj/J3a+9/9B/qYv"
+    "Nv/Vvs7/7f4GjyB/0xeb/2qf5/92e4N9z9/0Ree/2vf5v93d4BHkb/pi8189gvm/3dxg3/M3ffH5rx7B/J/0GzyC/E1fdP6rRzL/J/UGjyB/0/7mv3roCby9"
+    "zv9Ju8Ejyd+0v/mvHnoCb6/zf1JuILUfG/M3Le6Uv2n/81899ATeXuf/xG/wSPI37X/+q8c4/59UfgCDCLyGxCwYRccUiCgi2LBA8BHmv9r6Y9rb/kc/98XU"
+    "/zhyvXelc6Z9tHWwta+lp7mrubO5o7k9SnVA+EogQi2Q8etlE+W9VZ017bWtkZZIS10ztfjt4u2t670Tnb3tna3tra0tLc0tzewT5T9N6018ApRT7aX/83v8"
+    "AqTq4GuOc/mLJZOlw4GBUF95T0VXZWdVR3VHdXtNG7XaVtZaIvn+wgpPVVlNsDYcKY9U1FWhVQvrSPxKEr+WdLF4PjhWMVTdX9NT2x3pjHTUddS1o7XVt9W3"
+    "stbCmmgHwiC4h136b4Gg6gvg91PZy9pLllXnYsZMzkT+aOGQe9DT7+3z9Zb1+LsDXcHOYGeoI9wezivM9xSVeYK+cFl5oDJYFaoKV5dXV9RU1lTWVqFV11ZH"
+    "atCupK0UzHumykaDw+HB8v6K3sqequ7q7uqumk60jtp2tLZIm/gLRA1X9pCp/9nnm9wdjPvkj7z+x2+4r8pva64YTlpWUhZdc+nTmRM5Y3kj+cOFg0UD7r6S"
+    "Xk+vt9fX48vLzysu9BT7PGXeQGmoLBwoD5aHKsKV4cryqvKqiurK6kpiWXPVcTz7cMG8e9o7UTrqHwkOhQbC/eV9Fb0VPZXdlV1VXdVdjKX4AT4Megs4y8P2"
+    "/3vc+xg9hx9awlL193vu29ybipvqq7qzxjXLsm3JMe+aSZvKmMgayxnNHckbKhgsHCjqL87LyyssKC7yuL0lpV6/L1Aa9IcC4UCYUeQ5VlZUVlRdSzmdvpKz"
+    "VDBfPFMy6RsnhoHh4GBoINQf41jRDS8h2oF6rhpDtsxdpl2Pf37IfYO7gZGL+xHz+zc86SvcfcUN9TXtef1J4zHLEdtSyrxzLpUojmeOZY9mE0d8CvKLCt1F"
+    "JSDo85b6/KWB0oA/GGAUQ+FQOU/xmv1s6lrWch4IFs24pzwTxLBs2D8cGAoOBvuJIuMo2oEGTH4GuULOtYuk4Qmfn3Df4V7DLugOLveR8vsT9zN8U+/IXlQ8"
+    "q7qWdEF32rBmOmo5Yl2yLzjmnLOp02mT6eMZY1ngl58PBRa6iwWC3tJSnmGAZxgExXD4Cdt514mMo9mH8xYLFkBwumTSM84zJIpgOBDsB0cJ/MiCvYgidokp"
+    "rzd8fsos+ClEkXou4xHy+w/ul9zfQoGvy19QPKN6QnNRe1Z/MvmYaYVnmDLvmHPNpE6lMX4FBYWFxUUljKCXCPrKiGEZMRSU+ITtgvNU+mrWSs7hvIMgOAs7"
+    "hgq9CQzJnoOS+FVhGFeIIa9F0pB3w+dz7gfcR9yLeIMbwteQ+sjqf/wn92s86RPuS9x9+W3F0yB4SXuOVGg8CoaHrUu2BTsYOpHOJB8WXFhQVFhc7BYI8ipc"
+    "ZwiKT1gvOk6nHocCj+QcyhcIuqc9E55xMBwrGyGGoCiBXz1icIjzwABdGMxpdsvvR9yn3Bt4DzkEG959KJfK78/cb+ErPoMC35Tdkz8Pgk9qLiWd053RnzCs"
+    "guGywDA3L0GB6wShQk+pL4Eh+KWccZ1IX82EAnMP5S/wBCmaeMYTGEpYAK+HByzHImQhokgK4oh6N/3/Gfdj7lvce9wtto7UhHdf2yPh91/cP+FZ3+U+5t7l"
+    "XpO9KL9JBNWXk87Djk8Z1pKPGVcYw3V+ggLdbhB0ez1QoYdUKDB8wnop5azrVNrxzKNZyyC4tE6QokmcoQR+DXhlrcRLawmWIdPQfcNuCP4Mqvhb7qvcy5jH"
+    "OoKTDLX4GqyPgN9/c//C/QP3fWj9K9zbsOG7IPgUEdRcIDsmFRJDc4wfLBgK3EzQyxMEwyetl1POO0+nHU8/lokoAi+4mL+Qv1DIExRUCIYS+VXBgn147c+G"
+    "DVsQiVXS+VEE+Zh7E6OYM9ws1wkvmLeLOkjS+f0eEYS0/hHU/obsJfkd+Q0lEbyiuZB0TntGf9KwZjhmjPMjCxZsuMiNj4cR5KMJAPL8zqSeSFvLPEo2THGE"
+    "EZwjgnw0AUFJ/OowBixHDCEFZsCFmTF9J5Hgz8Hv+xhZvMvdxUz+Ck5zNbN1ENM+8/sf7l8RQX4KC/4G92XuHe5VeMHbimcZwauai2THTIU8P8GCCwvJhnkN"
+    "rhNkKnzSesV+wXHGdZJXYNYREEQcSSSIaDIplV8NZBPEKKYIk59pGMmYMJZRSuNHEfgz9OkV7J49wy1w/XCopXClxn3m92/cb6D27+NZpMC3uPvwgrfWCWpA"
+    "ECpk/HgPKChwC4JegR8iCCyYVyDZMMWRRIJQoSR+FEHIgkvxGpGPrrvgBZOlESR+P8S71ddgwbcwE3gMUaQTX0eJxEpS0vn9OyLw3yPaf5v7Or6tL3Gvw4bv"
+    "IhITweuMIDyhdp3fugJhw8XMhhMIPmm5YruQcs5FFoxRDB9F+DiygSCUlI3X0xporB6k+NaY0Cbw7z1oHViA3Oq6yCei1zjhOSvxDdATHnhGu8ZkgqrD8BBb"
+    "/oRUfn/h/ogI/AtEq+9izuJrUODb3Cuw4RdA8BmeoPoSPGGc39YKjBN80nLVdpE8IFkwUyCLIrE4AoLzPD8OniwbA7MKoQcb+0Dao5XuKIYe9VteF/mc5Irl"
+    "ciuCrl94QmTjPa4DkkoFr+qBf6CfqEn4CfyMdH5/4v6Z+0fmbb+FcfSX4XHfZDZ8B5GYJ3gNBDfzi0eRDQRLBH4XnLwFMwXyUSQWRwSCHH981YE5Fh/rQRV6"
+    "QL2M9aIH/5v2/fjBeKvrIp/3QTCP0+pxj3ww8kNpdI9q4S51X+OIoJXWklKFnwghVlUKP1Er9f2N5/dreMAf4o37U+5DPPkdjARfBsHb8ufiBGP8BAvmFchH"
+    "kQ0Er/P8EEHOpIIfxtFHhSiCOBIjiLmFeEct8GuFiBCxvz/Wxx5oz43eOba5LvL5NuLGBF5djElyI/xmDhaA6R5BxhGUvgtPdRwEMymgE+VsPKUEnjaA5+Bn"
+    "pPL7X/D7F0SQn2MMQxbMK/At2DB5wVvyGwJBgd8DChQIlggES4jfpZQLGEPzFswrULDhWBwBwQ3Htlzsr/cIf305U0oHLNfPXru2vi7y+T6UcAX7r3I4q1pj"
+    "wMiH7lGAb8QHPeMuNL/1PNbmGvGPJn5d3Y7QkssoermycJ47rzCvgARDvY51P1do8f/2rmo1edDamlLvrHZVpIXSA+n+jFI0X6Y305PlySpBc6Pl5klr87Y2"
+    "Z01amO6S6WW/784uZq0ouyinKKdQaJsOHa3/7T6mkhDUV4+e8vN/W10X+fwY44l7GPdFQdCu0uuUyTDWVCxg5iNq4C70dvIWCE+DYAm+JkxQyPGGY2M/k8cV"
+    "VrlLC935RfmF+QUCRYHkps/n3Iuys8qFpFF9T3K7KWppsEZsNfaqlEpHuSPsDLmCrkCqH00qv5OWCUuXrSkl4qhylrtCqYG0srTSdF+6L8Ob4cnwZJagudEe"
+    "ODJjgUIy8ZcXse+/dNP834PXRef/yEKfwC7eOhB0KI1JGgMsmfhk0jdB/v6r3G14Sdrj5kMgMdGwSAmGVs7JZVT7Am5vUUlhcUFRQSG5rPx1iokkfwOd3+Iu"
+    "ypeVc+rRpAFdt6E9ucXYZGow11si1hprta3KXpFS4ZDK75xlyTKKrQgttgP2SEqNo9JZ7gwL3wJIovnSvenejC2OzJgwS5AGKyNG7gfm/zZfF51/IQu+Az5D"
+    "MPYczqk0a3Q6VTLuYieGn7MZ6tcRRVawQ6YRUodO8XqD+X41GFpq/SFvmdtb7CYXRc6qoICnSP4rgeMfEDXe5m5iF8IaFnZnVOOaQW2frkvfgeILzcYDpkZT"
+    "vakOJKXyu2g5apmzjFh6Le3WZlujrc5ek1LtqHRUOAU1u/wuIrlFlzWwVRtUloGu5G8x/7fxuoT5K+JD81c9cJk5nEthURu0GoPCCG+YEpufuYNdMkuYX2hk"
+    "O2RceDthkxSaSKi81O/xuT3FJUUgWFjEGG6gyEj+G+7zIfcq3rKvYBV9RXGQMRzWDGh7ULqCKLYYoslNJqn8LlmOQ4HTlmFsRui0tlqbGMNaUKwSKIKjM+ja"
+    "stPsm4czSoONbTX/l3hd0vzVu7Cts7DhNtwoh0tV2NTGJK1elSwz8vMz1POnMcs/x/WBYAjCzsBXpEdmlbryCn/QV8YIYnjBGBbGGCZQ/BMi72d4zkvcs7Tj"
+    "EBsMDqNoz7RqQj2C0in9PEV9m0EqvyuWU5Zly7xlkhHssrRBhU22Blu9PWKvsVfzFB3lzm26rcYfb4YhubaZ/1u/LnH+6j4USPt4+V2UqQq7ypSk12kMND/z"
+    "d3jjegcKvIpdMtNcLx4ZhmPIxhdk5OoqKoOhMj+mN70YloFgMVMhjTliDBlFmr//Lr6HNzFP8QzuRJuElpFRdp4YqkZRfGYAmVF7dNL5nbEcgwJnLePY9UEE"
+    "O6wt1qjtADG0RUiJjOK2HVfBCZkggu3m/2LXJc1ffYIYexO7YBaZhZaBTZo8RWXWGLT8/MI3uQ8wTnwWP3EEo8Vu/Ew5E3wqV1dZFQr7A6VliQSLHmT4Z4yd"
+    "yZO+j9WqOyB4jfbzyo7Kj+Cw+Rzy8oKhehhKlMrvquWsZc1yxLIAGx4DwX5Lt6XD0gqGTRsY7tB1FeJF8g7zf/x1SfNXn8LD3YMCj8OGe+BQSxlBh9KiXp9f"
+    "eAv9fhI2vASVduGxFXhgPldXVR0uDwTL/L5Sj2+doMCwMM7wz9zv8CS6zzvQ+m14A9q3eQpbTZflhxQLyllehyrp/M5bTlhWoMA5y5RAsMfSiWjSYm1m3pAx"
+    "3Fk/ShDaaf5PKb4ix/P5FmaFX+OeY9mIxjEkrwWbbC4dBH8Ohf4IFv4JfNd9eP9LyD+6gN3SnXhwJTjXV1eXVwSZAn2lXm+cIGMYUyEY/hfe3n4OpX8DSn4T"
+    "XvB5EMSeVGzWPc5UiO2mjKFUftcsF+ABsYpsOQgbnrSMrhNkKozaeIYi3VeKzP8ppfD7EcYWH2F0cRejlFNsJ28rvhAvI/hzFmG+B4V+GatMd7i/wfayFcxT"
+    "DwsE66trKipDYSgwUIppzRhBNyaN4yokhv+F+ed/wDf1GRT4LuL9PRB8ihE8CzteJRXKF+ENpfO7aDkNC16GAuctMxhNj2IXMBGEJ0Q0IRWSN3z0838/Y2+k"
+    "X4cF8/o6BhvuRxyphIfLZtd/ggjyGbO8l6HRq2DM7xXsoOBVU1NZGQ4HQqTAUtiwF5MjWLCIExQY0vz9P7JY9QkUiPdefFs3GcFLbMPfGq9C+W74nYEFH7Uc"
+    "ZgqcQhwZYQR74QnjKtzNUs7/kw/PrxwKDJACyYbXCeJ1X/iAH83ff45vgp/9ewPfxQtxgueZHa8iF7F0fpcQQU5aVpkCF6DAyQcItmFc+Pjzq62sKq+AAoMB"
+    "pkDvRoKCJyzm5+9/jlj+bTb3gvlneMHb0PNTbAfxeYwJYccyqfyeAL9z8IBriCGkwHlGcCyBILNjy2PPr7a2qroCFhwM8QoEQd9GgsyOaf7+d/CA5Cs+hQLf"
+    "hw2/Ci+4TvACRvCndsHvMiLwabyFUAwhBc5iJDORQJA8YedfBz/ygGTBUKCf2fAGgsyO+fn7X7LROM0/fwUKfAMe90W8+dxgBK8wgrvjRx5wlSlwkSlwisWR"
+    "YUawjxF8/PlFqpkHpBgSUyDvBTcQJH40f0+j8e9gFPM1RJG3YcMvI47cwsicJ3hxV/wugN9JWPBRpsCDGAnyXjCR4F8BP4og5AGDcQXGvGACwb+w+edfwQP+"
+    "CBb8GVPgu8yGX8Ko6HmB4NVd8LsCfmfhAcmClwUFkg2TF1wn+Njzi0QQQSoreAtGDPEH+B0WvA17sfFC4PcfGMH8Bh6QRkPfFhT4Dmz4FXhBIvgMI7gbfhcR"
+    "QU4LFryuwCnmBdmpOhD8a+BXU1nFWzDFkJgCYzYsjKeJ3x+wAvwL9r7zHYxiPoYCaRXzNRB8EQRvMoK758db8LLlEBS4AILTAsERRvBx5/cm7PHXsMx/g3/7"
+    "D+4/uT9z/4X239z/sPYXof0v9/9JbC2w6s+h0z/gjn/CHf8cv+N/b7jjSxjX/x7P/LPwtPUn8e3/hPa4f1Zkd2CHnyEqfA5t/QoK+yfQ/D3r/7+jf39i7T8k"
+    "8ytUrUKNH0KhP4av/CW+m98h7vwe7V+FO/6R3e8p+YeY9/gHkP4X9iz+X/8z4RvkiT/unzHtGflNxNEP8Ab4HfTox9DF36Pfv0LPiOU/oxFPqfzykwdlZxGR"
+    "3wbDzxBpfogRz8/B6R9B8jdg+U/C/f5G/QZi0Pdw9R9w5beM8R/AeJ0wT/Nx//RbDmsuKJ6V3UMs/TJ82md4w/072PRPwZH6HSMplV+etVW5gHHMTUTmd8Hw"
+    "G4g13wPFn0Df/P3+kd3xuvZl+Xu4+l0862eM72+YUv9F4EhaJZaP+6fbOWtYU19SPCN7AT1+Bww/Qq++xShSr3mOfy+dX0p90qh8Ge/EN+Dj3sR7ytdwP/5b"
+    "+QHU/VOB43XdXeVbsq/g2t/i33+Cf/sF0+hvmUb/hVk8cXzcP50Z45ZDulPqy4qn5bcxGn4D7xVfRp+/jj5/O97rn0jml+us1vco52RrGE0/i7H1a/hOPsD9"
+    "PkHE/jbURvf7Ee53XX9b9aqcFPqp4Dc+Zwxjeo9Z+uP+ac8ZSZk3HtWeUV0Bwedhx6/Ckt8Dww9Zn7+F3hFFyfpzVSS3q0cVh2SnQPAZjGvuQ4XvCgw/Zfcj"
+    "itcNt9T3FW/JPoDeiSCv9p/FGf5aoPi4f9ryB1zTlkP6taRzqqsgeBN2/DJU87bA8GP0jpQjWX9pIVM0aUA5I1/Bbs6rIHgbdvy68J0Qw28wZV9Pfl5zT/m6"
+    "/Euw4Y/xhO/AS/L2TfHrF8xPEkM/Tra8hevfE7zJ52g/Y+3nrEX0J+Ejvs0U/JMHrv5ctP9vY83jLmzkI3yrW92/XXMdf/V340/fePefc62FfenjtgXjiu6k"
+    "5gIj+Jz8juwljInfwF2pz19lHlGy/tIDlgZdt2pccVC2ivmEa5jnfx5vKK8wz/A+xtw8w+vJzyXdhQW/LXtfUDpZN2/bnzOPyzOkA9LzUPH7+B2e8Y8YqZ8K"
+    "fdU4i+UncXc+2n9/09WfifI7jrWMVUS7N9HLre5vMjViVv9LzE9/HxR/vIlyq7s3c9QxazlkWNWe1lwEwafkN+S3ZS/C7l5jlvc+YyhZf+l+a8TQrhmEAg/L"
+    "TmBekCd4F6omFX4JlkwMwU/7Aiz4DSiQ97c8Qf5v/GmcIb/Q1oJ+3sDf8z6zdopu38NP/gA/y/nk1jysKV7Bd/QlFu9jV3/ISIh97oKeG3s3Tm13/yKVqhFP"
+    "fx5/+1fjkfUHwt1/wrV4unOGXVO2g6Zl/XHtWRC8xgg+L7vLVPg6FE4MJesvo9RWk9yi7VONKxfky7KTmNV6Au91NzFb/RJ86xvsfh9w1403tHfULylfk78t"
+    "fw82/JEQsdYjDB/5+Y8cK9bj6ONTGJu/Aav4Kmye9wNYpijU6nOxoriC59zB3/surq57WrHPO/jLhrDkWbPd/cNchhXrHIv4hm7j7u/hO+K/a2L8d6h/1JU3"
+    "mDaeMmdZSj6qO5F0Tn1JdU35lOJZ+U35C4gm91mf35Guv4xSe5WxSdelGVZOy5dkR1l1IZ7gbY7uRyp8h/jpbmvuqV5RvAkFfiB4CZ7g99j3y6sw9pFBJR2w"
+    "5NNYg70FLZNlkG6xcoTdf8akHKz4zGAXEF29z7wt/52IfT7CnU6Bnny7+1djGUmbCYLTuPt1fEOvxkcUn+LvbfZ15g9kjDmnrQdNRwyrupNJ5xMI3pG9KHsZ"
+    "KnxtF/rzpVSaGvQdmgHVhHJefkRGVS55gs+B4Iv42+gbuW58VndLc1d1X/E6UyAfq74hjJpi9veTDX3NxULbEPb5nIZPuAHLewW9ZLuv8uVGqzoH/5WungWB"
+    "m/im+Bgo9vkuCPLnf2Vb3592x6WqsHuyEevmK+jJ02D4Cr4hnm9zWUdhX9ZI6qR93rJkPKpfgxe8ECf4HHlC2PF96frL9DrKzfWGVm2PegQKPAgbPo4+XRII"
+    "3sLfRX4B/PTPJ91Vv6x8lSnwfdlXEqJzzP/8aFNvMwCLEpUeEWL7Lf78tIdzaQx2VQ4WMXtYKtjzYPgcnnSf2835X9lW92ffD6c3YXG+Eau+S/jZqxjZ0riM"
+    "7DLq7yjqzRlKm3DM8ApkXvCC+rLqCRB8BgRvye/K7skk6y/T4whbIoZmWPAgFDgnPyQ7Ci94TiB4A3/THajjuvEZ8HtB/RIs+A0o8F3BhhMJkifc/EnF7pQm"
+    "7FKZ5Wh8dIVja79+rJqb9TqHMgfbENqgk0V4/Iuwthvcbs//bnF/+n4clJzSB4ID2IO1yr6fG+jHy6gf1e7uyR2EBU/ZF6DAFcMabPic5mKcIGIJPKFk/WV5"
+    "nCFrjfGArkPTrxpFrcsF2PAqvrXzWGMigs8ilt3hrpue0d/U3tG8yCz4Lfk7Mt6GyWd9ygjy4+wHPw4ooRar/6PYR3GMY7tfwtj17VImG5OcIEhbegegwmU8"
+    "89JDnP/ddH/aHefHQro+CXzLQLAPnvAIu/ffQOPRYHtJd95A5mjqRMocFHg4+Rhs+FTS+Q0Eb8ql8ytxBa3VpkayYM0QFDiLVfVlGV/rd50g+Bluam9rXmQW"
+    "LCgQNkxeMJHgVh8btqpV4JxaPywtYf+pVWMwa1yKHJYGtgc+7SD1/yHO/266fwRfSSH2hMhNHH/vXoyXqHrxOVhyNNjm6Srozx4mC7aRApeZDZ/R8ASfFAju"
+    "hl/AVmWqN7TAggegwGmMY8iGj8MeLsAinmDVGojfc+B3l1kwKfBLiCJkw1/bQHDrjxUbhQKQRuf6+fMCLlVu1Oks6lQFHbepA41hqPDhzv9uun85O85lUAJi"
+    "PmBSkt4xqHMFKoyG2rydhf3ZQ+njLsQQ6yIpEDZ8gnnBS+orAkHp/NypfnuFqc4QhQX3qYeZAhfJhuEFz8YJXjc9bXgOEfgF9T1Y8GuIIaTA9wUb/iROcLsP"
+    "pSkthWmx3S/ViJFuSvqlSjZobYxgKWywFQp62PO/CfevYxutcgFWqcPWGjrM1Yjx5gh8JNXfavV1FPXlYgyTyitwEQo8pj+uO6U9l0BwV/xSKiyR5CZ9Gyx4"
+    "kClwHja8wrzgWfj1qyAo8EsifrwFCwpkNszHkW+CILdD4qtMyILtP61Bl2gzXipn0hiMSXZVmjwb/1ANT/jw53+F+/PfTwBYkVhRhh2nGfiqyvHYTuh7mptN"
+    "O+44k3LeftF2yXbZdsV6xXqVtWvWa5b19oTlZ/IP1W9oX9bd1d823Ep+Pvm55OeMN9CeRXvGxLen0cJYhTyJdaGL2J9xBe0q2vpd1tt1iW2nvlOiV7b/qhad"
+    "LoMwMjm7wqjVm5JSGEEvV7mn87/C/fn91ZTUzsqp1ZBhNgJyBSM4yA0UzGcfSV9NPeE65TzrOJtyHmeCLqRctF+0X2JEwRTtqu33eMon8veUb6leVd/X3Eu6"
+    "q31Be0d3W3dL/zzaTcNNw3Os5dvasHq2hBW141jbPYMV3vNY573IeF7Cmjk14rof/OjI0Yb9u7Sh1qxK1uvMGocyXU793Nv53+RYfoUwvow8nPcw8Ie4ctmR"
+    "zUb42C7PeMF8zqGslYxj6ceJouuM8wxInhNIXhB4/hFzxtg9KfuK/F3FW8rXiaL6Jc09zd2ku0kgqb2tBUvQzHPWYNfFKNYhl7AmeQxrkyfA8TQjeQ4siSbx"
+    "3B9+CefPaf8u20EuM2oMBq1FzRPc8/nfdX0XwnQtnEYBsnSUsJQnWDbsniqYz1vKPpJ1FAzXcBbtROop12mcS0sk+WfMxfGnzz+UfQBP9bbiDeVrqldU99Uv"
+    "g+OLaHc1L4BkXlrY1oR9FyNYx8UbDdbFVwSKJwWOPMn94ic2Pyf++zuf7xWdPw0OeMeKp0FwMedw9jLO8PEMieJJniIj+V8sfwTtBP6U+0j2Fdn7jOGbiteV"
+    "r8Yoqu+p72ny0v0pEWsL9k8NYyfGLFbEieEy7HkVFI/HOe4XP7H5ObGP2Plesd9vDfeWDZdMFM2A4MFcnH3MWmEMVxnDdYr/jdUcOr36A3Z69WOo8Mvy9wSG"
+    "b8Qoql5WY/7FUWU7gN2PfSA4DhXOYV/GEva3LDMlxijum/2KzM+JfcTO94r9fkt5j3/QN+aeAsGF/IO5h6DCI5nsLGlGjCFRpP2Tv2W7X77Pdm98wn0NKvyA"
+    "Zyh/ixgqXgPFvEyvs9wesTZj714fdmCMYTfGLCyZZ0jWfJRR3Dd+IvNz4vMvO5/vFeVX2RUcKB3xjLunBYJLdAI3a1lgiKjCCMb2r9H5379jBL+OUdpXZV+G"
+    "Jb8rf4cxJCXi/dcVSqmxNVpbEUd4gpPYFUSWHGNIStw3fiLzc5yE/HU7ne8V+/3mys5Qn3/IN1YyUTxdNAuCC+QJSYXMknmGa2m0f432X/H7h76H75cn+CGp"
+    "UPYeGDIdyvOySlIDjkpbnbUJu2+7sINqCNF4AiqcgQoxOhcY7hs/kfk58fmrnc/3ivKr6gj3BgZJgSWTxTOJBNctGY3ff/U7psCfwL98FwQ/w3f3Mf5GUiFZ"
+    "MjHE+0daGSyYFNiMHczdAsFxQYVkycRw3/iJzM+Jz1/tfL5XlF91R3lPsL9s2DcGG54iguzkPPOECZb8F+xF+VeWAeEX7J17neAncRW+D4Z52cVppc5wSrWt"
+    "ztaEONyBsUw/9qGNMILTYDjHGO4bP5H5OfH5l53P94rza6/oJgsuHfaOe2DDxTOFmwgyS/5f8Pt3jGF+i1VFeuf5Eb63DQR5Fcpys4vTfa6go9Jea2uwRi2t"
+    "iCMxgmOCHc+C4T7y23F+Tur8y3bne8V+P1rTVtEV6gsMQIGjsOEJyroiEFzIW+IJguH/Yl/ZH+EBf4e9Ab9gsxY/RByJEfw6s2NSYR7jF3BUwILrbQegwPZN"
+    "BHkV7hs/kfk5afMv25/vlcCvsivcCwvmFchsGATnBIKCJ8z5X+zJ+yM84D8hhvwSK7OfMxv+Hp5NBD9lBEmFudlFGd5UPyy4yh6BApsYwS6Mp3mCvCec2k9+"
+    "O87PSZl/2el8rzi/1spO8oCBQV6BNJLZQJC3Y+L3J3hAsmBSIG/DGwmSHeeBnye1zBmCBfMKbIYNUxzhCQ6DIKlwX/ntMD8nbf5g+/O9ovxqW6s6yIKDA5Qv"
+    "kxRYwrzgOkHmCf8Pu0H/A2NosuBfCwokG/7+JoK5OeCXVgoPWGGvtsUU2AYb3khwH/ntOD8nff5g6/O9EvmRBfuHYgqkkQwjOB/LY5PH8/t38CML/kdBgT8W"
+    "CH5HIPgN8CvMLAG/ALPgWiiwEacAeS+YSHAf5192nJ+Tcv5yp/O9EvghAjN+ZMFQ4Jgn7gUTCBI/isB/wBjmt4ICfybYMMURnuA3BX4+Fzwgs2AoEOMYsmHy"
+    "gj14IyGCQ/vLb4f5OWnnV7c/3yvKL9JCEZg8II0CYwr0CDZcjHkFgd//gN8fmQf8XVyBZMMbCRI/d7oX/EJkwQkKbIMXXCe4r/N/O8zPSeG30/leSfwqu5gH"
+    "7PcnKDBmw0U8QeL3Z0QQ8oD/DH6/iivwx2wsGCMo8EMECTrKYcG8Ag+AYCvzgjGC+8ZvjwU8TF9Q/Y/ildBgZVc1iiJQXQ++qkdd9MG6Hk1GR3F+0FNRVh2s"
+    "CdeigkWkkipYoK3Xr6AKFitcqLgyWF2Bggw1kdq6CBo+rDT6hg/3iAt47LF8iOT843khd6Wv2l8bIiZ1lUJdj8SqHnxdD6SWXdaOWfqd3RmdOVTQttXdgrLK"
+    "zb7msmZ/NBANooWi4WjaTGG/p6usI9gWbi1vqWypaq5qrm6ujlJZ+pqmWtZQlr7pURfw2GP5EOn83IWl7oA3VFburwhWJlT1iNX1iPB1PRCQ78jPaA4bZizj"
+    "KcOugfS+zN6c7ryu/M7CjqIOd3tJu6fN2+ZrRfmK+YJx97B3oLTX3xPsCnWGO8o7Ktor2irbKlurWqvRalpqWrhHXMBjj+VDJNf/QF0Ud5HXXebx+4JlIT/V"
+    "9agIVfJ1PdarelTWIDR/wN1UXFCv6g4Z5y3TtnHHqGs4bTBjIKsvpze3J6+7oKuws6gj5Uz6kZz5gqnisZJh32DpgL8v0BvsCXWHusKd5Z0VHRUCS+4RF/DY"
+    "Y/kQ6fqjqhQlxV43KqNQTYoyoa5HrB4FX9ejsgrh+TOkln1WcUl9SntUf8i4YJ61TaaMO8dSR9KGMgYzB7L7s/tz++znU1ezDuXNF0wXT5SMeUZ8Q6WDZf2g"
+    "2Bckjl1htHKEtUddwGOP5UOk84tVpfC4KQ/7OsOQUJFC4IgA/QMo8J7sGcVl1ZmkNd2K4ZDpoHnOOm2fdEyA4mjacPpQxoDtIspXrGQvgeBM0aR7nDEcLh0q"
+    "GwDF/iBRZBwfdQGPPZYP2QW/vALKaI+qFJRBl6oBlFFVj7J4RQqeIoaIn+NF7i3uBfnTiiuqc5qT2lX9cvISGM5bZ+xTKROOCdd46pjtEspXHEPC00VGkFQ4"
+    "7hnzDjOGg2UD/v4ABqTBvkddwGOP5UOk88tjVSlYRnuWgzhWk4JnSBQZQ7zk/QLDwC9jQug2CF5VXdCc1h7XHTUcMRLDBeusbYaUaLvsOMPKVxzOOYg0p0QQ"
+    "KsTAc5QYYhhKFKHER13AY4/lQyTnz06oSkH57PkszrGaFOsMQ3hJ+RWG0x/TYF72PCN4UXM26YRuVb/OcN42g/T3Z1G+4lgmFV8ggrNFM8VTTIXrDIfLBh91"
+    "AY89lg/ZNb94VQrPhooKsQo9AY4KhfyYbSh5A17wJk9QfS7ppHZNv2pYST4MhotgeCXlPMpXIHF2FhIWxwnCjpkK4wwfdQGPPZYPkcwvd72qQvE6wZKEigo8"
+    "Q44KhXyOCY2PsLD6Krzgc/KnFNdUl9TnmR2v6Y8ZlsFw0Xo15YLrDCseQKnvl/LoJXu2kF4ZpxBNiOAYMXzUBTz2WD5kV/ziVRX4yjLrBH0CQTDkaKPH3+N1"
+    "mCY03oINo8yF/CklEbwAO+ZVCIbEL16+gtJmLyYQnBbsGAwfdQGPPZYP2Y395m2uSuFmlVFK4jUp6MPxhUJ+BJuiNFmvcS/JbiO5dozguaRTvAqtV+0XHawA"
+    "TcYxZsMgmL9OcEaIJuOPuoDHHsuH7JrfA3VRYgQFO+Zoo8yv0Ke/ZWUa3qbkHIgjzzKCl9Uoc6E5oz2hPU78EEEo+T2lbl9m5SsOMoJzAkEWTR51AY89lg/Z"
+    "Lb9NCtxEECrkYoVCaErtQ5ao7b4MZS4YwScEgme1p6zXkL79fEL5ClZAZRNBjGkedQGPPaYP3CW/beqirBP0cnyhkJ+zPn3CStWQDb+AIxBxgmTHFuJ3wRkv"
+    "QMMXUEHpgIUNBGdEDwCLHeAV+egj3I4HiDXt3I4bDHfFL7EuSqwqRclGguBHicb+gUXFbzIFvkkpihBHnpM/IxCEJwS/y5vKV/DFF5YEgvM8QdEDwGIHeEU+"
+    "To28mNvhADF2V+64wXDX/PK3qUoh1NjiaKPReqK2j1mZhtepUIjslkDwSdUV9SWeHyIIs2CmQD6KxCIxCOKtZEb0ALDoAd6dPz7OKud2OEBcRLsrd9hguIv3"
+    "N7G6KIwgxxcK+ZWw1fIbeOb7sLFXOSoUgjIXMYLgdyWFFfDhC9AwBS4L5SuE8h9EkBM7ACx6gHfnD44Pc3ott+0B4jC9VO+wwVAqv8S6MtvWRcGIkPtLQqEQ"
+    "suCPmAIpzdhLLI4IBAV+iCC8BQsKFAqorBPkxA4Aix7gFdv+RsVDkozcNgeI2fZCjtt2g6HjQ9lP0dvfb0iA9d8PJsBSSUtr9RepB13l0tJf/Z/oAWDRA7xS"
+    "tr8Z5Wort+UBYra9kDzINhsM888hEdBXocYfwuJ+yRLY8Olr/nVjAqzkVZmUtFaSE2WppaW/+h/RA8CiB3ilbH9zcQaNys5tcYBY2F5IUWzLDYaeg5ZLmtuK"
+    "NxNSAf2MpVn6tZAAS0hYZR1USklr9Qep/LRvyKWkv/ozJ3YAWPQArxg/4fgwp9MrHdwDB4jj2wu32WBYNulcNVxR31Tcl70Di/+EpVr6vpCIhU+qxBICpbQm"
+    "LcjF01pJTpSle1n5nkw8/dWfOLEDwKIHeMW3v7Hjw1yyMsmodHKbDhDHtxdSZZYtNhgGhzMWLad0V9U3FC/KX0cE/wpLmfMtYSwUT4DlrNePKpdlYmmtfiGV"
+    "n/6u6i25ePqrf+PEDgCLHuCVOv9shQ1rzAoXt+EAccL2QrLhBzYYhgdyZlJWjGe011TPKl6Q35fxcWs9GYYwZnRVJ/eo5xRrsp3TWn0ulZ/htvpVxbsysfRX"
+    "v+fEDgCLHuCVNv+M48OIIjqd2qJI5RIOECdsL6Rd0Q9sMCzvy59wLZrX9OeTrqmeUdyW35PFkjfxSW34NCrfT6swtSeNKg/Jd05r9UOp/JJvae4r35J/INs5"
+    "/dU/c2IHgEUP8ErZ/iYcH+aSVVqD2sYICgeIN2wv5LgHNhhW9BSNps/Zlo0ndRc0T6ieVjwvfxEqjCVv4ulAY+lhc1Q3oJpRrMh2Smv1Hcn8nk+6pxJPf/Ub"
+    "0QPAogd4pWx/ix8fhg0nGVV2OdWfYgeIN2wvpFHopg2GlV3uocxpx5L5mOG09iIjiMQ58pdkr7JkS7EkYt9ID1gbDN2aceVB+aps+7RW35TM7zntXVjw2/L3"
+    "ZTulv/oVJ3YAWPQAr9TtW+z4MGdU6LVJJlUKI4gDxJu2F9Ku/A0bDKs6PYM5E6552xHTmv6s9pLmSRBECjHY8X1ZLHkTGGb4bZHkdu2gakZ5WH5Ctl1aq4+l"
+    "8jOy9FdKpL+Sf1m2ffqrX3JiB4BFD/BKn79nx4dhwzq9xqx0yNOJ0wPbCzdtMKzu8PbnjaXNpODIc/IJ3bmkS+onVU8pb8ATvggV0gj+HWKItEw1xhZdn2bn"
+    "tFZfkczvhu6O5iXVa4qd01/9/Rcx/7fh+DBnlBk08IIWnuAD2ws5bsMGw+qO0r78kYwp57z1iAk2DIKXGcFnFUicw1T4GiWsyihNqTI16ZHWSjWtXJIflW2d"
+    "1uq9XfCLp79CFNku/dXPuMf8U9Ne1ls4nDWROmdfsqwY1/RntOc1MYJInCNHAiyo8I1Mn6PS3GDo0A6oWVor+Zpsq7RWb0vm96z+FtI33Ve+zhT4ZdnW6a9+"
+    "+tjza/P3FA3mwIIdC1DgUcMJeMELmitxgneYHd+ntFYWpLXS9WhGoECW1kr2YFqr13bBj6W/UrH0V/Lt0l/9+PHnF+h2D+SOZkw6oUDzinHVcAo2fEFzlRF8"
+    "BtH4Ntkx0jKFrRFjPK2V4pB8q7RWr0jlh/RNz2tf0CSkv5Jtlf7qR487v9q2YFdJX95I5njqbMqC9bDpaPKa/rT2XNJFELzOCCIJm/wFOtZrrTEdgAX3a0ZV"
+    "U4giRzCS2ZzW6kXp/Aws/RWzYKS/Emx4c/qr7z/2/FqDnZ7egqHssbRpx7xtybxsPAYbJi+4TvCG/BaltbKxtFY6Ia2VkqW1kp3eRHA3/Fj6K5WQ/kq+Vfqr"
+    "v3v8+YU6vL2Fgzmj6ZOuOTspcCV51XBSd5YIquME6Vi0PZ7WSj2qYmmtYMPHZYlprW7ugt9zunj6K0Us+dDm9Ffffdz5RVrDHb7eon54wPHUmbgCYcM6iiOX"
+    "UNKcEeTTMpnrkqP6Dm2fhqW1Ui4yG05Ma/WMZH7r6ZvuK4X0V4givA1/IppA7PHh1xJu9/UU9+eNZI2lTTmZAhFFeBumOCIQJH6OCmvE1GRo07G0Vqp4WivZ"
+    "elqrp3bDT38LEeSeYMFbp7/69uPOz59fuGW97twH/re0xrWoCpPzrXkpec48V15aXjpaBmuZaFnxZg7b8p3sekb837PjLSfeHnd+FYXe/OJ4BfmtSO6S37vc"
+    "qmxQ2ZpUr69OrjCFzQGr31ZqL03xObwOj9PjKnGVpLpT3eZ5c5ulxhZO8TtKnV6XJ7UkzZ1WnI6WUUQts5Bvjzu/ak9ZkYeqn+cXbqp9/pD8UGge1rwgH1X2"
+    "qNuToroGQyS5xlhlqjSXW8LWkDVoC9j9KX7zSfOEucvShDL0VfbylJAj4Cxzlrp8Ll+qN9WT5kkrSStJd6e7H3d+NWXBEl+xp8jNVz/Pj1ec3kRSMj+h0Dy3"
+    "LJtTjCoHVN2adm2LrknfYKg3RIw1pmpTlanCXGE+Z14yj5p7LC2WA2BYY6sExbAjCI5+Z5mr1EUsvanex378Egz7/FSljAjGqp/nb6h+zhhK5hcvNM+tyQ7J"
+    "ZxTjykFVn6ZL06Ft1TXrDhgawbEuOWK+aD5qnjOPmFFA3tJsbbTWgWG1vdJeAYohR9BJHEHysY+/4fKygLeUCG6uIL+hhrxkfgmF5rFGtSI7KJ9RjiuHVQPq"
+    "HoFiiy6qbzJfMh+HAqfNw2YUkMfx4CYrCsjbam019iqBIuP4uPOrK68MhEr9AkH3et3pDdXPC6Tz21RoHtHksHxBPq2cUI6oBlX9Gp5im/mK+ZR5GVFkkhFE"
+    "AXmosMnKF50mJfIUyx97fhVVwXBZgKp3CwS3rCBfIJnfA4XmuROyZdmSfJ4xHFUNQYl9mh7wO2M+BgXOmsfNQ4xgB3xh1HpAYEhKBEUTJoHDmA6teyAxH9/0"
+    "EaeGpoK3Tt4nfv55Ar/Tg9aBRd+t7q9pN5l2Sg9YV1UVQv3zUj/Vy1sn+EAFecn8tig0j303R2UoNC+fU0wxhsOqQfNV81nzmvmIeQE2PAaCQgF5CwrIJzKk"
+    "rSe0nFgh9GBjH5Ce76S82CovxAok/xORTT8jvv8ggG8nioXP+q3vj/R2KtX26QFZ/fggVZ9mNS/5epfx6ufrFeR3wW/LQvOIJsuIJwtyFEknhuB33nzCvAIF"
+    "zpmnBIJ8+fMWZslCAXl+65UD67M+1oMqlpYvEu8FvqeTXJ5e6xCS94XZz1QLP1Unyq8HP+nAgpof39GW9xcSBG6XHhD1z8srqHYtVW30xqt3b6p+Xlgomd+2"
+    "heY5FJqXUYlvxtB8zXwBHvCY+bD5IGx4EmOZdYKkwijPMNZPC9YmCrGKE/v7Y4zwTb0CI8xNMhrltHWgmP1MkHGkXorzi4KeFgy3uX9CgsCt0gOy+vFUfZrq"
+    "n/M1L/mKocWJ1c93xW/bQvNQyipT4aJ8Hvwumk/DgpehwHnzDEbTo+ZBc7yAPFMhvGHiUpuL/fUe4a8vZ2rBDOGHiFNdXI7aatCY2c8UgIgPeqKfEvt0wHL9"
+    "bNPHNvfflCBwc3pAqt9dSRYsKLA0XjE0Vnmat2TJ/EQKzcOOmQoZvzOw4KOCAqcQR0YYwXgBeVLhhr3eCX+7j6kMfOis2D2s+0a5HJVdp09WWlnqvnys59JP"
+    "iX2isNEy4fzvlvd/IEHgxvSAQv3zkKDAUsThdYIJKtwFP5FC87DjVdkK+F1CBDlpXmUKXIACJx8g2GZp3dhbLezYhd7mMTpeym/zE2ZhT2C/VB2Xo3QkGQ0a"
+    "o5z6l8lI7O787xb33zJB4Hp6wPX68VR9mlXv3khQ0KBkfhIKzZMdm58Av3PwgGuIIaTAeUZwLIEgs+PN/U3Cn5/C0eYA6qObzl+SBd/BPYdgbjlKp8as0yWr"
+    "TNASMdzt+d8t7r9NgkA+PWC8fjzFEF6BfO3pBA2W7I6fpELz4HcZEfg03kKOYRRDCpzFSGYigSArIP9gjzWwNRtUkoGO5PPnV6l/tH+tB04rR+FSW7QGqFBh"
+    "Bondn//ddP8dEwRqiF91tVD/PMgrcAuCbun8JBaaF/iRB1xlClxkCpxicWSYEWQF5LfqM//NO6CSzFj/3sXdz8KG2+CychSpaluSUa9NVhllD3P+d9P9d0wQ"
+    "KNSPZ/XPQzEF8jacSNC9K34SCs0zfhfA7yQs+ChTILIkCF4wgeDWvVbjTzfDjFzr51fvQ4HH4KOitHtIkaqyJ5l0eoPm4c7/brj/jgkCN9Y/D8QUuKl69674"
+    "SSo0D35XwO8sPCBZ8LKgQLJh8oJxgtv1WwUXZKKtkvz+tU/whJvwrYvMwsq4bHmaKkVj1hoe9vxv/P4iCQKF+ufELxyrH1+2bsOx8fRu+EkqNM/4XUQEOR23"
+    "4JgCp5gXpPE0CG7fcxX8fXLs/Oqn8FD3oMDjsOEeuLRSIqh0qC0Pf/43fv8dEwQWX0i77Liacs1+zfYENSu1J2PNwjck8rLNw9LOoceX0O8rePu6ihEI355I"
+    "bNxL8qfUf6O9rruuv264nsyaMd5M8WaW2Hbqu5IiJt+/b0HlryFCYd4W+5Y7YJI+EExXOvZy/le4/44JAkPzhSvZxzNOp55xnXNecFx0XEy5lHI55bL9ip0v"
+    "/CE0J8p6QCFHYW2n4LXOwvdfAE3ieQmejBpxvYKnfci9IX9ZeVd1W31L83zSc9rntDd0N3TP6p/VP6N/xkDtacPT+8GPesj4/Qie9iN42bsYZZzCru9h7Lyt"
+    "pkGJPH1v53+VogkCK8c88wWHc1ay1jJOpJ9KpVIBZ13nnecdQuEP1kA0rcaGsh6wL6wPw1+twepOwfaI5DmwJJqMJ8cKrXDvyd6Sv6q4r7ynuqt+QX1Hc1tz"
+    "K+n5pOe1N9Ge06HtD794AsTvwsO/J+jjGGy4H3GkEh4qe8/nf0USBFYPlU265wuW8pazj2atZhxPP5F2Ko3USO2s8zw0yUimh1OarCjrAf8+D4ZH4LF4iicF"
+    "jjzJc5xQaIWiBhi+zii+pCKOIKkhksTy1n7xE5ufE/99bk8FRGr6g6Pe6WIiCBVmH81czTyOkgEn0k7GKZIiz2X4HREbK+uB+DiL0e4SPP4y7HkVFI/HOZ7m"
+    "EgqtcB/IviR7W/6G/DXFK6D4suol1YvqF4mj+oV905/I/BwnWj+E21MBkdqe8HDZRMkMCC7mHco5AktG+Y/MtQxWtmKdYmaps8p+wMrKemCENg1LPigwJCXG"
+    "KXIbCq1Ahe/LqLDAm/LXFa/GKd5T3ds3fiLzc2IfsfO9outH3eWD/lHfZMlM0ULBwfxDKKECS84UGArFK0Axy+sqT4nYmq2srAfGF1NQ4bzAkKz5KE+Re6DQ"
+    "CvdllGbkGb6xTnHf+InMz3Hi5UN2PN8ryq+zsj84UjrumXKvEzzMVEhtNcYwy5MaciSU9QDBSYzVyJJjDEmJR7ktCq1AhR8IDN9iDF9TvLpv/ETm5ySVD9nh"
+    "fK/o+lFHVW+IFDhRMl08C4IL+eQJD+ccyd7AMKskLeCstFNRBaGsB0a4E1DhDFS4gHcHYghr5rYptAIVvi97V8YKrZAS942fyPycpPIhO5zvlcCvJzwQIAXC"
+    "hgWCi3l8JgLekpk1Z7OyHlRYBjYslPUAwXFBhWTJxPAQt22hFUGFQqGVfeMnMj8nsXzItud7RX+/vbq7vD84XDbqYzZMBCllu2DHcUtGWYVSV9hRbd9Q1gNz"
+    "TURwGgzneIbcjoVWOCpxwRjuGz+R+TnJ5UMesoBIPfhV9MGCh0vHvRMeSpo9W7iR4BGMDI8mlvWwUTLnzjjBMcGOZ8FwgRMptMJU+L7svX3jJzI/J7l8yDbn"
+    "e0V/v62mq6I3NBDgFUgjmRjBmCfkLbk4w5cacFak1NhZWQ9r+yaCggo5CYVWSIX7yG9PBTzEzvdK4NdZ2RPuD6J4ABQIL+gmgnMCwZgnPBwr6+FgZT1sG8p6"
+    "gCDvCafM05ykQivcV/aR354KeIid7xXl11rTUUkeMKZA3guuEzyYx9sxlaUocyWU9bAmlPXAbN0ob8ecxEIr+/j+u6cCHmLne8X51XZUdcEDUgwZLhujIkgl"
+    "fOmAOEHmCYsyWVkPWHB1TIHWhLIeMYKcxEIr+8pvDwU8xM73SuDXXg0PCAtGDCkbYQqcLJnZQBCecL2sh0Mo62HbVNaDJ8hJLLSyr/MveyjgIXa+V5RfC+NH"
+    "HpAsmFdgzIbxVhwjSPzS42U9BAWSDSeU9cCM8QgnsdDKPs9fPXQBD7HzveL8IhSByQPyFswrkB/JMIIFMX5UloKV9UipXlegdUNZD/MQJ7HQyr7y20MBD7Hz"
+    "vZL4dVbyHpAsOKbACcGGZ4oYQeKX4UUECTrLHduX9RjkJBZa2Td+zr3tfyzmvpj6H2PX25daxpuHmvuiPdGuaGe0I9oebYu2stbCWjO1nuvFvf62cEsl6lHU"
+    "RGNVKCJNdfHG1wl58Xp7b0tbc0sz/VY02rRdk1A/RbOX/vc/dOZ7blf5x2+kLxSPlPYFulEeAYURWIGJlprmmubaKLVIrGmbHY3ZDYUNJQ2+Bn9DoCHUEG4o"
+    "b6hoqESrQqtmraZhMthf3V3bEWmva6trrW+tb6lvRos+0CRsQPM/fPUKmn7tl5jpdG/8XledMy05pzJHcgcL+op7Srq8naWdZR3+jmB7sC0EwYVbypvLmyu0"
+    "zZYGV11mXV5dYV1xnafOV19a768PNATRiCVPs6Jh2jMc7C/vqeyu7qrpqEFZmwgaWLYxlus0RTswhrWivIcvgXIP2xaq9/AFSK3/8Z7sKfXJ5EPWWcdE2kjm"
+    "cM5AXl9BT1F3cVdJp6fT2+nrKO0AzXa/tsXUYK9LrcuM5ETyI8TQXeeJ+NBKI/46f12gnjiGGmbcY6VDwf5wX0V3ZVdVV3VnTXtNG99QImidpWgHJiGgyt3n"
+    "vY99XsegexrDFdkj1t+H3G3FJc1xw2Hzgm3aMZ46mj6cNZTdn9eb31PQXQiO7s4SNK+2NfmApd5RlxrJjGRHcmvBMFIEhiWg6GUUy9D8kdnicd+IHwRDfeU9"
+    "FSj0wSh2rFMUWIp2YBoZX6IYftgfrv9vYdHzJAJ13iPm9zEScP6N8nzSmv6w8aBlFiUUqJTHSMZw1iDKofTm9eR3E8ci8GsyN9jrnXVpkYxIFlSYV5tfyzNk"
+    "FOt4irNFk56x0mH/IAj2h3sruolhBa/ERIqiHZjF+1oXTLBAes7xxA9t0r6Gm9Q9TPGLXfD7OpT+nPwKSqKsgiC2qqAgyoRjzAWG6cOZQ1koK8PK82jbDE2m"
+    "Rmt9Sh0jWJvFVJhXW1BbWFsUKRYYeurmiqZKxqlAQGCAKs+FBRU+oEQJ/MiCDyCKZEnLmL3x8yVsW3gWryz9eAdxPUJ+n2J5/47suuKi+nTSMf0RFERZsKAw"
+    "j32cGKaCYcZw5iAo6toMUWOjBWeJHHWuOMEcsmRiWFNUW8x8IuPnHS2NEwz1l8dVyFNkkUW0A3Ow4GGuHQoswdYBw+75vYnJ6wu4TSteOeyPrP7HN/F6eU92"
+    "Q35VeV59MukoETSysjy2iRSeIVNihq5dHzUeMAsK5Alm8gSZJQsMI3NF05Tgni+VwkrN9PPRZJ0gU6IEfjPwgN1s1q8Ao+ldluGhrWEvYtrhKL6EOky9WB8R"
+    "v88wQXSfuyW/rrikOqs5gdJQRwyHjItQ4Yx10i4whDWDX3MyLJgUmBKJE6zNJjtmDAuo1cyh2MeEBwqkMikUR/gWSrBj1iTxG4f5tbBCUDm7LcPzLuzqZZY4"
+    "aw5utHI3pRt2xY/f4HRH9gwUeIEnqAPB5EUqDoUyZRNgOAaGjF+U+FkxjnFAg6k8wZpsQYW8NyR+k1Sggi80Q3FEIJgQTaTxowhC77oNbNY0ExLaBcH3EEFe"
+    "wQLo5d2XbtgVv29j2v1NKP0mFHgZNnxas6ZdYQTJjudJhYwhzw8W3BBToEAwklGTlaBCSnA/RUU+vCNlPMGBGMEN0UQSv0kYHx2EoWJ4BfCCuyhk9B6LIDRx"
+    "eBIpaPswG0NLeMmPgN/XoHRspIcCrykuqs6pT/EE9YcMIEjRBCqctOnadS3g12QiflBgSu2DBEmFcX40iuEJBhIIxlXIide/nOWmIJ0+7H2uF2add1HI6D22"
+    "PftFWDBNXY8jEFVBxNIDkVR+tMGOJihfkD0nf1J+hWwYBFcZwcMguEjRBCokfoYo7wFBEFHEwbxgnCCz4+wIlQeY5kukxBS4HkcSVCiBH0XgMay8deIoUQ0M"
+    "sBgjGVr50EjlR8fMnsMS/HHcbAA3Ce+iHpx0fh+zI5Uvcs/LnoYCL6nOq89oTiYdixFMXmQqBL9W8CMLrhcUGHEmEiRPWMvzYxEkUYFlQ8ENBDGmkchvHKc/"
+    "ehBD6tmsfQFM0C6tFNR7LAIjMsKCz7DFky7cxI844sBiyP7x+1vw+wBKJwu+QQpkNnxGcyKBINkx8dMzfmTBVqbAmA0nEKzh+U0yfuO+GL+EOCI0jEj8IDMG"
+    "HzcNS50FrVibZ20NV+ex/2WRWfKD10U+PrusBModYfefefAOQYsiH55hCGCnHriOn5DO7xO+IBQOY/EKvAwbPoc4cjxOkDxhnB9ZMPOBiCJ1jgcI8vymhDJR"
+    "o6XbEWQHWvyUCRc+bkLoJd8Pvic9WMDtYNfGt7wu8hnnHEpYfBNWPYfZtzS18Q7zGBIhJNdBloPxv2A6fn1WOr+vYwRDsR4HYWTPMgXChuEFEYmTjsYJgl8b"
+    "i8BRE7NgQYER50aCgv0KHjBRgRvjSFCoXpGHoVkUfehHL0cFUlOsJ/Ogl464cQDWu9V1kc/T+GGrjKm8AcGjF5SIY/wON/CAbDqc6YZvbcYT+qDFEfYTk/QT"
+    "Ut/faIPxV+Er6CjWHZTFe4oUCBuGF6RIHCcY4ydYMCmQxjFkw4IX5AmitEciP34cHY8jAxv50bpiKuZYqkGpHe8a/ayXo6wXi/jPcjj77G2ui3xexoJdM42Z"
+    "jVjxCELLUXwfPet3oNmFXiIoR1D24FtsgC104p/6wRE/IZ3fN1gxHjoMSBZMCryquMRsGHEEkZgnyPi1CPwaBQVSFCEbTiDI84tFkPg4+oFInNBVO+KCH4wa"
+    "oTTqYx+C5RD4TYAaFZHe+rro/N9NbNivBEG5DoSK8RZYy7Tcge8Bd3gDb8d0ODabZqnN7FsqB+UmRhE/4a5zNFmaTS3G1uQ2A5q+nW+6Te1ERm1JcTCrMhUU"
+    "sAOm0XLAcsDcZIqamk3NxmZjSzKaAU3XLq3VhfKqXXX2Rv4uCXdo5ZueWpt+4/lLM0YmJehhNVQQhVfvZLFjHL3l5/+2ui46/3cPC56DGHibOWUS1n5zoLLY"
+    "HVq5Dnq7uwxDjgCdlvYYOeFLfCylBfuJQHVOrave3mDl+4GW3IxGfeF70cZa+23FpOmAK5TtKShw5/gy/OlBVxgrcZUpVfZqW421Fi1iqTPXSeXXVRj0Fgay"
+    "wmmVzmrsKoxY6yz15gZzo6nRdMBIrcnYRCrmNmfMTmOpEOjvr4cKWjbN/z14XXT+71WsgRwC7BLcQK2J34EY1nEHqHzYMzgSQZPc2TSqVuDH0oWfqEL6l+rC"
+    "mqxIap2jnlcVKMY48k2g+Qa3ph5KbrZWuwIZnpzi/PyiHHeWJ8OXXpbqx5pmCNluyrEyXCGV30BBpLjMU1Sa688MpYVdFfgmqrEqiu/Bgu8B3wTRbDA9uIHe"
+    "wFGNCTcEU84YbZ7/23xddP6KLPg0RFyPUbOZ09DRwRSgKsL6LwjR2wnNb1GYCsfejeknsvDjSGlRWeOpyavJrE2LOOtT6rEq3mBdp9hEHOn/J0ff4y7LD2oG"
+    "9C3miL3c5U/3ZrlzClGTOrc4253pyfCm+1JBMjUgld9IfrSwori0pNiXV5btzwimhVPLnRWCnpmiLYzkFl2mLc6ZUIAH7xoVW8z/bbwuOv/yJvz5FSiwD3Ki"
+    "2ZckFTyhFffKw7dQGpvfWgVhfnbBQp5Qgx9MxfdUVF1TWlNYk4M5urSIi1chmhVxExQPEEVejV+hWVrllKZP32pqsFanhFz+NF9mSXZRbgEqK+cWZRdnMY5S"
+    "+Y3ltxdECkPFPtRULyjNLcsKZATTQ6lhV4yiwHHLTmtZ/3Lh7X1bzv8lXpcwf/USDjSexNfADg8DjFap0EJoTmisgK7fR9/PrR/t5PfJKPBdYat6Ta2/xl2T"
+    "D4IZkbRaFyJkSoO9gTGst8QoguNHmKM4L19SjWt69a3GBqTuq3CEXGVpvoySzOLsIuQPzM3PLcwpkspvIr8rv7GgsihQ7EVF8AJfXmkOMQykh9JCLqIIb0Ac"
+    "t+k2n6gA/dtm/m/9uig/GtM+Bws9jGDNuwEiiFhCfNLeYx7ylrC1sBtxBEc7EWaShL+itjZY66kprM2DFySCiK+YtUtgyCiaD3yCb+mabFU+rxrV9OiwyGaq"
+    "syJxnyPoKkv1pnsy3VlFOZTJUiq/yfze/GYosLzID4JuD9I4QoXZZZnEMJgWSg2x+LT9+y8lKnDgPXe7+b/YdQnzf6/Bwz2B2YNZ9jLjwy1wAlOp0kDLlveY"
+    "h3wB25LOwsZHodFqIVuCjtY81bWRUK2vprg2vyaXCNYxgqTC+hhDG2P4DbZB9ozssHJaNazpxiRBk6neUmOtRKK0ADFM82aWZBZlSeU3ld+f31bQUFBVGCoq"
+    "K0bGGSLoyyUVbmC409E1xAv7DvN//3975+Ef13Hd+7nbe8NiC4BdlG3ove8CJNFYABJsAAk2gAVsYBUpFlGiJBaRkkiruEhxkWX7xU6sOImVz0uc2C+f+DlO"
+    "7FTZ8bOdxPbf8n5n7t3FLrDAvYsFY2CFuZ+P9JF2Ocv57jkzszPnnJ/4uoLzly/gDvNVeOgsNtwjmAVrgB0E1Tq9YBLPt95CYNxtWOAx+PCglJhYDANVs3i8"
+    "Ld7QU8MtsCJF0CdaIRji1wNn+G3MsyjqBws8rjmo22MY5RdF/fZeV5cLnpxkWKac357QttAWXId0RFpAEFnutdG6cF1VQ2VDeZJhc8nyBXCo1MNy5396+YNQ"
+    "kc/bnM8FzmcAncSwRbEzs1qn+4CvMO/ghJrOZ2bxVY3By9s5QQ+6jyfae5vgwVHc7VTiZClABOOcIFkhMaRfYP1/wgOMX2RXhTPqY5gFJYLWTfY4rLCDPJkz"
+    "VMrvcGgvZsDBcF+4Gz7cHGsQCdaCIFkhGAY4Q5nh62TO/3RKzq/eT51fzfLg335eEaaEExTPtz6Lsd9DgH8yNLMPU0UNCHrBr6O3OV7fU4077qqedILwY9EK"
+    "aTbcRCX9PgMrvwELPKk5op3U7wbBrZZBC2ZC0Qrd8GSPcn77QmOh4dBmzIGdkTYiWC0ShB/DCitET278nzn/S/KZQ3f7YMi9kqKUnb/+RcyQT2Ghd7BPPI0P"
+    "2413xLlmEg5m+jp7W+L1vTWwwHC8Ej4sEUxIBEUrTHwHp6fvcCu/LJxRzWimtPv14xJBzISwwm5Xh6ujWDm//aFdoa2hgXACFtiBWbApkyC3woo1X7+T+LUi"
+    "nqKOLFD0YZywl6UI+iQrpPvLz/FZ4LpwQTWrPqY5iHWEEzQPWbZgJoxzK1TK70hoAivI9tBQeBMssAs+TLNgPRHEfiZCMyG3wjXPr78LK0gT+IkWWMUJBpME"
+    "4xLBON1fiuHFN7kFHocPH9Du1e9KEsRMmIAVKuc3GdqNGZA8OBHugQXCh9MJYiYkK1wX/Hqb4MG12MXAAkUfziBIfpy8v+RFTckCVdOaQ9pJImjcAYLYz2Am"
+    "7LPnwm8PZkDy4H7RAuHDmQTJj9c+v26swM3w4Fr8DuEWmJWgmGDxNvYwd7FXvyycVZ3QHMMsOKHbIxKkHSFmQuX8DmAF3ok9zJBkgZ0g2EKzYAbBtc6vj/Nr"
+    "iTcmyIPJArGKiLMgrSMiwQTx+yYPb38MD76FXcwcpBfgw5gFJ/S7UwQHLMr5HcQKvBMz4DB2gX3hOF9F2qJpBPlasg749XVgBWkUPZgskPvwQoLi/e9nUyVh"
+    "LwnnVCfV0/g1MkkrsURwRDG/o5zfOGbAEewCN6UskGbBdIJrn19PP/hhBmxIkAfHKLon5cPzBOn+9wP+S+c1ePBNskCUkTwBEZBDkLLYlyKYC7/9WEHGJA/u"
+    "w8d2006QdjIgWC8RXBf88Bu4mTw43QJFHxZnQRD8Lr8/p1+Cj+DBt3lZ53MQoJmBD09xgrs4wZXwG8YaIlpgF/kwzYK0jnCCa53fy9jViXL1f8yFQr+DZOQ/"
+    "RYILSb/8OdLK6PmYl5dR9lSySzjNeE+SXycZFFEI5Tu85z9L9XwBv5m+xiXf/oT//z9PfRIJ6CWfNS9/xKY0V4SXsSq8zT7PZSxJCvQbXNb+W3hISOePOQOl"
+    "/Exlveop0LnNSwiQtKMkAMnFHcWeqe8Z223hsSSC+zX+//+IfxJ9h8lv8U/XvvwM22Wf0V9U3wTDh1zA7V1JRpCkVz/EyGjM/wuPYn41Mftm3V7VcTAURUYf"
+    "cVkzUZ7wfS7y+BX0PeO+rL+jfiA8kQRIRZlSEu/5w9Q3R9/bWm/bvZPWE/o5zTXVbeGucF8ScXubc/wCxiuS/KpifsaWoK/VOqjfrTmkOinM4UzjFiiSwF6y"
+    "53ewin+BzfjmLNd1L6nvq14XSMT182mfRfb4DU7ym2ue39bAHtdhy0nDee0V9U3VHdVd4R4XtHySGuvnMLb3lPPr9JfXurrNQ/pd2gOqaWEWDK9ix30bq/Yr"
+    "8OlHnONTNlN61n7FeFP7kvqe6pGQtFDxG0v6O9njWm/Dlbs8k46j5lnDOd1lzXX1Lc7wVYHsRaT4FrdGxfx6veGwr9kRNw/rd2onNIdVx1FyfI6R1ONN/PYj"
+    "ivfxDc0EzrguWq4ZbmvvguBrsMIn+CTRNt+DP39R8vO13obCYyX7iqZs05zgRe01zQ31bdWLnCFZC8laPoG9KOYXd1dXlNW62+39IDim3ac5qD4GT4ZUIRiS"
+    "1B75813wO+2es12FaPgLIPiq6qHqsfAmPFlk+HluiURxrbfB2I7AuOeA87DtuPm04Zz+ovaq5nl48guc4SvCfeE1WOLryvn1FdWXVcR8Ta5uW79pWD+q26M9"
+    "oDkC0YBZiSEJPt5kM8FZz3nHZcs1iIbfIYLqB6pHsMI3hc9IDD/HLTGGq7WX8X9EeeEv4/kKt8vkU+8+gDXqndTrX1nwulx7gnIJL2N8JOaerf8W5zTm7nf5"
+    "mvqlRa9+wAZrtlXs9O93H3QcsZ4wnzae01/QXdFehxXeEhmqXhHuwZsV89vkbCoNhUrriludPdbNpmHDKMT2JjVTsMLjYAi5PewQr7KZ8lPec86L1qum5yF5"
+    "DYIaIvgarPAN4UkaQwodG8du/QF84F2+yvyBNBJxrEKNR3MANv0If2J+/pwnIddOIpRqBt/nfZDM1r86VIEz6Rcxl73D14H5V8VvarBua9VY6R7PpGvKfsx6"
+    "khOc013WXtPCCuHJIsOXBcX8NjtbfNGKYLWvqajDnrBsMY2A4G7tfoh+HIEIDSQfISAwx2YqTvnOFs3ZyQJvQLD5RU7wPvkxt8Kngrh+MV6FtJsXR3sRFEWp"
+    "5s/ysdBYcRkRcwmDiKG6DjsS5cRF/5del/39MIOT+m3455Xs/Y+w8nIwPosV8D5/9V3JM0TSgw0j4dHguH/CfRA+PG05ZTptPKs/r7uke060QjC8A4bK+Tna"
+    "vNXBikhJvafVRYKjA5zgOERnDmgOacgKTwqnhZmKk/4z7vOOS9ar5uvw4RdA8GWJ4CMwJCt8ir8tkwIoazHGo9hT3sDcmb7LwnXOFuZ14E5xD+5nr2KFEgWx"
+    "n/JXPyvLj6TWtuGeo3mp/vciishajlu5Q4giolcf4M88Sc3TA43D0dHynSV7PZNFKKVmO54kqL+ou6q9zq2QPFkxvy32dk9tWSgUqPE1utudPbZ+ENzKCe4l"
+    "P9YcUZMVgl/J6eLzzou2K5Zr5MMg+FKK4GuSFT5JpeUKCEdJwJOPIdPqOb4bus9lr3GhuBOXPTYHrn5HcI10iiWl7UVJZ7n2NvqZAT3VUv1TdFc1U5Xjxmgc"
+    "njzHizq9Iu1nn7KBpqHYjqqxst2+CfcB1yH7UesJkaDhPJ8J4cfcChXzG7B3FteXRirLo7DAFlenvde6yTLICe4CwQn48WHNUdVM5cnS055zrgt20QLJh+9I"
+    "BO+paCbEagIrTB9rGW4Nh3E/dgzedBmrEO2GePRQPwupTA7cKPbx4l+ziCW4zhncY/Lxk0/gudt4CnvW/g/BsHtYiQZ3bZ14HwW8zmE+Fnt/yAZahmq2h8aC"
+    "u0r2wQIPOg/ZpzELJgliJiQ/hhUq5jdo73I3+mPlleEyWGBxG3w4btmcJKgj4dZJ+DHxm/ViBnRcEi0QPpxGUC0SfLwgsd6Hy0kK5Z6AJZwGpecYol8mEX3V"
+    "ghEaHLi17eLB8lR46QJevclyyf8VsvdPaV21zGHkSmCDuL08DCuf473fIX6128Lw4NI9voniAy6UUcMseNI8myJ4CX58Tav49++grbuoyVcdqKoKxPx1nmZX"
+    "h7OH1hEzQlONO3DKhbUEVgh+ZeDnPu+8YLtsuUqi9fBhWkfmCZIfLxyvG4F5nRjFLlgCjZFHb+yEc8VYkQ76PVWIodrMEx6OgeEcyzX/N0v/B3liYTkzWPCP"
+    "Zl5cbIL3fgHz7UDrUN3WyGjlWGDcv98ziVUEhWExCyYJYjXmM2EO/HpcLd7asjA8uLTW14hVpMPei3VkniCtJTOVJ8pmfWeKz4sebLkm+jBfR5IEaSZcPGIX"
+    "GDXDU7fCEg4yHr2xB9M7hZ7Z9DoH/tUEnCP81ekV5P8u6n8KMPsRNORlajvXUhN7n8K8eZoNtA3Wj9AMGNxZupcskPvwMduJDIIXdIr5DVl7Xa2eutJoeVU4"
+    "UE0W6G4nH8Y6ssU8nCI4U3UiMOs/XXyuaA5rCLdA0w3yYU7wLgi+wglmGzOFcdfDU7fAMKT4Sap4X4uQC7NBS0HQ9OoA7GQfW0n+76L+9wJuu5ja6sRrDdhP"
+    "DcLG9+Ml8GsYrt4eggeX7fZPkAW6pmgnY00RpB2hPid+bZ56fyxYVRmMltTBAlvgw932ONaRLaYkQeJ3yn/ac7YIHjxvgdyH76QRzD5qOy+S1kbhucf4DEhB"
+    "PRQ/WawyGTUORKDVYMD9bGSF+b8Z/R/mIS8U2FbKzBoQpiD8Tnzgdoo2ah9sxAoSHq0YC2ANgQXyVQQ7mRnrScupFEHl/CxxZ7un0V8dCFVS0TFugW3chxNY"
+    "R5IEOb+S0+IMyNcQssDnSXI9g+BS47bC2Eh1cEH8JIJD1UYiWIYJsUVB/eyl8n8z+p/EDEtphfh+KEBaLNDWDrojxK8J/GgGDPI1hCywaAo+zGfBFMEc+CUc"
+    "HcVN/tqySEVVKCBaIFYR8mGaBWk/DYLgF+T8MAOSB5MFPkcWmPRhieDSI7dgvq/KzJ+mup0Im9IYTBoKkufjX3H+b1r/9P0MYxdTz4NT1QbMk0SwjfaEtZPV"
+    "U7FD0SP8OUpPJPkcoycsPu/abrsv++ZKzwbOBE4HZ8tPVZyqOFlxslJ8TlQlH08ogTvJ3bgbmsQN0VToEJ7D/DmSeo7imVH4LDd2KjSXip8cxYTXjamJl6HT"
+    "6k2Y60vkw3eXzf9N638vnLWfF0rlZRZNPES/Bha+rWW8cV/9RO2BmoM1U0Qylixcl/l8TXisv2O5br/iuuie85z3nvOd9Z8pOV16unS2DE9gNnAqcCp4Kmhq"
+    "rYq0hOOhAURm7MD9+DiiNPbipnc/4oUm8RwAVXpWgx+NIy1+chgLQCsGH4R5mHV6Mwj688z/NWV+P13JCGsBEKlWfDUbbh9tGW/a27C/fqJOykVLkUzn9y32"
+    "rvqB7iXjTcs121XHZefFojn3+eLznnPes96zvjP+0/7TJfSYun11kVhjpAMMN4UGcTu+DRzHEKs2DqsUWRLN1eGXkT+9DVN6FyyQR/AKJp2OCOad/5v5/bRg"
+    "hiChM50aPu4FwaHO7W07QXAPyu/CDusmpXy0eZKiRSJ+V3iivq99yXDbdMNyzXrVftlxyXnRdUHkWHzOc5aTNCXczcHaaKwh0hruRFRGf2gLKA7DGrdzjju5"
+    "Te5eNX5y53Pyf375/F7Z89PubR2jrbtaxpt3i7l79fszGdaKxRSp/ss7qtfV97R39S8Yb5qeJ4a2K/ZLoHiBKBad5xxx/tdW0lAJyb36aHOkPdyFuIK+0Gb4"
+    "8xCnuE3iuFr85M7n5M23Ytn8Xll+PSOdO9ozCMIS99dNLCD4p7jN+YLwVPWIE7xjuGW8Yb4uMrRdtsMSnRfAca4I51ed3qZAfRUI1kWbIq3w5G7YYSK8KUWR"
+    "fHrV/FfmfE6uyeX3yv35gZ7hrm0dO9rGKFsUBPfOM6xPZ0jxf8g+F95UvaZ+VXtXd0d/m6yQGFquguJlbokXnTi/QnJSSWN5XZgTbIy0ICqoU2LYD4bkz0Or"
+    "x0/mfE6uyeX3yvLrHe7eSpVWaBakp2nvfB4unxFFfn/O5XxRPwKnSg85wRf1L5AVguE1ieEV2yW7ccDWU9TmayprqKwN11QTQfhxG+JausI9nGEft8RV4ydz"
+    "PifX5PJ7ZfnFh+DB2zskH+YE9zSm5zKLMyLVP/gqZUIIT1SP1Q80EkGyQvLkFEPjoC2OhJCWksZgfVVtBNqZtbEGEGyFFaYzXDV+Mudzck0uv1cRP/JgEBxL"
+    "Zs3Pz4QpS6T6B1/DpyF/Hz78iBN8WfcS+TG3QpHhcxbjkDXhRFKSv7msoaIulCLYFG2BFYqe3IM1ZdX4yZzPyZ//LZ/fK8svgRWke0SslpT04cyZkD8fc0ky"
+    "ynV6B6vI65gF788TFK2QZkMzzg/6HN3udm9LaWOwoRIEoxQGCYKNKSskhqvGT+Z8Tv78avn8XkX8YIHbOcGUDy+cCRtJzJfqH7xPMpawwMeYBZMEuR+TFYIh"
+    "fv/2O3hyJiywsby+si4sEaznBCUrjKwiv2XP55SeXy2V3ytfP3aA+IlrSPosuGAm/JjLcX9VlKIVPiO8MU9QKxHU34IVgt8mJILAg33NpY0B+HBVbTpB0Y/b"
+    "Vo+fzPmckvOr5fJ7FfDrHSaCndsX+nDGTPgX4PctzICSkCpWkddxP/FQfS9JUPRjA4LIwc+J1FZvawkskHwY60iSIJ8JyY9Xld8y53NKzq+Wy+9Vwm+Ie/C2"
+    "ZM29rAT/AjGN3+IVYP4AMy5ZIPnwa6oHEsG7nOALevDbbEMyF0+v5hZIPox1pCaWRrBpNfktez6nLH916fxeBfziQ+kevNCHiSBmwr/gYtzfkDyYLPCpinz4"
+    "NXU6wRdFfgnwIw9uES0QPryI4CryW/Z8Ttn51dL5vQr4iSvIvAcnf42kP03E749J0hL2/j4snixQ9GGR4CsSQVS/Aj9Hj4t7sF+0QE4wnEawfnX5LXM+pyx/"
+    "den83hz4zXvwQh/GQ/xISvpr3IPJAt9GjMqb0ix4P0UQ/LbY+hx8BoQHcwvEKlJfydeReYKrzG/J87nc8lcX5/cq4CeuwNwCdyzlwy2iFDcJgn4AD36PLJCR"
+    "BXIfTiNI/Kz94EczYJtkgfM+TPtpTnAVz/+WPZ9Twm+5/F5F/MQVOLUL3JH5ayTF7yO+gnyVe/DnseonLVAkeI8TRPWrAWs/pQNjBiQLbJYsMEUwygmuGr88"
+    "BTy8/0P6H63Xuw/0jidGE9v7tvZRYf+k5MRgpvDEFmNpS6y7ARl1bYmORGdfV183np6+XumJ8yfRB9WDlt7uRG+C/iPRt2Rjz1jAI0/5EMX1x/uqu5u723s6"
+    "e7p7e3p74r3xeCIujr0/+fTRw+5qD9p3ebcHtlYOh4digzWDdYMNg40DTQMteFoH2vC046nb1bK1fbhzqBsqK6SzktRY6VvwPGsBjzzlQxTz2+LprUChohqU"
+    "K2pCyZhWJA2393b0dvZ2xrviXYnuBMwMqWA97LPCFd2MddK117OrZCywo2Jb1dbwSHQ4NlQzVDtUN1RPNAebBqsnG8dbIMbSsa2Ti7H0DPVwOZYeSY4lgYc+"
+    "mD1jAY885UMU638MOvt88SCKnESQZFjbU9/TgJTD5nhLnEgSS6LZEe/AdPyy+qL+hOWwY7Jor2e3f2fZWHC0fLRqR2h7eFtka2ykergGLGNT9fuaxlt2to62"
+    "7+jY1rEVFHGMwafhDJbPWsAjT/kQxfYnyqKgEHtFD+QoemOwRFDs5bIocYkk0jjbsMA8Fm5q5gwnzUdtU84D7v2ePf7xEqI4Vj5aKXLcHtkeO4Sip3tBcFfr"
+    "aBstWLDEjnmGyWf4WQt45CkfopjfsG2zq8+DImNEsIozjPZWc4p1RDEhyqI0Y4l+m91VXdOeN8yap62HHQddk+4Jz17f7pJdpTsDnGIFOEYPo+jp/sY9KDS5"
+    "q2WsbUe7uOxvz7BEPM9awCNP+RDF/EasW5wozuaNc1kUpFdzWZQUQ1CM1ydAET9SPs8eCrfVV3TnQPC49Yh9ynmwiBju88ESS3eWcYrRIzUHuXzFbl6qU/Tj"
+    "JEPuz93K+OUp4JGnfIhyfhaIAlApXV+vSLCCGMa5LAq8WaLYW4dNInQohbuqm5rLIHjafMJ6zHbYMeU6UDRZPOHZ79vr55YYPVI9JZXdFQlyK0wTXhBXlpFn"
+    "LeCRp3yI4vrZVO0KwkZF8GFfvCQBgr3lIEgCR0mGRLEWx1xfxpoImQb1de1F/TnjafNJy7TtiP2Q86DrgJsYTvhgidGjVDxbkq9IlttNt0KJ4rMW8MhTPkQx"
+    "P8iikLARWaC3188JQtSDrLC3Kp7GkFGhonexhtxV3dI8JxI0nbIctx61H3KQJ0sMwe9QquwurSPik1xNUs+zFvDIUz4kB35cFsWFAp+cYG+SILfCOHkyPVFG"
+    "hXY+Rz/HYYE3tFd1FySCJ6zT8ONDWE9oNpyMHI0dTpOvSCPYsjO1mijhl6eAR57yITnxQ0lxeDDJosRTNhgngmSFEkPw+wYPCHsNFnhb/bz2im5Of5YIcj9O"
+    "WuFB8MMKkiYesCdNfGHnvBU+awGPPOVDcuDHZT0c/UkL9MVFgrSWcILcCkMsWWjnDQElyrGKXNde1p1PETxuO8atcIr4VU9lyFfsTiOY2tM8awGPPOVDlPOT"
+    "ZFE2cQvks6CvF4XEUwTF1aSSUaGdL5NQCHYxVCSfhEIu6c8biOAsCJIfYzUhfpL8wrx4wO6MIx++mjxrAY885UNy4MdlPciDRQvkPjxPsFfyYyYWivkcFwoh"
+    "C7wFH35OdzGD4IztKOd3SBIPSAmoNGUe2sIKn7WAR57lA3Plx4WNUhZIs2CSoLiWlHN+H/Iy+W+wB9wCyYdpHZknCD+OHKOwzEXyFQsJjssmAMsl8Mo0dz1b"
+    "NoHY2cKWDTDMgV9K1kOywKwEmSgU8j4XCnkkvAILvA0fvs7XkSRBCIVI/A4ukq/YkyniI5sALJfAK9NqBI2HLZNAHFKzZQMMlfMjWYotNu7BThLvFqWNaBac"
+    "JxgPMlEo5IvYUzyFUMh9UShETUIhl0HwHCcI0akw51c9lUW+In0dGWdyCcCyCbzLN6QPM8HFlkwgHqEz/GUCDJX+fkvjxz0YBJMWSCtxkmAZ5/cNfDtcKAS7"
+    "GNECb2poFryERBzIXBBBkV9yBswUUEknyOQSgGUTeJdvPH2YIteWSCDm4YVEcIkAw1z4JWU9khbYn0YwIRFkSaGQz0tCIfdIKASrCPnwVawjEkGJ3+Ekv9Qu"
+    "RpwFdy/gt3QCsGwCr9z5H08fJoJZE4il8EIimDXAsPSh9gvCBxhxegGsxeWvPi67pFZS1uq7Sgsl2N4VlJS/yiyAlS1BVzaBV+78j6cPM5OKZU0glsILaQ7J"
+    "GmAYm7Ff07+qfkN4hxfA+kpamaqMAlg1vfYp3QWVXFmrbynl576tf6x+V5Arf7WwANbiBF3ZBF658EEpfZgZNCxLAnEqvJCiYbIEGDbs9560Xtbf0ryieg0J"
+    "829Ja9gX00oA8QJYLTHfZute/XHNBdXzwtJlrRQXevJdttzRPVA/Ub0jLFf+6iMmlwAsm8Arf/4npQ9T6MyiBOK08EJK6VoUYNi8K3DIdcpy0fC89gX1y0i4"
+    "fV2YL4D1nrQnApfOYHmra9C8W39Ie1I1JzwnZC9rpbjQU+mc/brxJe199euqp8LS5a++xeQSgGUTeOX4paUPk/7MggTijPBCSsxcEGDYNlq533PUMWu+YHhO"
+    "d1NzBwzvoyAVyl9kFMB6v9cfrvV1O4bMu/QHtNOaWTC8Kiwua/WWUn6Bs64rlpuGl7T31I9Ub6o+I2Qvf/UNJpcALJvAq+T8NJU+zLQGlpFAvCC8cFGAYfv2"
+    "yJ6Sg0UztlnznOGq7nntLYnhawJK2fDSTbwAVtxbHS5rdsftw+ad+gntYc1x9RkwvCxklrV6pJjfGfdF2zXTbf1dEET5K9UT4S1hcfmrrzK5BGDZBF4l4W+p"
+    "9GGsIxojS0sgXhBeSOtIRoBh59bYrsB+z2HncRA8b7isv6a9ob2tpqI591QPwZD8GRT73PUVFbW+dle/bdg0pt+nO6g9pjmpOqO6AIbzZa1eUcoveNoz57hq"
+    "uWF8AQRfVT9UP4YVPpUYzpe/+hKTSwCWTeDN5fyUYk+Nak5QSiBeFF5IMYFpAYZdIzVjFXv9B9xHHSesp83njJf012CFNzUvSAxRlooobipqKgvFSpuKux39"
+    "1mHTqGEP/PiIZkY9KzEUy1rdVsqvfNZ73nnZes1003BHB4KaB2oqWILyVxLD5B6fySQAyybwKj8/ldKHsRJrTExKIM4SXkhZDqkAw+7huh1Vu8smPFOuaftJ"
+    "ieBV3XVY4S21yPBVKseCskyl0VCwztdW1GPfbBEJTmqnUEQbZa1UZ+HLl8DwmlJ+KN90ruii/arleeMtfZIglc15A548z3D5BCJK0JVN4FUe/pZKH2Z6rdrE"
+    "eAJx1vDCtADD7uGG7eFdwX3+Sfdh54ztpOW06Zzxgv6KTrTC2xLDVzY7W33VFRXVJU2eDlfCvsUyAoK79fu1B2GF0xqUtVKhrJVwSTk//1n3nAMWaL5hvK1/"
+    "kRO8r+blr7gnf0ag1Uvu95dJPoE3l/C3VPow9jJqMwj6s4YX0q8hKcCwZ6hxe3SsfG/JhOdg0VHHcdspEDxLBPXPSVZ4W40CWFsc7d7aYCgSqPe1urscfbYB"
+    "TnBcj7JW2kNkheqTxFAxv5MlKF7ivGS7arkOH34BBF+WCD6SrFBk+D9y/rcofZiZBB0nuER4IcXn8wDDnsGmbbHRqvGy/b5J95TrmP2EVSQ4h7WECJIVwpNR"
+    "lslTXxYJldeUNHraXT32fuuAZSsniLJW8GPRCk8p5cfLN513XbRfgQWSD6P8VYrga5IVUgmxNd56B1u21SDRPrgPFnigCD5MBM1E8LyBZkLyY1ghyjIVN5bG"
+    "KiujZfW+luJOV68dZa04wV36vboJ+DHKWmlmcuHnPVdEpTfIAsmH70gEUXpILZW/Ur255vkNtGyt3R4eK99TCgssPug6Ah+mshsiwYsgyK1w0N7tbvJXU1Gc"
+    "Gn+jB2WtnHGsI4NQGh017tLvwZ5wEn58RDk/Xr5pzsnLX8ECbxo4QW06QVjh2ufXOlJH5UvGA/tQPueAe8p5jBOclQiKM+E1lGUqavHVBsJV5bHSOl8zVhGU"
+    "tcI6MgSCO0CQ1pIJ7VQu/Hxnefmmy7x4zg34MK0j8wS5H691fvGBtuH67ZgBdwb3ihZYdNgxbZ8neA4EMRMO2VCWyVtXFoUHB2phga3uDvhwn22eIK0lE0r5"
+    "8fJNWEEkD0bxIe7DL6QR5DPhOuA31LCtGiUJyneXiRZIPjxjO2FNETTO6S9JZZlKqTBdsLqELLCd+3C/dQt2gymCOfFDAUAUsLuYskDyYSqdg8I52ldEgmuf"
+    "X/tQ4zZewAkeXDLBLXDKSTuZDIJD1riLl2UKhqoqooE6WGALLBBlrbCOzBPclQO/9PJNSQskH76TRvDeOuCHHQwv4LQzSGuIWMDpsOMY92HsZUSCKMvk7PCg"
+    "LFMgUlWJslbcAlHWCj6cwDqSIqicX6p8Ey9/xS0Q5a8WElz7/DoGm7bWbY+OVo2Vj5elLJB8OJ2gWNaq2Y8ZsKIyFIyWkQU2F3dwH+7DOkL7aRDMjR+tINyD"
+    "yQKf4xbIfRizoERwrfMbMg4ah4zDeEbwbDXl+7CqMlONqcXYaew1xo19xk3GzXi2GAfwOYOmQdOQ9IQ8raZuU8K0KfXqkFF8ZTjtGTGtdX6bPJCntW+2brGS"
+    "CQ2axWd+HCP8yYHfJXWvPeYLlvvD3mp3fVGTs8XZ6mi3d9q77N22HluvtdcatyQsoUSkClOAu83Z6ei299jitoS1z9pv2YRnMz3mLXgGzGudX395wpdwc5Ff"
+    "+yaSbZdkzwdAcwB/f07TTFsUhfzeYFO6zdZWV60vXFZRURYqjfqqvbWe+uJGd1NRi6vV1eZqd3Y4QjvCLbFIbbChpMnbWtxW1OHqdHY7ehy9qBMIlnj6bP3W"
+    "fuua5xdJBBKifDyEzzc5QNEOivMcJZqK+UFoXrVXP2judjS7a32x0lCwoiIYKouUxvzVvlpvnafe0+hpKkYJrHikMRatqawPNJZAgt7TVtzu7ijqxITajQck"
+    "8cTta55fTaIKcRf+BMmEFnGGThK+J4qbRQF5TlAxPwjNs+Oa3fohc9ze7moqrvNVl0QCofLKyvKqQLgsShz9tX6UYBsId0QaYrGaqrryhrLGkmZ/i7c1SbGo"
+    "S+K45vnVJyLxChAsSZBMqDtR1M8ZIkpIpChxVMyPC82rDml36YfN/bZuR1tRk6feV1MSLQsHqohiZTAUiJShFOBWhE23RutBMFxbWR8Ew9Jmf7OvVaIoclzz"
+    "/BoTMcR/k+RqCWZCb7yYMywSGfanKCrmx4XmhZOqA9qd+mFTv7XH3uFqdTcSQ3+sNBoIB6sqqiorQpKAfKQ5WscJVtVVNAQbiWFJs69FpOhpL17z/JoTtYkI"
+    "opeDvRJBRFWBYR8xdM0zVMyPC82zOWFaM6EdA8HNloS9y9Huailu9NT5av3VJdEA/DkkCciH2yNNIFhdHakN1VXWlzcEJIZ+kaEXR6F0mU1l5TKL803zx11f"
+    "I2zHDdlUquhc5jvk2gX0Po2QjBP8JHpx/86WkHq58oD9rX31iSgssCKNoLeXIoMyGCrmlxKaVx3W7NONGoZNWyx9th57JxbeZg8xrPPDm0NcQD7EBeQjjfME"
+    "yQrnGTb7qJRNE85+x1PF+Y6kivPRCNgBjSeGI/udOGOf5AXnMt/BZPNX4zh5pr4PZO8fBQKXKw/Y39bXkKiOQz4ePiwSpLXEGycrpBUFcVbEMAd+XGgeFnhc"
+    "fVC7Rz9qGDENWPqtvfYuJ3myxDCUEpAPSwLyIAj5c/gxWWGKoRi8VoXr1gGMYZyXlBNHeoiPBN/VAcFFVtqPq6OdGOU+Xrwv+Q758/ttOJFvx9n9UPb+eYHA"
+    "pcsD9rf3NcVrE1GSbATBQBpB0QqL+WxYpJhfmtC86pjmQIrgJkvcTnMhPJkYhiQB+RAXkMcsyAXkkwRhheTJYJgMXvPjyrobo9yKm5xxTmmCjwJ3TLcwMIcN"
+    "MVQtsKUB8BhLe4dcO4F3teO+qHyp/qUCgUuVB+zv6Id8vGSBFXEIhkoERT8WrRArimJ+KaF5WOBJ1RHNpHY3CG41QWgeM6FohfDkUJqAfJhkQ+cJkh9jNann"
+    "npweOBSGlXUjfGeIM9qFO5+9lP/7CLGjncxhUpXgyrsVkRib+TtG+Tvk+R3E+8vxDS3Rf1qBwGzlAfs7+yEfn6hJkGxoJRHsCcTTCUpWmAO/DKF59ZRmv3Zc"
+    "JGimmTBu74YVdoSyCMgnCdaIBMkKKzLDXoK4cm3FGKk03whGMEb5v28hVm8PonocBk0R7hdrU+8YBgd5/z0AXmL+b9b+MwoELi4PyPlBfDohiXfDh8t7yiSC"
+    "ST+GFebALyU0zy5gFeFC8xLBIRDst8bJCkMpAXnsYuLhLi4+3YjdIBGMgSD5Mawwc7Q2XhNb/Pv3wQqGGC9f9TLi8UYwdIdel3wHUUjAsnLL/83af0aBwIXl"
+    "Afu7+lsTkI+HB5MFVhHB3uAigl7F/BYJzcOHITSP/fSoUSS4CX4cD2URkIcPZxKEFS4O2vDCxqphbu18jLx81SPELR/Af0SYA3WzeWhAFDe5NMJc83+z9L+o"
+    "QGB6eUDwawM/8uBYj2iBFQsI0q5aOb8MoXlugRCaxyy4V7dLvwMEaT+z2dIXShOQxy5GtMDWCBeQTxGEH2cL2nAjPCoMP21Gtgsvv/QEn3UKk1EXRV9pDSaV"
+    "C3ZUBQoNK8j/XdR/lgKB8+UB+7uxg2km8Wl4cMoC4cO0l0kjmAO/RULz8OEp7KYhNJ8iuCW0SEA+LAnIYxaUCGJHGMk2ZiMjPpVYLerF/NW3sV5dBogRHgbp"
+    "0BiNqKTohY2EV5T/u6j/LAUCk+UBwa8dM2AjPFi0QFpFRIKBNIL+HPhlCM0zkvk+ruZC81iJkwQHQksIyGcQxFqSfdRUmM8n8vkKj197Dd/VLJZL0RFB0KCh"
+    "8ZWsMP83rf9lCgTSu8Cvo5/Lx6csMOnDGQQV88siNI99DITm4cO0EosER0IZAvKhTSkLJB9OI7jUuA2YiDxUMuIDPsO/gYyDi5jMxnigYwAETXqtWb784ZL5"
+    "v2n9L1MgUMdI/hz8uHw81pAY1cZN+bC4l+EEc+C3QGieW+AJFYTm4cP7kgRDywjI4xdxE9YRTnDpkesx37uT43sKD74OC5zE+LowlZUxh9qk15mElef/pvW/"
+    "TIHA1qnaw9VHYkdjR6PHkg8X/phOPmF6ZloTkR1heVkPZADZZtwzvpnSmQCe4Ez5TAV/KqWnSnqUFtBebux6CpMUx/c2H98FPr4BLJ0xTE12tVmnyyf/V+p/"
+    "2QKB3eMt+xon6w/UTtUcqjlUnV38A093VV1LLB4ZCC8v63GQvSvc1l+2zNnPus64T3tmvad8p/wnS06W4ik7WXYiwJ/gidXgx8triuNLxq/NwhlH4Yot2F6U"
+    "EMH88n91sgUCe0fbx1v2Nu1vAEOpVHtWkglfc6S2MdYRiYc3hQfDS8l67EfU/GP1Hd114xXLRduc47zzXNFZ95ni057T3lnvrG/WP+s/VYJndfgtKoA4ByD7"
+    "YEq9WEfC2GLY887/lSkQGN/WOdZGBKnI+ESKIRet4CQPiyQ3uduCDdGahlhrtBMM+8NbwtlkPXZj9ntXeKB+SXvTcM101XLZetFOFM+7iOPZYpEkntXiJ3c+"
+    "J//nWV4CIomt3aMdu1rHW/Y0i7l7E/WTdYvkP2qnNjs7S5oq62M19bHmaHukCxudvvDm8EA4U9ZjjJ9fPVHdB8Hb+htGkeEl20X7BcccKJ4vEjmeXTX7kzmf"
+    "k2ty+b1yf75vpGdH52g7EdzdnMx/hDcvZLjF0e1tDTRW1cVq6mJNUch6RLojXNaDKKZkPbYxLrQivK66p76rfUF/0/C88Zr5quUKGF6yXSCK3BrPrxo/mfM5"
+    "Ji8fsmx+ryy/4Z5tXTs6yIeJ4HzJdj4jzvMbsPcUt5U0lTeEa4lgY7QlSmXYRYb9YEj+DIqMC62wp8IjTvCO7has8LqJM0xZIiiuGj+Z8zmmRD5kmfxeeX69"
+    "W7up0srONjHjls+EKdmF1IwIWYqiDl9LWWNlfRjbMhCEH3NZj0hPRJL1IEtkktAKg9CK6lVO8Da3QpGh6M2guGr8ZM7nmDL5kCXze2X5DcVHeraj8K7ow/Ts"
+    "acoUr+Az4pAt4er0tJU0Bxuq6iK1XFIBBFuj7SLDpDQKSwmtCFxoRXNX+6LuBT1ZIXmyyBDevGr8ZM7nmDL5kCXzexXxIw+GD7cns+bnZ8IUQ8hSOLuL2/2w"
+    "wIqGkEiwugEzYUtUFFTojtBPlwRLCa2wJ8JjlHeXCHIrFD2ZM1w1fjLnc0ypfMgS+b2y/AYTVGdPrJaU9OHMmZA/Qyjq3OPu8LaWNgfhw6G6qEQQohRRSdaD"
+    "GLIFQiucIAkMkB+TFYoMn1s1fjLncznIh2TN75XlN8D5iRYo7mSST8ZMCFkKR28RPJjLejRwWQ9OsJ4TTFphF0sTWsEqAqEV7GXmCYpWiNlw1fjJnM/lJB+S"
+    "Jb9Xnl8f8RPXkPRZcMFMyGUpXF3F7T5YYAA+XJVOkPtxK8lEsQVCK/Dhh0mCfCaUrHAV+S17PpejfEjOAiJU2rSXCG6XirePtaXXr0nuqsFvMxUVJw+WZD3q"
+    "aR2J1ogEaSYkP25jGUIrTBJaSSfI/fjmKv5+W/Z8Lkf5kEX5vQr4DfXOe3DmLJi2lqRkKTyQpSALJB+mdSSWRhBWyBYJrQhcYgC7wSRB7seryG/Z87mc5UMW"
+    "5Pcq4RdP9+CFPszXkiaJX08R92BJ1gM+vIggWyC0wtKEVjjBu5zgC6vKLw8BD7n8XgX8xBV43oMX+jBfSyRZCknWQ7LAinou65EiiJmQZRFaEd5YRPDFVT1/"
+    "yUPAQy6/Nwd+8xa40IfxED8uS+GGLIVogbSKVNZJBKslgmyR0ArJXHAfFgm+IhJ8RudXOQt4yOX3KuAnrsB8F9i5lA+Pc1kKB5el8IjCMs2BNB+O8MsKEGRZ"
+    "hFZYSmgF64hEcFX55SHgIZffq4ifuAKnryHpv0bm+dmlGTDdAsmHiWBUJMiWEFqRfDhFcNX45Sc/oeCGvcCbPS/5CVwbuz7d/Pwsrxj9j0FQ92nmV7aCouFp"
+    "7SeYaMbzM+H13YI4fHLlULB5Qfs5+2uEbyXyUFBZ9/zK+HXjCp3wl+wfsAE/jeu6TynBcoRc+GCBFqZdyR//T/av2HDdw6Yx9mnlRx5cjFXEtBIdqf/iHvwe"
+    "VpGtiDz4lPIrxRriwn7XkDvB/2a/YP8X2/0H+OHSxwKfTn5l2MUU46c/ClcpkPzMaL9hv2L/iEubz+IAcSIvJal1zC8AD/bAAm3wYV1uBH/Dfs3+hX0PP9cf"
+    "4BpvFAfY3k8bP1pBSrGGuPHD1Yof/zkR/C1WkH9nf4sjD0okOcpj8Ys/jfz8sMAirCIWzIJa5Rvi32IF+Rn7Ea69vowDiIuUEYNjh6JPFz+aAUvgeGSBNvwa"
+    "yYHgb7GC/AdmwL/CkdvbUhh6D06inZ8+fj44XhFWEStmQT1WYpVSfv+P/RP7ARcOe4hS3EdwEdqeq4zSeueX9GDRAi18FlRE8HdYQX6JPfTfwYM/xEXoHV5G"
+    "dSBXGaW12/RUBRL2FcRTnuXp5yEvrTzsMdvrMm1M4zQKTvh+KT4jwD8l43OOCyG12gi79sHC6R3J9wSV9b8GmopRMkdJ2vjSR1jHEzXqMOlXZn1dpj1iPYJd"
+    "r7Jg9+PF90QUMyh9lcLjmEbAnODE/EAU599D71ofzYzxeVJ/+0DaCClW3M7p+rK+LtN+AIKtzK81GxErbcOnFHOO1A/n9GNGBFvx4fxMn6rKujBL0N+F3lWy"
+    "bvzYkG10oNQK2yvB4KxLvC7T/hXXDZdw7xHUuPQmI+oWm1OEvMTo5yD8FAQpuU7S1tPiX1YsL/Su9bRV1GFdsHNG899+Kea9aqnec/bXZdov2A/x220a60WV"
+    "2quzg6HWpDLznpyY9Yp/xX6K69hX8Y4hnHGV89q8GrqfI4qWFUmO/v6aFv6T/OYl+8CqQQkb4vlfttdl2q/ZP+O662Wsuc0srCrVunU2g9GoM8GbzejL/l/s"
+    "E/y6+wPsDKdxLdrJv6wigNPReaFqZWdmv8emgR/Tt0624eaWlnn+t/h12fOrn4HPF3DxuQsEo6qgxqtz6a2cocYkmGl3+CMQfouHyI3hpJoSI0rRPR33qNm6"
+    "axrsaMjK7BKjhed/C19XcH71Q1y3PmJnEAeI7BlVhboEVujQW8BQb6LzmZ+yv8Qq8hjhDVQgnoIbamD0fnRvY+uwqeE84tzj4NFmC8//Ml9XcH71E9zCvYed"
+    "8wyu3ZtZtVCpLoMVFuntBouBzhf+DecLH8FG7+HXyTQPsOlGmFwUH+1jbL0SNPD5yZb1/C/9dUXnV3+DX79vwr4O8VWiBnvmoMavLdY59eL5wt8jLODrJEyO"
+    "tXoa0TIjvNZ7LQut118lasx2BvipZYnzv/nXFZxffYJfb99BsM6rCOCaxG83IhhWlWtKtV7db7mH/5R9Hxb4JQQK30GIzTRXXNmE1aRx/f6uo7VPz2O+s5//"
+    "JV9XcH71c/Zj9r9hX59BCFwyCbtWiGAmLNOIv4//BYQ/ho1+Hkm5t3iS3X7MlpRvyNYzQQ1YLX3+J76u4PxFtC9KPHsIH57BfXo/JxhVVap/x2fIf4cHfw8W"
+    "+AGXm7uBcP9p7HjGMBOy9U5wufM/lfx90rx90fnLW5jhLuIEa4xLONSB4O/4DPkzrDH/B+/4Q16s4hXclZwDQYpbZeud4PLnfyol/H6FFfZH2KP8Eeg8hn+e"
+    "RUTgDr7TqxN+x2fI/8Au+4c4Y/1IKm7zEoKFRYIb539kX5/gBPr7uEf/ELcg93gg9SRWiDgI/o7PkL/A7+Qf4x3f5cUx3pZCDc8qyI/daBtto220jbbRNtpG"
+    "22gbbaNttI220TbaRttoG22jbbRn1bqQ2fIxTs9/jlP2/8RJ5n/jvPM3ONMUn98hfu8RInz+FSecv17w6u/4I9e+iduML6HkBfWRrf/jwldxcvpznFGLr6X3"
+    "raT/339zgeDXkSP0Dxjhz8HpVyAljpTG4zT2CI8QQ/VDnLD/LOPV3/BHrt1AuvrzuBv/CDcg2foPqacRe/AD3DB9gkiOX2X0TSTZugi8GkeEz5dxvv7XyBX6"
+    "R9z2/DtY/QfG80smOO36Vtxqfxb3Z98DxZ/g1U84h19yEky2fNbzCIA7jP6/lLV/tbEcp/RPcTfyPdyR/BQ3JT9L9U0s2Tq5JkogR/Ieoiz+ELlC30M8xY8w"
+    "zn+CxTCvyuLXUhHOl2FF34Sv/w0s6ccY6b9grJ/I9vwn+FOHce20Zan+izRCK3p/FTFY38Yd09/iJvOnKcK/WDfzoIC7nP3w5AewtA+R7fJd3Ib9AKRwb+Qy"
+    "G4OaZtzHXkUU0Hu45f4ObsO/j9eIAZONP/0I5Lfgyn2J/n3M5MFt5jQi2N6CJ3+ESA7q++9h6f9MfNcRwRhyJGdw9/oAt2RfBqePMErKP1ebXfoqdTNio87g"
+    "XuxN3EJ+HbbyXVjL95l8/OnfwXMp/1eVvX+U09Yh9nQIBG/g5vIL6PsjWPn3cB/8Q9j5+mqVsIQJ3Bvewg3i2/CoDxluLv3MZjJ6dWFVM25tZxBB8CoiMd7H"
+    "a3+EGY3lkP8rZOu/DLfKajf4bgfB5/DOt8FbZPtXCr6ftdYCiNoZRZ7aRfjTQ3Di0WsujcmuL9VGQXAEMVRziGN5CG8jhiyn/F9hcf8UnWky8uKUpHR2BREK"
+    "byAO5gPMlNw+2foruNEMb5rAHfcVKg8Z5BZiNhnduqAmpqLXJhEF9BzG+Rh+yHLO/13QP8V22Ul9qRpr2C4QvIT/+xqskL6db67LPbUXO45+jOUIPI3z8zK7"
+    "1mQzeHUV6mqhCRFoe0HjIrzw3oryfxf0D/tm0HIogw9vRvTkNCLYbiGK6AkiOb60Tn+VFPN6z6R7x6Ov/MylMhuNLn2JtlJdI9A4x/nor60w/zet/yAv5m7U"
+    "YI8TRuTuIL4bKtJ7A1FEj2GF67WJoxkQ+ZVghBadyWpw68o0IU6wH7PVFHyQrTD/N9W/WN/DygQLDLEGkbsjiJ6cRgTbdUQRPWTrtzmRI9mcrH/gIa0Fo9Gh"
+    "92IWDKtqQbAPq/FkHvm/Uv9BvoI4mJbKKlYi4jQBu9wPgudg3XfYem4Osfa6GD/uZGadyWIo0vu15ZoIJ5hQoP+2XP6v1D+fH5hRgBH6ETXeisjdHeBMBK8y"
+    "ts6Lh0nRfz5KyNCYjEa7oVhXqq1QR1V1IBjPM//XnjY/MJVBKuzZid8rpAk7TesLK5j6G3bBrIcFOuHDZZpKiSDLN/83mV9iY1o1/uFDzH0j1yrYyQmu95bv"
+    "+VwB5Pfm1fI9nyuQ/N4Vt3zP5womv3fFG8H8zucKKL93ZS3P87mCyu9dScvzfK7A8nvZCup35nU+V3D5vbkfCOZ1PleA+b258svrfK4g83tZTvVP8zqfK9D8"
+    "3tzqx+ZxPlew+b251d9d8flcAef3KuWX1/lcQef3Kq1fnMf5XIHn9yrjl8f5XMHn9yqt/7zC87lPfX5vV77lBT/lLU8BD/unWXuB5S/g4S+MKp3s9yXgkad8"
+    "yPpveQp45Ckfsv5bngIeecqHrP+Wp4BHnvIh67/lKeCRp3zI+m95CnjkKR+y/lueAh55yocUAr+8BDzylA9Z/y1PAY885UMKgV9eAh55yocUAr+8BDzylA8p"
+    "DH55CHjkKR+y/lueAh55lg9k6z4BWC6BV6ZpxtiyCcTCcVbYCcByCbwyzegUetgyCcTqECvsBGC5BF6Z5hT0drZMArFRzQo7AVg2gZfJ5DJZVFo/WzKBuIgJ"
+    "GlbICcCyCbzLNwr+MJo1QbZEAjGCkxgr5ARg2QReJn/+rNa71JQskyWBuIQ2koWcACybwMtkwreQPsyMJp1XFWZZEoh5eCGFdxVqArBsAi9TEL5l0ujt2lJV"
+    "lC1KIObhhYwVbgKwbAKv/Pk90ofJAt2aoCrGFiQQS+GFhZsALJvAK8/PS6fPWoNN51VXCNUsI4FYCi8kBbXCTACWTeBVFn5kVkGtx6UtUVcKNSwtgVgKLyRd"
+    "oMJMAJZN4FUafmTSGazw4TJ1iBOUEohT4YWMFWYCsGwCr5L7D6QPYxcDC3TovJgFw0ItkxKIU+GFtIspxARg2QReZfdHSB8mC7Toi7R+TbkqwgmCVCq8kPaf"
+    "hZgALJvAq+T+iKcPYxdjNBrsumJtqbpCFRXqQDCeFl5IGpKFlwCc9/lfKn2YmQWTHhbohA+XqStFgmnhhZRfWHgJwBtto220jbbRNtpG22gbbaNttI220Tba"
+    "RttoG22jbbR12/Q41/TjhHO+IF/moxkzOp2ClxedC2QU7lNWvq8f103tOJKvx5F/tv6F4+qQUb2eywOqQNAr/e2DiwixR0KP3m5RufAef1rpvuQ75VodroRi"
+    "+Gc1/p21f14gUNCs7/KAZtzgeFJ/+0AaIdx7PGKtWr/RbFbb8K5izpHeJ45TrrWDnp1/O77s/acVCFzP5QENLBudAAko/BkiKlo0Qb3LaDJpzKkRevkY5Vor"
+    "bK8EV5PWpfpfVCBwvZYH1OEOzM7HOP/tlzJEv/wQsRvTrFldpfPq7WCoNavonU5clsmPr55XrLMu3X/WAoHrszygFv6T/OZT9vVrRDF+GxGUE6xZFdaW6twG"
+    "mxHBQGa1Ge+Vv4ALY97zSfm/WftfpkDg+isPqIEf07dOtuXmlsKjD76HqMaruDdvVkU1QVihy2AlhvBmIbf83yz9F1iBQA12NCZuWeIYefzaDxFH9gixoztA"
+    "MKau0Jbo3HqHwQKG+lzzfxf1X3AFAtVwHXHucVCQBo3vJ4infQ835zOI7WkWqtWVmjJYYZHBbrDknv+7oP8CLBBIIzQwM18zpfi1v0H0y5uwj0M0yws16pAm"
+    "qPXrivXOleT/ZvRfkAUC1ZitDPAzi2gfnyB64zuIB30VcXmTiN0AQVVYU47VxLuy/N+M/guyQCCtfXrajv2WR0D/GBkHX0f0y21E3u7FDNUk1Koi6gpN2Urz"
+    "f1P9F2yBQBVmK126fXwbFvgQPjyD2NF+TjCqrlx5/q/UfwEXCKQRptkHxV+9hRnqIiLYxvB7oUmoQ0R9Hvm/qf4LtkCgKmkf/4Y92l/id8L72GXcQgTbFLwr"
+    "QQTzy/9VFX6BQNE+PkEE6veRR/MhoqDvYWynMLJtkE9pyjv/t8ALBOZ7PlcA+b35tTzP5woivzefluf5XIHk97I86tfldT5XMPm9K215ns8VUH4vW2H9tbzO"
+    "5wosv5etoP5aXudzBZffy1ZQfy2P87kCzO9lOdcPy+N8riDze3OvH7bi87kCze/Nrf5VHudzBZvfm1v+24rP5wo4v1c5vzzO5wo6v1f5+cuKz+cKPL+XPWsB"
+    "j4LP733GAh6Fnt/7/wFAi8ZF"),
+    "search": (
+    "eNr794+hvp6B4R+EggIgE8QDU//qYUJYwT8K9VMK/g1x91MKkJ2KVbAev/sp1T/S3T/UAQCDOFlN"),
+}
+def smaa_c():
+    """the SMAA shader as a C string, and its two pictures as C arrays, for recomp_gpu.c"""
+    import zlib as _z, base64 as _b
+    un = lambda k: _z.decompress(_b.b64decode(SMAA_PACKED[k]))
+    src = un("hlsl").decode("ascii")
+    lines = ["/* SMAA: Copyright (C) 2013 Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro, Diego Gutierrez; MIT licence */",
+             "static const char hlsl_smaa_lib[] ="]
+    for ln in src.split("\n"):
+        lines.append('"' + ln.replace("\\", "\\\\").replace('"', '\\"') + '\\n"')
+    lines.append(";")
+    for name, k in (("smaa_area", "area"), ("smaa_search", "search")):
+        d = un(k)
+        lines.append("const unsigned char %s[%d] = {" % (name, len(d)))    # (recomp_vk.c uses them too)
+        for i in range(0, len(d), 40):
+            lines.append(",".join(str(x) for x in d[i:i + 40]) + ",")
+        lines.append("};")
+    return "\n".join(lines) + "\n"
+
 GPU_API = r"""/* ---- drawing with the graphics card: the few calls between the runtime and recomp_gpu.c ---- */
 typedef struct {                                          /* what one draw needs to know; goes to the card as it is */
     float vp0[4], vp1[4];                                 /* width, height, x, y of the view; depth range */
@@ -1639,12 +2348,40 @@ typedef struct {                                          /* what one draw needs
     int32_t reg[4][4];                                    /* the colour registers at the start */
     float ts[8][4];                                       /* per texture: part of the picture that is used */
     int32_t st[32][4];                                    /* two rows per colour stage */
+    int32_t ind[4];                                       /* indirect textures: on, how many indirect stages */
+    int32_t iref[4][4];                                   /* per indirect stage: map, coordinate, s shift, t shift */
+    int32_t icmd[4][4];                                   /* per colour stage (16): its indirect command */
+    int32_t imtx[6][4];                                   /* per matrix: ma mb mc md, me mf power */
+    int32_t su[8][4];                                     /* per coordinate: its size in texels (s, t) */
+    int32_t tsz[8][4];                                    /* per map: the game's texture size, wrap s, wrap t */
+    /* lighting on the card (see lit_pick): the two colour channels' settings (colour, alpha, colour, alpha); on, the texture
+       places holding the point's place and normal in view space, which channels are read; material, ambient; the 8 lights */
+    int32_t lctl[4], lsel[4];
+    float lmat[2][4], lamb[2][4], lcol[8][4], la[8][4], lk[8][4], lkn[8][4], lpos[8][4], ldir[8][4];
 } GpuDraw;
 typedef struct { void *view; int wrap_s, wrap_t, smooth, mips; } GpuTex;
 typedef struct { uint32_t dst; int x0, y0, w, h, W, H, half, fmt, pixfmt, inten, filt[3]; float gamma; } GpuCopy;
 extern int gpu_chip;                                      /* 1: the Intel chip (and no other), 0: a card with its own memory */
 int gpu_suits(unsigned vendor, unsigned flags, unsigned long long own_mem, int chip);   /* 0: not this one; more is better */
 extern int gpu_soft;                                      /* 1: Windows' own software renderer instead of a card (for tests) */
+extern int gpu_api;                                       /* the launcher's Renderer: 1 Vulkan (see recomp_vk.c), 0 Direct3D 11 */
+extern int gpu_vk;                                        /* 1: it is Vulkan that draws */
+void vkr_scene_end(void);                                 /* the last of the picture's 3D is drawn: flat things (the HUD) follow */
+void gpu_scene_end(void);                                 /* ... whichever of the two draws */
+float *gpu_motion(int nv);                                /* ... see vkr_motion */
+void gpu_times(char *t, size_t n);                        /* for the report: where the card's time goes (vkr_times; Direct3D 11: only with TAA) */
+extern int vkr_place;                                     /* before gpu_show, 0..2: the window's picture may stay where the card put it, one spot for each number; -1: copy it */
+extern uint32_t *vkr_lent;                                /* after gpu_show: there it is, good until the same number is used again (NULL: it was copied) */
+void vkr_times(char *t, size_t n);                        /* for the report: where the card's time goes */
+extern int gpu_cut;                                       /* 1: this picture has little to do with the last one (a new shot) */
+extern int gpu_show_motion;                               /* 1: Vulkan shows how far everything moved since the last picture */
+float *vkr_motion(int nv);                                /* after gpu_begin: room for each point's place in the last picture (4 numbers: x, y in the
+                                                             Wii's pixels times w; 1 if known, else 0; w) */
+extern char gpu_vk_file[1100];                            /* where native_vulkan.bin is */
+int vkr_check(char *note, size_t n);                      /* 1: this PC's card can draw the game through Vulkan (gpu_chip says which card) */
+extern int gpu_aa, gpu_aniso;
+                                                                                      /* the launcher's Anti-Aliasing (0 none, 1 FXAA, 2 SMAA, 3-5 MSAA 2x 4x 8x, 6 TAA) and
+                                                             Anisotropic filtering (4, 8, 16); native_graphics.txt, read before gpu_start */
 int gpu_start(int scale, char *note, size_t n);           /* 1: the card is ready; note: its name, or why not */
 int gpu_begin(int nv, int ntri, void **verts, uint32_t **index);   /* places for this picture's points and triangles */
 void gpu_ready(void);                                     /* ... they are filled */
@@ -1660,6 +2397,1901 @@ int gpu_peek(uint32_t *colour, uint32_t *z);              /* (for tests) */
 extern unsigned long long gpu_made, gpu_bytes;
 """
 
+#@@VK (recomp_vk.c: drawing through Vulkan, an experiment beside Direct3D 11)
+# The card's programs are GPU_C's own (hlsl_draw, hlsl_rest, hlsl_fxaa, hlsl_smaa_*). Vulkan needs them compiled, and the
+# compiled ones are NOT part of this project: they are made on each player's PC (vk_make, asked for by launcher.py)
+# with glslang.exe, which the launcher builds there from its source, into native_vulkan.bin in the game's folder (git leaves native_*.bin out). Without that file Direct3D 11
+# draws. (name, where it starts)
+VK_LIST = [("vs_draw", "vs"), ("ps_draw", "ps"), ("ps_one", "ps"), ("ps_spec", "ps"), ("vs_quad", "vq"), ("ps_fill", "pc"),
+           ("ps_copy", "pk"), ("ps_show", "pw"), ("ps_zres", "pz"), ("ps_fxaa", "pf"), ("vs_se", "ve"), ("ps_se", "pe"),
+           ("vs_sb", "vb"), ("ps_sb", "pb"), ("vs_sn", "vn"), ("ps_sn", "pn"), ("vs_move", "vs"), ("ps_move", "pm"), ("ps_movt", "ps"),
+           ("ps_see", "ps"), ("ps_taa", "ps")]
+VK_MADE = 5                                               # (one more whenever vk_make itself makes something else)
+
+
+MOVE_HLSL = """float2 moved(VO i) { if (i.m0.z < 0.999 || i.m0.w <= 1e-5 || i.m1.z <= 1e-5) return float2(10000, 10000);
+ return clamp(i.m1.xy / i.m1.z - i.m0.xy / i.m0.w, -9000, 9000); }
+float2 pm(VO i) : SV_Target { return moved(i); }
+"""
+SEE_HLSL = """Texture2D A:register(t0); Texture2D<float2> V:register(t1);
+struct Q { float4 p:SV_Position; float4 c:C0; };
+float4 ps(Q i) : SV_Target { int3 q = int3(int2(i.p.xy), 0); float3 c = A.Load(q).rgb; float g = dot(c, float3(0.299, 0.587, 0.114)); float2 v = V.Load(int3(q.xy / max(int(i.c.z), 1), 0));
+ if (v.x > 9500) return float4(g * 0.5 + 0.25, g * 0.25, g * 0.5 + 0.2, 1); v -= i.c.xy; float s = length(v); float m = saturate(log2(1 + s * 16) / 7); if (s < 0.004) m = 0;
+ float a = atan2(v.y, v.x) / 6.2831853 + 0.5; float3 h = saturate(abs(frac(a + float3(0, 2.0 / 3, 1.0 / 3)) * 6 - 3) - 1);
+ return float4(lerp((g * 0.6 + 0.1).xxx, h * (0.55 + g * 0.45), m), 1); }
+"""
+
+TAA_HLSL = """Texture2D A:register(t0); Texture2D<float2> V:register(t1); Texture2D<float> Z:register(t2); Texture2D H:register(t3); Texture2D<float2> W:register(t4); SamplerState L:register(s0);
+struct Q { float4 p:SV_Position; float4 c:C0; };
+float3 yc(float3 c) { return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25))); }
+float3 rgb(float3 c) { float t = c.x - c.z; return float3(t + c.y, c.x + c.z, t - c.y); }
+float4 old(float2 p, float2 sz) { float2 c = floor(p - 0.5) + 0.5, f = p - c;
+ float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w = w1 + w2;
+ float2 a = (c - 1) / sz, b = (c + w2 / w) / sz, d = (c + 2) / sz;
+ float4 m = H.SampleLevel(L, b, 0), r = float4(m.rgb, 1) * (w.x * w.y) + float4(H.SampleLevel(L, float2(b.x, a.y), 0).rgb, 1) * (w.x * w0.y) + float4(H.SampleLevel(L, float2(a.x, b.y), 0).rgb, 1) * (w0.x * w.y)
+  + float4(H.SampleLevel(L, float2(d.x, b.y), 0).rgb, 1) * (w3.x * w.y) + float4(H.SampleLevel(L, float2(b.x, d.y), 0).rgb, 1) * (w.x * w3.y);
+ return float4(max(r.rgb / r.a, 0), m.a); }
+cbuffer K : register(b1) { int4 k0, k1, k2; float4 k3; };
+struct T { float4 h:SV_Target0; float4 c:SV_Target1; }; T give(float3 c, float n, float a) { T o; o.h = float4(c, n); o.c = float4(c, a); return o; }
+T ps(Q i) { int2 q = int2(i.p.xy); float2 sz = float2(640, 528) * i.c.z; float near = 2; float4 mine = A.Load(int3(q, 0));
+ int k = i.c.w > 1.5 ? 2 : 1, start = int(i.c.w) & 1; int2 zq = q / k, at = zq, zm = int2(sz) / k - 1;
+ float3 now = 0, m1 = 0, m2 = 0, lo = 1e9, hi = -1e9;
+ [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++) { int2 o = clamp(q + int2(x, y), 0, int2(sz) - 1); float3 c = yc(A.Load(int3(o, 0)).rgb);
+  if (abs(x) == abs(y)) { int2 u = clamp(k == 2 ? (q + int2(x, y)) >> 1 : zq + int2(x, y), 0, zm); float z = Z.Load(int3(u, 0)); if (z < near) { near = z; at = u; } } if (x == 0 && y == 0) now = c;
+  m1 += c; m2 += c * c; lo = min(lo, c); hi = max(hi, c); }
+ float2 v = V.Load(int3(at, 0)); if (v.x > 9500 || start) return give(mine.rgb, 1, mine.a);
+ v = (v - i.c.xy) * i.c.z; v = abs(v) < 0.002 ? 0 : v; float2 p = i.p.xy - v; if (any(p < 0) || any(p > sz)) return give(mine.rgb, 1, mine.a);
+ float go = saturate(length(v) / 12); m1 /= 9; float3 dv = sqrt(max(m2 / 9 - m1 * m1, 0)) * lerp(2, 1, go); lo = max(lo, m1 - dv); hi = min(hi, m1 + dv); hi = max(hi, lo);
+ float far = 1e9; int2 wq = int2(p);
+ [unroll] for (int j = 0; j < 5; j++) { int2 o = j == 4 ? int2(0, 0) : int2(j & 1, j >> 1) * 2 - 1; float2 v0 = W.Load(int3(clamp(k == 2 ? (wq + o) >> 1 : wq + o, 0, zm), 0)); if (v0.x < 9500) { v0 = (v0 - asfloat(k0.xy)) * i.c.z;
+  far = min(far, length(v - v0) - 0.4 * max(length(v), length(v0))); } }
+ float gone = saturate((far - 1) / 2); float4 was = old(p, sz); float3 h = yc(was.rgb), mid = (lo + hi) * 0.5, half_ = (hi - lo) * 0.5 + 0.004, u = abs((h - mid) / half_); float m = max(u.x, max(u.y, u.z)); if (m > 1) h = mid + (h - mid) / m;
+ float n = min(was.a, 32), a = max(1 / (n + 1), lerp(0.06, 0.2, go));
+ a = lerp(lerp(a, 0.8, saturate((m - 1) * 2) * go), 1, gone); return give(max(rgb(lerp(h, now, a)), 0), lerp(n + 1, 1, gone), mine.a); }
+"""
+
+
+def vk_sum():
+    """tells whether a native_vulkan.bin was made from these very programs"""
+    import zlib
+    a, b = GPU_C.index("static const char hlsl_draw[]"), GPU_C.index("typedef struct { uint64_t key; ID3D11")
+    return zlib.crc32((GPU_C[a:b] + SMAA_PACKED["hlsl"] + MOVE_HLSL + SEE_HLSL + TAA_HLSL + repr((VK_LIST, VK_MADE))).encode())
+
+
+def vk_ready(path):
+    """native_vulkan.bin is there and up to date"""
+    try:
+        with open(path, "rb") as f:
+            return f.read(16) == b"TFU2VK1\n" + struct.pack("<2I", vk_sum(), len(VK_LIST))
+    except OSError:
+        return False
+
+
+def vk_compiler():
+    """glslang: the one beside this file (the launcher builds it there), or the Vulkan SDK's; None: neither"""
+    import shutil
+    dirs, names = [os.path.dirname(os.path.abspath(__file__)), None], ("glslang", "glslangValidator")
+    if os.environ.get("VULKAN_SDK"):
+        dirs += [os.path.join(os.environ["VULKAN_SDK"], "Bin"), os.path.join(os.environ["VULKAN_SDK"], "bin")]
+    if os.path.isdir("C:\\VulkanSDK"):                    # (installed since this window was opened: VULKAN_SDK isn't known yet)
+        dirs += [os.path.join("C:\\VulkanSDK", v, "Bin") for v in sorted(os.listdir("C:\\VulkanSDK"), reverse=True)]
+    return next((p for d in dirs for n in names for p in [shutil.which(n, path=d)] if p), None)
+
+
+def vk_programs():
+    """(name, start, text) of the card's programs"""
+    src = GPU_C.replace("@@SMAA@@", smaa_c())
+    piece = re.compile(r'\s*(?:/\*.*?\*/\s*)*("(?:[^"\\]|\\.)*"|;)', re.S)
+
+    def text(name):
+        k, out = src.index("=", src.index("static const char %s[]" % name)) + 1, []
+        while True:
+            m = piece.match(src, k)
+            if m.group(1) == ";":
+                return "".join(out)
+            out.append(m.group(1)[1:-1].encode().decode("unicode_escape"))
+            k = m.end()
+
+    draw, rest, fxaa = text("hlsl_draw"), text("hlsl_rest"), text("hlsl_fxaa")
+    smaa = text("hlsl_smaa_head") + text("hlsl_smaa_lib") + text("hlsl_smaa_tail")
+    # SPEC: one set-up's numbers, as constants 0..68 that recomp_vk.c fills in (spec_get)
+    spec = "#define SPEC 1\n" + "".join("[[vk::constant_id(%d)]] const int sc%d = %d;\n" % (i, i, i == 0) for i in range(69))
+    spec += "#define NSTC sc0\n#define MY sc1\n#define MZ sc2\n#define MW sc3\n#define IZ sc4\nint4 spaf(int n) { "
+    spec += " ".join("if (n == %d) return int4(sc%d, sc%d, sc%d, sc%d);" % (n, 5 + 4 * n, 6 + 4 * n, 7 + 4 * n, 8 + 4 * n) for n in range(16))
+    spec += " return int4(0, 0, 0, 0); }\n"
+    own = draw.replace("#define SPA(n) spa[n]\n#define LOOPA [unroll]", "#define SPA(n) spaf(n)\n#define LOOPA [unroll]")
+    if own == draw:
+        raise ValueError("SPEC's part of hlsl_draw has changed: vk_programs must follow")
+    # motion: the same points, with their place in the last picture beside them; pm: only the motion, ps_movt: where the
+    # whole draw program would leave a pixel out, so does this one
+    def swap(t, *pairs):
+        for a, b in pairs:
+            if t.count(a) != 1:
+                raise ValueError("hlsl_draw has changed: vk_programs must follow (%s)" % a[:40])
+            t = t.replace(a, b)
+        return t
+    move = swap(draw, ("float3 t6:T6; float3 t7:T7; };\nstruct VO", "float3 t6:T6; float3 t7:T7; float4 q:Q; };\nstruct VO"),
+                ("float3 t7:T7; float3 cd:SV_ClipDistance0; };", "float3 t7:T7; float4 m0:M0; float3 m1:M1; float3 cd:SV_ClipDistance0; };"),
+                ("VO vs(VI v) { VO o;", "VO vs(VI v) { VO o; o.m0 = v.q; "),
+                (" o.c0 = v.c0; o.c1 = v.c1;\n", " o.c0 = v.c0; o.c1 = v.c1; o.m1 = float3(sx, sy, w);\n"),
+                ("struct PO { float4 c:SV_Target0; float4 a:SV_Target1; };", MOVE_HLSL),
+                ("PO ps(VO i) {", "float2 ps(VO i) : SV_Target {"),
+                (" PO o2; o2.c = float4(e.rgb, m1.z >= 0 ? m1.z : e.a) / 255.0; o2.a = (e.a / 255.0).xxxx; return o2; }", " return moved(i); }"))
+    known = {"vs_move": move, "ps_move": move, "ps_movt": move, "ps_see": SEE_HLSL, "ps_taa": TAA_HLSL, "vs_draw": draw, "ps_draw": draw, "ps_one": "#define ONE 1\n" + draw, "ps_spec": spec + own, "ps_fxaa": fxaa}
+    return [(n, e, known.get(n) or (smaa if n[3:] in ("se", "sb", "sn") else rest)) for n, e in VK_LIST]
+
+
+def vk_fix(data, dual):
+    """two things glslang writes otherwise than Direct3D means them (data: a compiled program)"""
+    w = struct.unpack("<%dI" % (len(data) // 4), data)
+    if len(w) < 5 or w[0] != 0x07230203:
+        raise ValueError("the shader compiler gave no program")
+    out, outs, at, done = list(w[:5]), set(), 5, 0
+    parts = []
+    while at < len(w):
+        n = w[at] >> 16
+        parts.append(list(w[at:at + n]))
+        if w[at] & 0xFFFF == 59 and w[at + 3] == 3:       # (OpVariable: what the program gives out)
+            outs.add(w[at + 2])
+        at += max(n, 1)
+    for p in parts:
+        op = p[0] & 0xFFFF
+        if op == 139:                                     # OpSMod -> OpSRem: % keeps the left side's sign
+            p[0] = p[0] & 0xFFFF0000 | 138
+        elif dual and op == 71 and p[2:] == [30, 1] and p[1] in outs:   # the second colour is for blending (Index 1), not another picture
+            p[3] = 0
+            p += [4 << 16 | 71, p[1], 32, 1]
+            done += 1
+        out += p
+    if done != dual:
+        raise ValueError("the shader compiler gave an unexpected program")
+    return struct.pack("<%dI" % len(out), *out)
+
+
+def vk_make(path, compiler):
+    """compiles the card's programs for Vulkan into path (native_vulkan.bin)"""
+    import concurrent.futures
+    import shutil
+    import subprocess
+    tmp = path + ".making"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+
+    def one(job):
+        name, entry, text = job
+        with open(os.path.join(tmp, name + ".hlsl"), "w", newline="\n") as f:
+            f.write(text)
+        p = subprocess.run([compiler, "-D", "-V", "--target-env", "vulkan1.1", "-S", "vert" if name[0] == "v" else "frag", "-e", entry,
+                            "--shift-texture-binding", "10", "--shift-sampler-binding", "20", name + ".hlsl", "-o", name + ".spv"],
+                           cwd=tmp, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                           creationflags=0x08000000 if os.name == "nt" else 0)   # (no console window)
+        if p.returncode:
+            raise ValueError("%s: %s" % (name, p.stdout.strip()[-800:]))
+        with open(os.path.join(tmp, name + ".spv"), "rb") as f:
+            return name, vk_fix(f.read(), name in ("ps_draw", "ps_one", "ps_spec"))
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) - 1)) as pool:
+            got = list(pool.map(one, vk_programs()))
+        with open(os.path.join(tmp, "all"), "wb") as f:
+            f.write(b"TFU2VK1\n" + struct.pack("<2I", vk_sum(), len(got)))
+            f.write(b"".join(struct.pack("<16sI", n.encode(), len(b)) for n, b in got) + b"".join(b for _, b in got))
+        os.replace(os.path.join(tmp, "all"), path)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def vk_shaders(folders, say=print):
+    """Makes native_vulkan.bin when it is missing or from another version: where the game looks for it (the first folder,
+    unless only the second has one). True: it is there. Whatever goes wrong here never stops a build or the game."""
+    try:
+        paths = [os.path.join(f, "native_vulkan.bin") for f in folders]
+        path = next((p for p in paths if os.path.isfile(p)), paths[0])
+        if vk_ready(path):
+            return True
+        compiler = vk_compiler()
+        if not compiler:
+            say("Vulkan: its shaders can't be made, there's no glslang.exe beside dol2c.py and no Vulkan SDK. Direct3D 11 draws.")
+            return False
+        say("Vulkan: making its shaders...")
+        vk_make(path, compiler)
+        return True
+    except Exception as e:
+        say("Vulkan: its shaders could not be made (Direct3D 11 draws): %s" % e)
+        return False
+
+
+def taa_c():
+    """the programs of Direct3D 11's temporal anti-aliasing as C strings, for recomp_gpu.c: the very ones Vulkan uses"""
+    out = []
+    for name, text in (("hlsl_move", next(t for n, _, t in vk_programs() if n == "vs_move")), ("hlsl_taa", TAA_HLSL)):
+        out.append("static const char %s[] =" % name)
+        out += ['"' + ln.replace("\\", "\\\\").replace('"', '\\"') + '\\n"' for ln in text.split("\n") if ln.strip()]
+        out.append(";")
+    return "\n".join(out)
+
+
+def vk_code_c():
+    """the names of the card's programs for recomp_vk.c, as C"""
+    return ("enum { " + ", ".join("VK_CODE_" + n for n, _ in VK_LIST) + ", VK_CODES };\n"
+            "#define VK_SUM 0x%08Xu\n" % vk_sum()
+            + "static const struct { const char *name, *entry; } vk_code[] = {" + ", ".join('{"%s", "%s"}' % v for v in VK_LIST) + "};\n"
+            "extern const unsigned char smaa_area[179200], smaa_search[1024];    /* (in recomp_gpu.c) */\n")
+
+
+VK_C = r"""/* recomp_vk.c - draws the recorded pictures with the graphics card through Vulkan (experimental; generated by dol2c).
+   The same calls as recomp_gpu.c, one for one, and the same small programs for the card. Those are compiled for
+   Vulkan on each player's PC (dol2c.py's vk_make, into native_vulkan.bin: see code_load). recomp_gpu.c hands its calls over to here when the launcher's Renderer
+   says Vulkan and vkr_start found a card that can do it; otherwise nothing in here runs, and vulkan-1.dll isn't loaded. */
+#include <stdint.h>
+#include <stddef.h>
+@@GPU_API@@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+/* From Khronos' vulkan_core.h (Copyright 2015-2024 The Khronos Group Inc.; Apache License 2.0, see VULKAN_LICENSE.txt),
+   changed: only what is used below, and enumerations as plain numbers. (64-bit PCs only.) */
+typedef uint32_t VkFlags; typedef uint64_t VkFlags64; typedef uint32_t VkBool32; typedef uint64_t VkDeviceSize; typedef uint64_t VkDeviceAddress; typedef uint32_t VkSampleMask;
+#define VK_NULL_HANDLE NULL
+#define VK_QUERY_RESULT_64_BIT 0x00000001
+#define VK_QUERY_TYPE_TIMESTAMP 2
+#define VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO 11
+#define VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT 0x00000080ULL
+#define VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT 0x00000100ULL
+#define VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT 0x00000200ULL
+#define VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT 0x00000400ULL
+#define VK_ACCESS_2_HOST_READ_BIT 0x00002000ULL
+#define VK_ACCESS_2_SHADER_SAMPLED_READ_BIT 0x100000000ULL
+#define VK_ACCESS_2_TRANSFER_READ_BIT 0x00000800ULL
+#define VK_ACCESS_2_TRANSFER_WRITE_BIT 0x00001000ULL
+#define VK_API_VERSION_1_3 ((1u << 22) | (3u << 12))
+#define VK_ATTACHMENT_LOAD_OP_CLEAR 1
+#define VK_ATTACHMENT_LOAD_OP_DONT_CARE 2
+#define VK_ATTACHMENT_LOAD_OP_LOAD 0
+#define VK_ATTACHMENT_STORE_OP_STORE 0
+#define VK_BLEND_FACTOR_DST_ALPHA 8
+#define VK_BLEND_FACTOR_DST_COLOR 4
+#define VK_BLEND_FACTOR_ONE 1
+#define VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA 9
+#define VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR 5
+#define VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA 18
+#define VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR 3
+#define VK_BLEND_FACTOR_SRC1_ALPHA 17
+#define VK_BLEND_FACTOR_SRC_COLOR 2
+#define VK_BLEND_FACTOR_ZERO 0
+#define VK_BLEND_OP_ADD 0
+#define VK_BLEND_OP_REVERSE_SUBTRACT 2
+#define VK_BUFFER_USAGE_INDEX_BUFFER_BIT 0x00000040
+#define VK_BUFFER_USAGE_TRANSFER_DST_BIT 0x00000002
+#define VK_BUFFER_USAGE_TRANSFER_SRC_BIT 0x00000001
+#define VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT 0x00000010
+#define VK_BUFFER_USAGE_VERTEX_BUFFER_BIT 0x00000080
+#define VK_COMMAND_BUFFER_LEVEL_PRIMARY 0
+#define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x00000001
+#define VK_CULL_MODE_BACK_BIT 0x00000002
+#define VK_CULL_MODE_FRONT_BIT 0x00000001
+#define VK_CULL_MODE_NONE 0
+#define VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE 2
+#define VK_DESCRIPTOR_TYPE_SAMPLER 0
+#define VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC 8
+#define VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT 1000455010
+#define VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT 1000455011
+#define VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT 1000455012
+#define VK_DYNAMIC_STATE_CULL_MODE 1000267000
+#define VK_DYNAMIC_STATE_DEPTH_COMPARE_OP 1000267008
+#define VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE 1000267006
+#define VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE 1000267007
+#define VK_DYNAMIC_STATE_SCISSOR 1
+#define VK_DYNAMIC_STATE_VIEWPORT 0
+#define VK_FILTER_LINEAR 1
+#define VK_FILTER_NEAREST 0
+#define VK_FORMAT_B8G8R8A8_UNORM 44
+#define VK_FORMAT_D24_UNORM_S8_UINT 129
+#define VK_FORMAT_D32_SFLOAT 126
+#define VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT 0x00000200
+#define VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT 0x00000001
+#define VK_FORMAT_R16G16B16A16_SFLOAT 97
+#define VK_FORMAT_R32G32_SFLOAT 103
+#define VK_FORMAT_R32G32B32A32_SFLOAT 109
+#define VK_FORMAT_R32G32B32_SFLOAT 106
+#define VK_FORMAT_R8G8B8A8_UNORM 37
+#define VK_FORMAT_R8G8_UNORM 16
+#define VK_FORMAT_R8_UNORM 9
+#define VK_FORMAT_UNDEFINED 0
+#define VK_FORMAT_X8_D24_UNORM_PACK32 125
+#define VK_FRONT_FACE_CLOCKWISE 1
+#define VK_IMAGE_ASPECT_COLOR_BIT 0x00000001
+#define VK_IMAGE_ASPECT_DEPTH_BIT 0x00000002
+#define VK_IMAGE_ASPECT_STENCIL_BIT 0x00000004
+#define VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL 2
+#define VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL 3
+#define VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL 5
+#define VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 7
+#define VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL 6
+#define VK_IMAGE_LAYOUT_UNDEFINED 0
+#define VK_IMAGE_TILING_OPTIMAL 0
+#define VK_IMAGE_TYPE_2D 1
+#define VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT 0x00000010
+#define VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT 0x00000020
+#define VK_IMAGE_USAGE_SAMPLED_BIT 0x00000004
+#define VK_IMAGE_USAGE_TRANSFER_DST_BIT 0x00000002
+#define VK_IMAGE_USAGE_TRANSFER_SRC_BIT 0x00000001
+#define VK_IMAGE_VIEW_TYPE_2D 1
+#define VK_INDEX_TYPE_UINT32 1
+#define VK_MAX_EXTENSION_NAME_SIZE 256U
+#define VK_MAX_MEMORY_HEAPS 16U
+#define VK_MAX_MEMORY_TYPES 32U
+#define VK_MAX_PHYSICAL_DEVICE_NAME_SIZE 256U
+#define VK_MEMORY_HEAP_DEVICE_LOCAL_BIT 0x00000001
+#define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x00000001
+#define VK_MEMORY_PROPERTY_HOST_CACHED_BIT 0x00000008
+#define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x00000004
+#define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x00000002
+#define VK_PHYSICAL_DEVICE_TYPE_CPU 4
+#define VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU 2
+#define VK_PIPELINE_BIND_POINT_GRAPHICS 0
+#define VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT 0x00010000ULL
+#define VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT 0x00001000ULL
+#define VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT 0x00000400ULL
+#define VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT 0x00000100ULL
+#define VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT 0x00000080ULL
+#define VK_PIPELINE_STAGE_2_HOST_BIT 0x00004000ULL
+#define VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT 0x00000200ULL
+#define VK_POLYGON_MODE_FILL 0
+#define VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST 3
+#define VK_QUEUE_FAMILY_IGNORED (~0U)
+#define VK_QUEUE_GRAPHICS_BIT 0x00000001
+#define VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE 2
+#define VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT 1
+#define VK_SAMPLER_ADDRESS_MODE_REPEAT 0
+#define VK_SAMPLER_MIPMAP_MODE_LINEAR 1
+#define VK_SAMPLER_MIPMAP_MODE_NEAREST 0
+#define VK_SHADER_STAGE_FRAGMENT_BIT 0x00000010
+#define VK_SHADER_STAGE_VERTEX_BIT 0x00000001
+#define VK_STRUCTURE_TYPE_APPLICATION_INFO 0
+#define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO 12
+#define VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 1000314001
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO 40
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO 42
+#define VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO 39
+#define VK_STRUCTURE_TYPE_DEPENDENCY_INFO 1000314003
+#define VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO 33
+#define VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO 34
+#define VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO 32
+#define VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO 3
+#define VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO 2
+#define VK_STRUCTURE_TYPE_FENCE_CREATE_INFO 8
+#define VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO 28
+#define VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO 14
+#define VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 1000314002
+#define VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO 15
+#define VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1
+#define VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE 6
+#define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO 5
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT 1000455000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 1000059000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES 53
+#define VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO 17
+#define VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO 26
+#define VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO 25
+#define VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO 27
+#define VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO 20
+#define VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO 30
+#define VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO 24
+#define VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO 23
+#define VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO 1000044002
+#define VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO 18
+#define VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO 19
+#define VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO 22
+#define VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO 1000044001
+#define VK_STRUCTURE_TYPE_RENDERING_INFO 1000044000
+#define VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO 31
+#define VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO 16
+#define VK_STRUCTURE_TYPE_SUBMIT_INFO 4
+#define VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET 35
+#define VK_SUCCESS 0
+#define VK_TRUE 1U
+#define VK_UUID_SIZE 16U
+#define VK_VERTEX_INPUT_RATE_VERTEX 0
+#define VK_WHOLE_SIZE (~0ULL)
+typedef int32_t VkResult;
+typedef struct VkDevice_T *VkDevice;
+typedef int32_t VkStructureType;
+typedef struct VkCommandPool_T *VkCommandPool;
+typedef int32_t VkCommandBufferLevel;
+typedef struct VkCommandBufferAllocateInfo { VkStructureType sType; const void* pNext; VkCommandPool commandPool; VkCommandBufferLevel level; uint32_t commandBufferCount; } VkCommandBufferAllocateInfo;
+typedef struct VkCommandBuffer_T *VkCommandBuffer;
+typedef VkResult (__stdcall *PFN_vkAllocateCommandBuffers)(VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo, VkCommandBuffer* pCommandBuffers);
+typedef struct VkDescriptorPool_T *VkDescriptorPool;
+typedef struct VkDescriptorSetLayout_T *VkDescriptorSetLayout;
+typedef struct VkDescriptorSetAllocateInfo { VkStructureType sType; const void* pNext; VkDescriptorPool descriptorPool; uint32_t descriptorSetCount; const VkDescriptorSetLayout* pSetLayouts; } VkDescriptorSetAllocateInfo;
+typedef struct VkDescriptorSet_T *VkDescriptorSet;
+typedef VkResult (__stdcall *PFN_vkAllocateDescriptorSets)(VkDevice device, const VkDescriptorSetAllocateInfo* pAllocateInfo, VkDescriptorSet* pDescriptorSets);
+typedef struct VkMemoryAllocateInfo { VkStructureType sType; const void* pNext; VkDeviceSize allocationSize; uint32_t memoryTypeIndex; } VkMemoryAllocateInfo;
+typedef void VkAllocationCallbacks;
+typedef struct VkDeviceMemory_T *VkDeviceMemory;
+typedef VkResult (__stdcall *PFN_vkAllocateMemory)(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo, const void* pAllocator, VkDeviceMemory* pMemory);
+typedef VkFlags VkCommandBufferUsageFlags;
+typedef struct VkRenderPass_T *VkRenderPass;
+typedef struct VkFramebuffer_T *VkFramebuffer;
+typedef VkFlags VkQueryControlFlags;
+typedef VkFlags VkQueryPipelineStatisticFlags;
+typedef struct VkCommandBufferInheritanceInfo { VkStructureType sType; const void* pNext; VkRenderPass renderPass; uint32_t subpass; VkFramebuffer framebuffer; VkBool32 occlusionQueryEnable; VkQueryControlFlags queryFlags; VkQueryPipelineStatisticFlags pipelineStatistics; } VkCommandBufferInheritanceInfo;
+typedef struct VkCommandBufferBeginInfo { VkStructureType sType; const void* pNext; VkCommandBufferUsageFlags flags; const VkCommandBufferInheritanceInfo* pInheritanceInfo; } VkCommandBufferBeginInfo;
+typedef VkResult (__stdcall *PFN_vkBeginCommandBuffer)(VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo);
+typedef struct VkBuffer_T *VkBuffer;
+typedef VkResult (__stdcall *PFN_vkBindBufferMemory)(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset);
+typedef struct VkImage_T *VkImage;
+typedef VkResult (__stdcall *PFN_vkBindImageMemory)(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset);
+typedef VkFlags VkRenderingFlags;
+typedef struct VkOffset2D { int32_t x; int32_t y; } VkOffset2D;
+typedef struct VkExtent2D { uint32_t width; uint32_t height; } VkExtent2D;
+typedef struct VkRect2D { VkOffset2D offset; VkExtent2D extent; } VkRect2D;
+typedef struct VkImageView_T *VkImageView;
+typedef int32_t VkImageLayout;
+typedef int32_t VkResolveModeFlagBits;
+typedef int32_t VkAttachmentLoadOp;
+typedef int32_t VkAttachmentStoreOp;
+typedef union VkClearColorValue { float float32[4]; int32_t int32[4]; uint32_t uint32[4]; } VkClearColorValue;
+typedef struct VkClearDepthStencilValue { float depth; uint32_t stencil; } VkClearDepthStencilValue;
+typedef union VkClearValue { VkClearColorValue color; VkClearDepthStencilValue depthStencil; } VkClearValue;
+typedef struct VkRenderingAttachmentInfo { VkStructureType sType; const void* pNext; VkImageView imageView; VkImageLayout imageLayout; VkResolveModeFlagBits resolveMode; VkImageView resolveImageView; VkImageLayout resolveImageLayout; VkAttachmentLoadOp loadOp; VkAttachmentStoreOp storeOp; VkClearValue clearValue; } VkRenderingAttachmentInfo;
+typedef struct VkRenderingInfo { VkStructureType sType; const void* pNext; VkRenderingFlags flags; VkRect2D renderArea; uint32_t layerCount; uint32_t viewMask; uint32_t colorAttachmentCount; const VkRenderingAttachmentInfo* pColorAttachments; const VkRenderingAttachmentInfo* pDepthAttachment; const VkRenderingAttachmentInfo* pStencilAttachment; } VkRenderingInfo;
+typedef void (__stdcall *PFN_vkCmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderingInfo* pRenderingInfo);
+typedef int32_t VkPipelineBindPoint;
+typedef struct VkPipelineLayout_T *VkPipelineLayout;
+typedef void (__stdcall *PFN_vkCmdBindDescriptorSets)(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets, uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets);
+typedef int32_t VkIndexType;
+typedef void (__stdcall *PFN_vkCmdBindIndexBuffer)(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType);
+typedef struct VkPipeline_T *VkPipeline;
+typedef void (__stdcall *PFN_vkCmdBindPipeline)(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline);
+typedef void (__stdcall *PFN_vkCmdBindVertexBuffers)(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer* pBuffers, const VkDeviceSize* pOffsets);
+typedef VkFlags VkImageAspectFlags;
+typedef struct VkImageSubresourceLayers { VkImageAspectFlags aspectMask; uint32_t mipLevel; uint32_t baseArrayLayer; uint32_t layerCount; } VkImageSubresourceLayers;
+typedef struct VkOffset3D { int32_t x; int32_t y; int32_t z; } VkOffset3D;
+typedef struct VkImageBlit { VkImageSubresourceLayers srcSubresource; VkOffset3D srcOffsets[2]; VkImageSubresourceLayers dstSubresource; VkOffset3D dstOffsets[2]; } VkImageBlit;
+typedef int32_t VkFilter;
+typedef void (__stdcall *PFN_vkCmdBlitImage)(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageBlit* pRegions, VkFilter filter);
+typedef struct VkImageSubresourceRange { VkImageAspectFlags aspectMask; uint32_t baseMipLevel; uint32_t levelCount; uint32_t baseArrayLayer; uint32_t layerCount; } VkImageSubresourceRange;
+typedef void (__stdcall *PFN_vkCmdClearColorImage)(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearColorValue* pColor, uint32_t rangeCount, const VkImageSubresourceRange* pRanges);
+typedef void (__stdcall *PFN_vkCmdClearDepthStencilImage)(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout, const VkClearDepthStencilValue* pDepthStencil, uint32_t rangeCount, const VkImageSubresourceRange* pRanges);
+typedef struct VkExtent3D { uint32_t width; uint32_t height; uint32_t depth; } VkExtent3D;
+typedef struct VkBufferImageCopy { VkDeviceSize bufferOffset; uint32_t bufferRowLength; uint32_t bufferImageHeight; VkImageSubresourceLayers imageSubresource; VkOffset3D imageOffset; VkExtent3D imageExtent; } VkBufferImageCopy;
+typedef void (__stdcall *PFN_vkCmdCopyBufferToImage)(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkBufferImageCopy* pRegions);
+typedef void (__stdcall *PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkBuffer dstBuffer, uint32_t regionCount, const VkBufferImageCopy* pRegions);
+typedef void (__stdcall *PFN_vkCmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
+typedef void (__stdcall *PFN_vkCmdDrawIndexed)(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
+typedef void (__stdcall *PFN_vkCmdEndRendering)(VkCommandBuffer commandBuffer);
+typedef VkFlags VkDependencyFlags;
+typedef VkFlags64 VkPipelineStageFlags2;
+typedef VkFlags64 VkAccessFlags2;
+typedef struct VkMemoryBarrier2 { VkStructureType sType; const void* pNext; VkPipelineStageFlags2 srcStageMask; VkAccessFlags2 srcAccessMask; VkPipelineStageFlags2 dstStageMask; VkAccessFlags2 dstAccessMask; } VkMemoryBarrier2;
+typedef struct VkBufferMemoryBarrier2 { VkStructureType sType; const void* pNext; VkPipelineStageFlags2 srcStageMask; VkAccessFlags2 srcAccessMask; VkPipelineStageFlags2 dstStageMask; VkAccessFlags2 dstAccessMask; uint32_t srcQueueFamilyIndex; uint32_t dstQueueFamilyIndex; VkBuffer buffer; VkDeviceSize offset; VkDeviceSize size; } VkBufferMemoryBarrier2;
+typedef struct VkImageMemoryBarrier2 { VkStructureType sType; const void* pNext; VkPipelineStageFlags2 srcStageMask; VkAccessFlags2 srcAccessMask; VkPipelineStageFlags2 dstStageMask; VkAccessFlags2 dstAccessMask; VkImageLayout oldLayout; VkImageLayout newLayout; uint32_t srcQueueFamilyIndex; uint32_t dstQueueFamilyIndex; VkImage image; VkImageSubresourceRange subresourceRange; } VkImageMemoryBarrier2;
+typedef struct VkDependencyInfo { VkStructureType sType; const void* pNext; VkDependencyFlags dependencyFlags; uint32_t memoryBarrierCount; const VkMemoryBarrier2* pMemoryBarriers; uint32_t bufferMemoryBarrierCount; const VkBufferMemoryBarrier2* pBufferMemoryBarriers; uint32_t imageMemoryBarrierCount; const VkImageMemoryBarrier2* pImageMemoryBarriers; } VkDependencyInfo;
+typedef void (__stdcall *PFN_vkCmdPipelineBarrier2)(VkCommandBuffer commandBuffer, const VkDependencyInfo* pDependencyInfo);
+typedef struct VkImageResolve { VkImageSubresourceLayers srcSubresource; VkOffset3D srcOffset; VkImageSubresourceLayers dstSubresource; VkOffset3D dstOffset; VkExtent3D extent; } VkImageResolve;
+typedef void (__stdcall *PFN_vkCmdResolveImage)(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout, VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageResolve* pRegions);
+typedef void (__stdcall *PFN_vkCmdSetColorBlendEnableEXT)(VkCommandBuffer commandBuffer, uint32_t firstAttachment, uint32_t attachmentCount, const VkBool32* pColorBlendEnables);
+typedef int32_t VkBlendFactor;
+typedef int32_t VkBlendOp;
+typedef struct VkColorBlendEquationEXT { VkBlendFactor srcColorBlendFactor; VkBlendFactor dstColorBlendFactor; VkBlendOp colorBlendOp; VkBlendFactor srcAlphaBlendFactor; VkBlendFactor dstAlphaBlendFactor; VkBlendOp alphaBlendOp; } VkColorBlendEquationEXT;
+typedef void (__stdcall *PFN_vkCmdSetColorBlendEquationEXT)(VkCommandBuffer commandBuffer, uint32_t firstAttachment, uint32_t attachmentCount, const VkColorBlendEquationEXT* pColorBlendEquations);
+typedef VkFlags VkColorComponentFlags;
+typedef void (__stdcall *PFN_vkCmdSetColorWriteMaskEXT)(VkCommandBuffer commandBuffer, uint32_t firstAttachment, uint32_t attachmentCount, const VkColorComponentFlags* pColorWriteMasks);
+typedef VkFlags VkCullModeFlags;
+typedef void (__stdcall *PFN_vkCmdSetCullMode)(VkCommandBuffer commandBuffer, VkCullModeFlags cullMode);
+typedef int32_t VkCompareOp;
+typedef void (__stdcall *PFN_vkCmdSetDepthCompareOp)(VkCommandBuffer commandBuffer, VkCompareOp depthCompareOp);
+typedef void (__stdcall *PFN_vkCmdSetDepthTestEnable)(VkCommandBuffer commandBuffer, VkBool32 depthTestEnable);
+typedef void (__stdcall *PFN_vkCmdSetDepthWriteEnable)(VkCommandBuffer commandBuffer, VkBool32 depthWriteEnable);
+typedef void (__stdcall *PFN_vkCmdSetScissor)(VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors);
+typedef struct VkViewport { float x; float y; float width; float height; float minDepth; float maxDepth; } VkViewport;
+typedef void (__stdcall *PFN_vkCmdSetViewport)(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport* pViewports);
+typedef VkFlags VkBufferCreateFlags;
+typedef VkFlags VkBufferUsageFlags;
+typedef int32_t VkSharingMode;
+typedef struct VkBufferCreateInfo { VkStructureType sType; const void* pNext; VkBufferCreateFlags flags; VkDeviceSize size; VkBufferUsageFlags usage; VkSharingMode sharingMode; uint32_t queueFamilyIndexCount; const uint32_t* pQueueFamilyIndices; } VkBufferCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateBuffer)(VkDevice device, const VkBufferCreateInfo* pCreateInfo, const void* pAllocator, VkBuffer* pBuffer);
+typedef VkFlags VkCommandPoolCreateFlags;
+typedef struct VkCommandPoolCreateInfo { VkStructureType sType; const void* pNext; VkCommandPoolCreateFlags flags; uint32_t queueFamilyIndex; } VkCommandPoolCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateCommandPool)(VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo, const void* pAllocator, VkCommandPool* pCommandPool);
+typedef VkFlags VkDescriptorPoolCreateFlags;
+typedef int32_t VkDescriptorType;
+typedef struct VkDescriptorPoolSize { VkDescriptorType type; uint32_t descriptorCount; } VkDescriptorPoolSize;
+typedef struct VkDescriptorPoolCreateInfo { VkStructureType sType; const void* pNext; VkDescriptorPoolCreateFlags flags; uint32_t maxSets; uint32_t poolSizeCount; const VkDescriptorPoolSize* pPoolSizes; } VkDescriptorPoolCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateDescriptorPool)(VkDevice device, const VkDescriptorPoolCreateInfo* pCreateInfo, const void* pAllocator, VkDescriptorPool* pDescriptorPool);
+typedef VkFlags VkDescriptorSetLayoutCreateFlags;
+typedef VkFlags VkShaderStageFlags;
+typedef struct VkSampler_T *VkSampler;
+typedef struct VkDescriptorSetLayoutBinding { uint32_t binding; VkDescriptorType descriptorType; uint32_t descriptorCount; VkShaderStageFlags stageFlags; const VkSampler* pImmutableSamplers; } VkDescriptorSetLayoutBinding;
+typedef struct VkDescriptorSetLayoutCreateInfo { VkStructureType sType; const void* pNext; VkDescriptorSetLayoutCreateFlags flags; uint32_t bindingCount; const VkDescriptorSetLayoutBinding* pBindings; } VkDescriptorSetLayoutCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateDescriptorSetLayout)(VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo, const void* pAllocator, VkDescriptorSetLayout* pSetLayout);
+typedef struct VkPhysicalDevice_T *VkPhysicalDevice;
+typedef VkFlags VkDeviceCreateFlags;
+typedef VkFlags VkDeviceQueueCreateFlags;
+typedef struct VkDeviceQueueCreateInfo { VkStructureType sType; const void* pNext; VkDeviceQueueCreateFlags flags; uint32_t queueFamilyIndex; uint32_t queueCount; const float* pQueuePriorities; } VkDeviceQueueCreateInfo;
+typedef struct VkPhysicalDeviceFeatures { VkBool32 robustBufferAccess; VkBool32 fullDrawIndexUint32; VkBool32 imageCubeArray; VkBool32 independentBlend; VkBool32 geometryShader; VkBool32 tessellationShader; VkBool32 sampleRateShading; VkBool32 dualSrcBlend; VkBool32 logicOp; VkBool32 multiDrawIndirect; VkBool32 drawIndirectFirstInstance; VkBool32 depthClamp; VkBool32 depthBiasClamp; VkBool32 fillModeNonSolid; VkBool32 depthBounds; VkBool32 wideLines; VkBool32 largePoints; VkBool32 alphaToOne; VkBool32 multiViewport; VkBool32 samplerAnisotropy; VkBool32 textureCompressionETC2; VkBool32 textureCompressionASTC_LDR; VkBool32 textureCompressionBC; VkBool32 occlusionQueryPrecise; VkBool32 pipelineStatisticsQuery; VkBool32 vertexPipelineStoresAndAtomics; VkBool32 fragmentStoresAndAtomics; VkBool32 shaderTessellationAndGeometryPointSize; VkBool32 shaderImageGatherExtended; VkBool32 shaderStorageImageExtendedFormats; VkBool32 shaderStorageImageMultisample; VkBool32 shaderStorageImageReadWithoutFormat; VkBool32 shaderStorageImageWriteWithoutFormat; VkBool32 shaderUniformBufferArrayDynamicIndexing; VkBool32 shaderSampledImageArrayDynamicIndexing; VkBool32 shaderStorageBufferArrayDynamicIndexing; VkBool32 shaderStorageImageArrayDynamicIndexing; VkBool32 shaderClipDistance; VkBool32 shaderCullDistance; VkBool32 shaderFloat64; VkBool32 shaderInt64; VkBool32 shaderInt16; VkBool32 shaderResourceResidency; VkBool32 shaderResourceMinLod; VkBool32 sparseBinding; VkBool32 sparseResidencyBuffer; VkBool32 sparseResidencyImage2D; VkBool32 sparseResidencyImage3D; VkBool32 sparseResidency2Samples; VkBool32 sparseResidency4Samples; VkBool32 sparseResidency8Samples; VkBool32 sparseResidency16Samples; VkBool32 sparseResidencyAliased; VkBool32 variableMultisampleRate; VkBool32 inheritedQueries; } VkPhysicalDeviceFeatures;
+typedef struct VkDeviceCreateInfo { VkStructureType sType; const void* pNext; VkDeviceCreateFlags flags; uint32_t queueCreateInfoCount; const VkDeviceQueueCreateInfo* pQueueCreateInfos; uint32_t enabledLayerCount; const char* const* ppEnabledLayerNames; uint32_t enabledExtensionCount; const char* const* ppEnabledExtensionNames; const VkPhysicalDeviceFeatures* pEnabledFeatures; } VkDeviceCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateDevice)(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo, const void* pAllocator, VkDevice* pDevice);
+typedef VkFlags VkFenceCreateFlags;
+typedef struct VkFenceCreateInfo { VkStructureType sType; const void* pNext; VkFenceCreateFlags flags; } VkFenceCreateInfo;
+typedef struct VkFence_T *VkFence;
+typedef VkResult (__stdcall *PFN_vkCreateFence)(VkDevice device, const VkFenceCreateInfo* pCreateInfo, const void* pAllocator, VkFence* pFence);
+typedef struct VkPipelineCache_T *VkPipelineCache;
+typedef VkFlags VkPipelineCreateFlags;
+typedef VkFlags VkPipelineShaderStageCreateFlags;
+typedef int32_t VkShaderStageFlagBits;
+typedef struct VkShaderModule_T *VkShaderModule;
+typedef struct VkSpecializationMapEntry { uint32_t constantID; uint32_t offset; size_t size; } VkSpecializationMapEntry;
+typedef struct VkSpecializationInfo { uint32_t mapEntryCount; const VkSpecializationMapEntry* pMapEntries; size_t dataSize; const void* pData; } VkSpecializationInfo;
+typedef struct VkPipelineShaderStageCreateInfo { VkStructureType sType; const void* pNext; VkPipelineShaderStageCreateFlags flags; VkShaderStageFlagBits stage; VkShaderModule module; const char* pName; const VkSpecializationInfo* pSpecializationInfo; } VkPipelineShaderStageCreateInfo;
+typedef VkFlags VkPipelineVertexInputStateCreateFlags;
+typedef int32_t VkVertexInputRate;
+typedef struct VkVertexInputBindingDescription { uint32_t binding; uint32_t stride; VkVertexInputRate inputRate; } VkVertexInputBindingDescription;
+typedef int32_t VkFormat;
+typedef struct VkVertexInputAttributeDescription { uint32_t location; uint32_t binding; VkFormat format; uint32_t offset; } VkVertexInputAttributeDescription;
+typedef struct VkPipelineVertexInputStateCreateInfo { VkStructureType sType; const void* pNext; VkPipelineVertexInputStateCreateFlags flags; uint32_t vertexBindingDescriptionCount; const VkVertexInputBindingDescription* pVertexBindingDescriptions; uint32_t vertexAttributeDescriptionCount; const VkVertexInputAttributeDescription* pVertexAttributeDescriptions; } VkPipelineVertexInputStateCreateInfo;
+typedef VkFlags VkPipelineInputAssemblyStateCreateFlags;
+typedef int32_t VkPrimitiveTopology;
+typedef struct VkPipelineInputAssemblyStateCreateInfo { VkStructureType sType; const void* pNext; VkPipelineInputAssemblyStateCreateFlags flags; VkPrimitiveTopology topology; VkBool32 primitiveRestartEnable; } VkPipelineInputAssemblyStateCreateInfo;
+typedef VkFlags VkPipelineTessellationStateCreateFlags;
+typedef struct VkPipelineTessellationStateCreateInfo { VkStructureType sType; const void* pNext; VkPipelineTessellationStateCreateFlags flags; uint32_t patchControlPoints; } VkPipelineTessellationStateCreateInfo;
+typedef VkFlags VkPipelineViewportStateCreateFlags;
+typedef struct VkPipelineViewportStateCreateInfo { VkStructureType sType; const void* pNext; VkPipelineViewportStateCreateFlags flags; uint32_t viewportCount; const VkViewport* pViewports; uint32_t scissorCount; const VkRect2D* pScissors; } VkPipelineViewportStateCreateInfo;
+typedef VkFlags VkPipelineRasterizationStateCreateFlags;
+typedef int32_t VkPolygonMode;
+typedef int32_t VkFrontFace;
+typedef struct VkPipelineRasterizationStateCreateInfo { VkStructureType sType; const void* pNext; VkPipelineRasterizationStateCreateFlags flags; VkBool32 depthClampEnable; VkBool32 rasterizerDiscardEnable; VkPolygonMode polygonMode; VkCullModeFlags cullMode; VkFrontFace frontFace; VkBool32 depthBiasEnable; float depthBiasConstantFactor; float depthBiasClamp; float depthBiasSlopeFactor; float lineWidth; } VkPipelineRasterizationStateCreateInfo;
+typedef VkFlags VkPipelineMultisampleStateCreateFlags;
+typedef int32_t VkSampleCountFlagBits;
+typedef struct VkPipelineMultisampleStateCreateInfo { VkStructureType sType; const void* pNext; VkPipelineMultisampleStateCreateFlags flags; VkSampleCountFlagBits rasterizationSamples; VkBool32 sampleShadingEnable; float minSampleShading; const VkSampleMask* pSampleMask; VkBool32 alphaToCoverageEnable; VkBool32 alphaToOneEnable; } VkPipelineMultisampleStateCreateInfo;
+typedef VkFlags VkPipelineDepthStencilStateCreateFlags;
+typedef int32_t VkStencilOp;
+typedef struct VkStencilOpState { VkStencilOp failOp; VkStencilOp passOp; VkStencilOp depthFailOp; VkCompareOp compareOp; uint32_t compareMask; uint32_t writeMask; uint32_t reference; } VkStencilOpState;
+typedef struct VkPipelineDepthStencilStateCreateInfo { VkStructureType sType; const void* pNext; VkPipelineDepthStencilStateCreateFlags flags; VkBool32 depthTestEnable; VkBool32 depthWriteEnable; VkCompareOp depthCompareOp; VkBool32 depthBoundsTestEnable; VkBool32 stencilTestEnable; VkStencilOpState front; VkStencilOpState back; float minDepthBounds; float maxDepthBounds; } VkPipelineDepthStencilStateCreateInfo;
+typedef VkFlags VkPipelineColorBlendStateCreateFlags;
+typedef int32_t VkLogicOp;
+typedef struct VkPipelineColorBlendAttachmentState { VkBool32 blendEnable; VkBlendFactor srcColorBlendFactor; VkBlendFactor dstColorBlendFactor; VkBlendOp colorBlendOp; VkBlendFactor srcAlphaBlendFactor; VkBlendFactor dstAlphaBlendFactor; VkBlendOp alphaBlendOp; VkColorComponentFlags colorWriteMask; } VkPipelineColorBlendAttachmentState;
+typedef struct VkPipelineColorBlendStateCreateInfo { VkStructureType sType; const void* pNext; VkPipelineColorBlendStateCreateFlags flags; VkBool32 logicOpEnable; VkLogicOp logicOp; uint32_t attachmentCount; const VkPipelineColorBlendAttachmentState* pAttachments; float blendConstants[4]; } VkPipelineColorBlendStateCreateInfo;
+typedef VkFlags VkPipelineDynamicStateCreateFlags;
+typedef int32_t VkDynamicState;
+typedef struct VkPipelineDynamicStateCreateInfo { VkStructureType sType; const void* pNext; VkPipelineDynamicStateCreateFlags flags; uint32_t dynamicStateCount; const VkDynamicState* pDynamicStates; } VkPipelineDynamicStateCreateInfo;
+typedef struct VkGraphicsPipelineCreateInfo { VkStructureType sType; const void* pNext; VkPipelineCreateFlags flags; uint32_t stageCount; const VkPipelineShaderStageCreateInfo* pStages; const VkPipelineVertexInputStateCreateInfo* pVertexInputState; const VkPipelineInputAssemblyStateCreateInfo* pInputAssemblyState; const VkPipelineTessellationStateCreateInfo* pTessellationState; const VkPipelineViewportStateCreateInfo* pViewportState; const VkPipelineRasterizationStateCreateInfo* pRasterizationState; const VkPipelineMultisampleStateCreateInfo* pMultisampleState; const VkPipelineDepthStencilStateCreateInfo* pDepthStencilState; const VkPipelineColorBlendStateCreateInfo* pColorBlendState; const VkPipelineDynamicStateCreateInfo* pDynamicState; VkPipelineLayout layout; VkRenderPass renderPass; uint32_t subpass; VkPipeline basePipelineHandle; int32_t basePipelineIndex; } VkGraphicsPipelineCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateGraphicsPipelines)(VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkGraphicsPipelineCreateInfo* pCreateInfos, const void* pAllocator, VkPipeline* pPipelines);
+typedef VkFlags VkImageCreateFlags;
+typedef int32_t VkImageType;
+typedef int32_t VkImageTiling;
+typedef VkFlags VkImageUsageFlags;
+typedef struct VkImageCreateInfo { VkStructureType sType; const void* pNext; VkImageCreateFlags flags; VkImageType imageType; VkFormat format; VkExtent3D extent; uint32_t mipLevels; uint32_t arrayLayers; VkSampleCountFlagBits samples; VkImageTiling tiling; VkImageUsageFlags usage; VkSharingMode sharingMode; uint32_t queueFamilyIndexCount; const uint32_t* pQueueFamilyIndices; VkImageLayout initialLayout; } VkImageCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateImage)(VkDevice device, const VkImageCreateInfo* pCreateInfo, const void* pAllocator, VkImage* pImage);
+typedef VkFlags VkImageViewCreateFlags;
+typedef int32_t VkImageViewType;
+typedef int32_t VkComponentSwizzle;
+typedef struct VkComponentMapping { VkComponentSwizzle r; VkComponentSwizzle g; VkComponentSwizzle b; VkComponentSwizzle a; } VkComponentMapping;
+typedef struct VkImageViewCreateInfo { VkStructureType sType; const void* pNext; VkImageViewCreateFlags flags; VkImage image; VkImageViewType viewType; VkFormat format; VkComponentMapping components; VkImageSubresourceRange subresourceRange; } VkImageViewCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateImageView)(VkDevice device, const VkImageViewCreateInfo* pCreateInfo, const void* pAllocator, VkImageView* pView);
+typedef VkFlags VkInstanceCreateFlags;
+typedef struct VkApplicationInfo { VkStructureType sType; const void* pNext; const char* pApplicationName; uint32_t applicationVersion; const char* pEngineName; uint32_t engineVersion; uint32_t apiVersion; } VkApplicationInfo;
+typedef struct VkInstanceCreateInfo { VkStructureType sType; const void* pNext; VkInstanceCreateFlags flags; const VkApplicationInfo* pApplicationInfo; uint32_t enabledLayerCount; const char* const* ppEnabledLayerNames; uint32_t enabledExtensionCount; const char* const* ppEnabledExtensionNames; } VkInstanceCreateInfo;
+typedef struct VkInstance_T *VkInstance;
+typedef VkResult (__stdcall *PFN_vkCreateInstance)(const VkInstanceCreateInfo* pCreateInfo, const void* pAllocator, VkInstance* pInstance);
+typedef VkFlags VkPipelineCacheCreateFlags;
+typedef struct VkPipelineCacheCreateInfo { VkStructureType sType; const void* pNext; VkPipelineCacheCreateFlags flags; size_t initialDataSize; const void* pInitialData; } VkPipelineCacheCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreatePipelineCache)(VkDevice device, const VkPipelineCacheCreateInfo* pCreateInfo, const void* pAllocator, VkPipelineCache* pPipelineCache);
+typedef VkFlags VkPipelineLayoutCreateFlags;
+typedef struct VkPushConstantRange { VkShaderStageFlags stageFlags; uint32_t offset; uint32_t size; } VkPushConstantRange;
+typedef struct VkPipelineLayoutCreateInfo { VkStructureType sType; const void* pNext; VkPipelineLayoutCreateFlags flags; uint32_t setLayoutCount; const VkDescriptorSetLayout* pSetLayouts; uint32_t pushConstantRangeCount; const VkPushConstantRange* pPushConstantRanges; } VkPipelineLayoutCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreatePipelineLayout)(VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo, const void* pAllocator, VkPipelineLayout* pPipelineLayout);
+typedef VkFlags VkSamplerCreateFlags;
+typedef int32_t VkSamplerMipmapMode;
+typedef int32_t VkSamplerAddressMode;
+typedef int32_t VkBorderColor;
+typedef struct VkSamplerCreateInfo { VkStructureType sType; const void* pNext; VkSamplerCreateFlags flags; VkFilter magFilter; VkFilter minFilter; VkSamplerMipmapMode mipmapMode; VkSamplerAddressMode addressModeU; VkSamplerAddressMode addressModeV; VkSamplerAddressMode addressModeW; float mipLodBias; VkBool32 anisotropyEnable; float maxAnisotropy; VkBool32 compareEnable; VkCompareOp compareOp; float minLod; float maxLod; VkBorderColor borderColor; VkBool32 unnormalizedCoordinates; } VkSamplerCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateSampler)(VkDevice device, const VkSamplerCreateInfo* pCreateInfo, const void* pAllocator, VkSampler* pSampler);
+typedef VkFlags VkShaderModuleCreateFlags;
+typedef struct VkShaderModuleCreateInfo { VkStructureType sType; const void* pNext; VkShaderModuleCreateFlags flags; size_t codeSize; const uint32_t* pCode; } VkShaderModuleCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateShaderModule)(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo, const void* pAllocator, VkShaderModule* pShaderModule);
+typedef void (__stdcall *PFN_vkDestroyBuffer)(VkDevice device, VkBuffer buffer, const void* pAllocator);
+typedef void (__stdcall *PFN_vkDestroyImage)(VkDevice device, VkImage image, const void* pAllocator);
+typedef void (__stdcall *PFN_vkDestroyImageView)(VkDevice device, VkImageView imageView, const void* pAllocator);
+typedef void (__stdcall *PFN_vkDestroyInstance)(VkInstance instance, const void* pAllocator);
+typedef VkResult (__stdcall *PFN_vkEndCommandBuffer)(VkCommandBuffer commandBuffer);
+typedef struct VkExtensionProperties { char extensionName[VK_MAX_EXTENSION_NAME_SIZE]; uint32_t specVersion; } VkExtensionProperties;
+typedef VkResult (__stdcall *PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties);
+typedef VkResult (__stdcall *PFN_vkEnumerateInstanceVersion)(uint32_t* pApiVersion);
+typedef VkResult (__stdcall *PFN_vkEnumeratePhysicalDevices)(VkInstance instance, uint32_t* pPhysicalDeviceCount, VkPhysicalDevice* pPhysicalDevices);
+typedef void (__stdcall *PFN_vkFreeMemory)(VkDevice device, VkDeviceMemory memory, const void* pAllocator);
+typedef struct VkMemoryRequirements { VkDeviceSize size; VkDeviceSize alignment; uint32_t memoryTypeBits; } VkMemoryRequirements;
+typedef void (__stdcall *PFN_vkGetBufferMemoryRequirements)(VkDevice device, VkBuffer buffer, VkMemoryRequirements* pMemoryRequirements);
+typedef void (__stdcall *PFN_vkVoidFunction)(void);
+typedef PFN_vkVoidFunction (__stdcall *PFN_vkGetDeviceProcAddr)(VkDevice device, const char* pName);
+typedef struct VkQueue_T *VkQueue;
+typedef void (__stdcall *PFN_vkGetDeviceQueue)(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue);
+typedef void (__stdcall *PFN_vkGetImageMemoryRequirements)(VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements);
+typedef PFN_vkVoidFunction (__stdcall *PFN_vkGetInstanceProcAddr)(VkInstance instance, const char* pName);
+typedef struct VkPhysicalDeviceFeatures2 { VkStructureType sType; void* pNext; VkPhysicalDeviceFeatures features; } VkPhysicalDeviceFeatures2;
+typedef void (__stdcall *PFN_vkGetPhysicalDeviceFeatures2)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures);
+typedef VkFlags VkFormatFeatureFlags;
+typedef struct VkFormatProperties { VkFormatFeatureFlags linearTilingFeatures; VkFormatFeatureFlags optimalTilingFeatures; VkFormatFeatureFlags bufferFeatures; } VkFormatProperties;
+typedef void (__stdcall *PFN_vkGetPhysicalDeviceFormatProperties)(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties* pFormatProperties);
+typedef VkFlags VkMemoryPropertyFlags;
+typedef struct VkMemoryType { VkMemoryPropertyFlags propertyFlags; uint32_t heapIndex; } VkMemoryType;
+typedef VkFlags VkMemoryHeapFlags;
+typedef struct VkMemoryHeap { VkDeviceSize size; VkMemoryHeapFlags flags; } VkMemoryHeap;
+typedef struct VkPhysicalDeviceMemoryProperties { uint32_t memoryTypeCount; VkMemoryType memoryTypes[VK_MAX_MEMORY_TYPES]; uint32_t memoryHeapCount; VkMemoryHeap memoryHeaps[VK_MAX_MEMORY_HEAPS]; } VkPhysicalDeviceMemoryProperties;
+typedef void (__stdcall *PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties);
+typedef int32_t VkPhysicalDeviceType;
+typedef VkFlags VkSampleCountFlags;
+typedef struct VkPhysicalDeviceLimits { uint32_t maxImageDimension1D; uint32_t maxImageDimension2D; uint32_t maxImageDimension3D; uint32_t maxImageDimensionCube; uint32_t maxImageArrayLayers; uint32_t maxTexelBufferElements; uint32_t maxUniformBufferRange; uint32_t maxStorageBufferRange; uint32_t maxPushConstantsSize; uint32_t maxMemoryAllocationCount; uint32_t maxSamplerAllocationCount; VkDeviceSize bufferImageGranularity; VkDeviceSize sparseAddressSpaceSize; uint32_t maxBoundDescriptorSets; uint32_t maxPerStageDescriptorSamplers; uint32_t maxPerStageDescriptorUniformBuffers; uint32_t maxPerStageDescriptorStorageBuffers; uint32_t maxPerStageDescriptorSampledImages; uint32_t maxPerStageDescriptorStorageImages; uint32_t maxPerStageDescriptorInputAttachments; uint32_t maxPerStageResources; uint32_t maxDescriptorSetSamplers; uint32_t maxDescriptorSetUniformBuffers; uint32_t maxDescriptorSetUniformBuffersDynamic; uint32_t maxDescriptorSetStorageBuffers; uint32_t maxDescriptorSetStorageBuffersDynamic; uint32_t maxDescriptorSetSampledImages; uint32_t maxDescriptorSetStorageImages; uint32_t maxDescriptorSetInputAttachments; uint32_t maxVertexInputAttributes; uint32_t maxVertexInputBindings; uint32_t maxVertexInputAttributeOffset; uint32_t maxVertexInputBindingStride; uint32_t maxVertexOutputComponents; uint32_t maxTessellationGenerationLevel; uint32_t maxTessellationPatchSize; uint32_t maxTessellationControlPerVertexInputComponents; uint32_t maxTessellationControlPerVertexOutputComponents; uint32_t maxTessellationControlPerPatchOutputComponents; uint32_t maxTessellationControlTotalOutputComponents; uint32_t maxTessellationEvaluationInputComponents; uint32_t maxTessellationEvaluationOutputComponents; uint32_t maxGeometryShaderInvocations; uint32_t maxGeometryInputComponents; uint32_t maxGeometryOutputComponents; uint32_t maxGeometryOutputVertices; uint32_t maxGeometryTotalOutputComponents; uint32_t maxFragmentInputComponents; uint32_t maxFragmentOutputAttachments; uint32_t maxFragmentDualSrcAttachments; uint32_t maxFragmentCombinedOutputResources; uint32_t maxComputeSharedMemorySize; uint32_t maxComputeWorkGroupCount[3]; uint32_t maxComputeWorkGroupInvocations; uint32_t maxComputeWorkGroupSize[3]; uint32_t subPixelPrecisionBits; uint32_t subTexelPrecisionBits; uint32_t mipmapPrecisionBits; uint32_t maxDrawIndexedIndexValue; uint32_t maxDrawIndirectCount; float maxSamplerLodBias; float maxSamplerAnisotropy; uint32_t maxViewports; uint32_t maxViewportDimensions[2]; float viewportBoundsRange[2]; uint32_t viewportSubPixelBits; size_t minMemoryMapAlignment; VkDeviceSize minTexelBufferOffsetAlignment; VkDeviceSize minUniformBufferOffsetAlignment; VkDeviceSize minStorageBufferOffsetAlignment; int32_t minTexelOffset; uint32_t maxTexelOffset; int32_t minTexelGatherOffset; uint32_t maxTexelGatherOffset; float minInterpolationOffset; float maxInterpolationOffset; uint32_t subPixelInterpolationOffsetBits; uint32_t maxFramebufferWidth; uint32_t maxFramebufferHeight; uint32_t maxFramebufferLayers; VkSampleCountFlags framebufferColorSampleCounts; VkSampleCountFlags framebufferDepthSampleCounts; VkSampleCountFlags framebufferStencilSampleCounts; VkSampleCountFlags framebufferNoAttachmentsSampleCounts; uint32_t maxColorAttachments; VkSampleCountFlags sampledImageColorSampleCounts; VkSampleCountFlags sampledImageIntegerSampleCounts; VkSampleCountFlags sampledImageDepthSampleCounts; VkSampleCountFlags sampledImageStencilSampleCounts; VkSampleCountFlags storageImageSampleCounts; uint32_t maxSampleMaskWords; VkBool32 timestampComputeAndGraphics; float timestampPeriod; uint32_t maxClipDistances; uint32_t maxCullDistances; uint32_t maxCombinedClipAndCullDistances; uint32_t discreteQueuePriorities; float pointSizeRange[2]; float lineWidthRange[2]; float pointSizeGranularity; float lineWidthGranularity; VkBool32 strictLines; VkBool32 standardSampleLocations; VkDeviceSize optimalBufferCopyOffsetAlignment; VkDeviceSize optimalBufferCopyRowPitchAlignment; VkDeviceSize nonCoherentAtomSize; } VkPhysicalDeviceLimits;
+typedef struct VkPhysicalDeviceSparseProperties { VkBool32 residencyStandard2DBlockShape; VkBool32 residencyStandard2DMultisampleBlockShape; VkBool32 residencyStandard3DBlockShape; VkBool32 residencyAlignedMipSize; VkBool32 residencyNonResidentStrict; } VkPhysicalDeviceSparseProperties;
+typedef struct VkPhysicalDeviceProperties { uint32_t apiVersion; uint32_t driverVersion; uint32_t vendorID; uint32_t deviceID; VkPhysicalDeviceType deviceType; char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]; uint8_t pipelineCacheUUID[VK_UUID_SIZE]; VkPhysicalDeviceLimits limits; VkPhysicalDeviceSparseProperties sparseProperties; } VkPhysicalDeviceProperties;
+typedef void (__stdcall *PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties);
+typedef VkFlags VkQueueFlags;
+typedef struct VkQueueFamilyProperties { VkQueueFlags queueFlags; uint32_t queueCount; uint32_t timestampValidBits; VkExtent3D minImageTransferGranularity; } VkQueueFamilyProperties;
+typedef void (__stdcall *PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount, VkQueueFamilyProperties* pQueueFamilyProperties);
+typedef struct VkMappedMemoryRange { VkStructureType sType; const void* pNext; VkDeviceMemory memory; VkDeviceSize offset; VkDeviceSize size; } VkMappedMemoryRange;
+typedef VkResult (__stdcall *PFN_vkInvalidateMappedMemoryRanges)(VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges);
+typedef VkFlags VkMemoryMapFlags;
+typedef VkResult (__stdcall *PFN_vkMapMemory)(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** ppData);
+typedef struct VkSemaphore_T *VkSemaphore;
+typedef VkFlags VkPipelineStageFlags;
+typedef struct VkSubmitInfo { VkStructureType sType; const void* pNext; uint32_t waitSemaphoreCount; const VkSemaphore* pWaitSemaphores; const VkPipelineStageFlags* pWaitDstStageMask; uint32_t commandBufferCount; const VkCommandBuffer* pCommandBuffers; uint32_t signalSemaphoreCount; const VkSemaphore* pSignalSemaphores; } VkSubmitInfo;
+typedef VkResult (__stdcall *PFN_vkQueueSubmit)(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence);
+typedef VkFlags VkCommandPoolResetFlags;
+typedef VkResult (__stdcall *PFN_vkResetCommandPool)(VkDevice device, VkCommandPool commandPool, VkCommandPoolResetFlags flags);
+typedef VkFlags VkDescriptorPoolResetFlags;
+typedef VkResult (__stdcall *PFN_vkResetDescriptorPool)(VkDevice device, VkDescriptorPool descriptorPool, VkDescriptorPoolResetFlags flags);
+typedef VkResult (__stdcall *PFN_vkResetFences)(VkDevice device, uint32_t fenceCount, const VkFence* pFences);
+typedef struct VkDescriptorImageInfo { VkSampler sampler; VkImageView imageView; VkImageLayout imageLayout; } VkDescriptorImageInfo;
+typedef struct VkDescriptorBufferInfo { VkBuffer buffer; VkDeviceSize offset; VkDeviceSize range; } VkDescriptorBufferInfo;
+typedef struct VkBufferView_T *VkBufferView;
+typedef struct VkWriteDescriptorSet { VkStructureType sType; const void* pNext; VkDescriptorSet dstSet; uint32_t dstBinding; uint32_t dstArrayElement; uint32_t descriptorCount; VkDescriptorType descriptorType; const VkDescriptorImageInfo* pImageInfo; const VkDescriptorBufferInfo* pBufferInfo; const VkBufferView* pTexelBufferView; } VkWriteDescriptorSet;
+typedef struct VkCopyDescriptorSet { VkStructureType sType; const void* pNext; VkDescriptorSet srcSet; uint32_t srcBinding; uint32_t srcArrayElement; VkDescriptorSet dstSet; uint32_t dstBinding; uint32_t dstArrayElement; uint32_t descriptorCount; } VkCopyDescriptorSet;
+typedef void (__stdcall *PFN_vkUpdateDescriptorSets)(VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites, uint32_t descriptorCopyCount, const VkCopyDescriptorSet* pDescriptorCopies);
+typedef VkResult (__stdcall *PFN_vkWaitForFences)(VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout);
+typedef struct VkQueryPool_T *VkQueryPool;
+typedef void (__stdcall *PFN_vkCmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount);
+typedef void (__stdcall *PFN_vkCmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkQueryPool queryPool, uint32_t query);
+typedef VkFlags VkQueryPoolCreateFlags;
+typedef int32_t VkQueryType;
+typedef struct VkQueryPoolCreateInfo { VkStructureType sType; const void* pNext; VkQueryPoolCreateFlags flags; VkQueryType queryType; uint32_t queryCount; VkQueryPipelineStatisticFlags pipelineStatistics; } VkQueryPoolCreateInfo;
+typedef VkResult (__stdcall *PFN_vkCreateQueryPool)(VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo, const void* pAllocator, VkQueryPool* pQueryPool);
+typedef VkFlags VkQueryResultFlags;
+typedef VkResult (__stdcall *PFN_vkGetQueryPoolResults)(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount, size_t dataSize, void* pData, VkDeviceSize stride, VkQueryResultFlags flags);
+typedef struct VkPhysicalDeviceExtendedDynamicState3FeaturesEXT { VkStructureType sType; void* pNext; VkBool32 extendedDynamicState3TessellationDomainOrigin; VkBool32 extendedDynamicState3DepthClampEnable; VkBool32 extendedDynamicState3PolygonMode; VkBool32 extendedDynamicState3RasterizationSamples; VkBool32 extendedDynamicState3SampleMask; VkBool32 extendedDynamicState3AlphaToCoverageEnable; VkBool32 extendedDynamicState3AlphaToOneEnable; VkBool32 extendedDynamicState3LogicOpEnable; VkBool32 extendedDynamicState3ColorBlendEnable; VkBool32 extendedDynamicState3ColorBlendEquation; VkBool32 extendedDynamicState3ColorWriteMask; VkBool32 extendedDynamicState3RasterizationStream; VkBool32 extendedDynamicState3ConservativeRasterizationMode; VkBool32 extendedDynamicState3ExtraPrimitiveOverestimationSize; VkBool32 extendedDynamicState3DepthClipEnable; VkBool32 extendedDynamicState3SampleLocationsEnable; VkBool32 extendedDynamicState3ColorBlendAdvanced; VkBool32 extendedDynamicState3ProvokingVertexMode; VkBool32 extendedDynamicState3LineRasterizationMode; VkBool32 extendedDynamicState3LineStippleEnable; VkBool32 extendedDynamicState3DepthClipNegativeOneToOne; VkBool32 extendedDynamicState3ViewportWScalingEnable; VkBool32 extendedDynamicState3ViewportSwizzle; VkBool32 extendedDynamicState3CoverageToColorEnable; VkBool32 extendedDynamicState3CoverageToColorLocation; VkBool32 extendedDynamicState3CoverageModulationMode; VkBool32 extendedDynamicState3CoverageModulationTableEnable; VkBool32 extendedDynamicState3CoverageModulationTable; VkBool32 extendedDynamicState3CoverageReductionMode; VkBool32 extendedDynamicState3RepresentativeFragmentTestEnable; VkBool32 extendedDynamicState3ShadingRateImageEnable; } VkPhysicalDeviceExtendedDynamicState3FeaturesEXT;
+typedef struct VkPhysicalDeviceVulkan13Features { VkStructureType sType; void* pNext; VkBool32 robustImageAccess; VkBool32 inlineUniformBlock; VkBool32 descriptorBindingInlineUniformBlockUpdateAfterBind; VkBool32 pipelineCreationCacheControl; VkBool32 privateData; VkBool32 shaderDemoteToHelperInvocation; VkBool32 shaderTerminateInvocation; VkBool32 subgroupSizeControl; VkBool32 computeFullSubgroups; VkBool32 synchronization2; VkBool32 textureCompressionASTC_HDR; VkBool32 shaderZeroInitializeWorkgroupMemory; VkBool32 dynamicRendering; VkBool32 shaderIntegerDotProduct; VkBool32 maintenance4; } VkPhysicalDeviceVulkan13Features;
+typedef struct VkPipelineRenderingCreateInfo { VkStructureType sType; const void* pNext; uint32_t viewMask; uint32_t colorAttachmentCount; const VkFormat* pColorAttachmentFormats; VkFormat depthAttachmentFormat; VkFormat stencilAttachmentFormat; } VkPipelineRenderingCreateInfo;
+@@VK_CODE@@
+#define EW 640
+#define EH 528
+#define VERT 148                                          /* one point: place 4, colours 2 x 4, texture places 8 x 3, a mark */
+
+/* ---- Vulkan's own calls, fetched while running ---- */
+#define VK_FIRST(F) F(vkCreateInstance) F(vkEnumerateInstanceVersion)
+#define VK_INST(F) F(vkEnumeratePhysicalDevices) F(vkGetPhysicalDeviceProperties) F(vkGetPhysicalDeviceMemoryProperties) \
+    F(vkGetPhysicalDeviceFeatures2) F(vkGetPhysicalDeviceFormatProperties) F(vkGetPhysicalDeviceQueueFamilyProperties) \
+    F(vkEnumerateDeviceExtensionProperties) F(vkCreateDevice) F(vkGetDeviceProcAddr) F(vkDestroyInstance)
+#define VK_DEV(F) F(vkGetDeviceQueue) F(vkCreateImage) F(vkDestroyImage) F(vkGetImageMemoryRequirements) F(vkBindImageMemory) \
+    F(vkCreateImageView) F(vkDestroyImageView) F(vkCreateBuffer) F(vkDestroyBuffer) F(vkGetBufferMemoryRequirements) F(vkBindBufferMemory) \
+    F(vkAllocateMemory) F(vkFreeMemory) F(vkMapMemory) F(vkInvalidateMappedMemoryRanges) F(vkCreateSampler) F(vkCreateShaderModule) \
+    F(vkCreateDescriptorSetLayout) F(vkCreatePipelineLayout) F(vkCreatePipelineCache) F(vkCreateGraphicsPipelines) F(vkCreateDescriptorPool) \
+    F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) F(vkUpdateDescriptorSets) F(vkCreateCommandPool) F(vkResetCommandPool) \
+    F(vkAllocateCommandBuffers) F(vkBeginCommandBuffer) F(vkEndCommandBuffer) F(vkCreateFence) F(vkResetFences) F(vkWaitForFences) \
+    F(vkQueueSubmit) F(vkCmdPipelineBarrier2) F(vkCmdBeginRendering) F(vkCmdEndRendering) F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) \
+    F(vkCreateQueryPool) F(vkCmdResetQueryPool) F(vkCmdWriteTimestamp2) F(vkGetQueryPoolResults) F(vkCmdBindVertexBuffers) F(vkCmdBindIndexBuffer) F(vkCmdSetViewport) F(vkCmdSetScissor) F(vkCmdSetCullMode) F(vkCmdSetDepthTestEnable) \
+    F(vkCmdSetDepthWriteEnable) F(vkCmdSetDepthCompareOp) F(vkCmdDraw) F(vkCmdDrawIndexed) F(vkCmdCopyBufferToImage) F(vkCmdCopyImageToBuffer) \
+    F(vkCmdBlitImage) F(vkCmdResolveImage) F(vkCmdClearColorImage) F(vkCmdClearDepthStencilImage)
+#define F(n) static PFN_##n n;
+VK_FIRST(F) VK_INST(F) VK_DEV(F)
+#undef F
+static PFN_vkCmdSetColorBlendEnableEXT vkCmdSetColorBlendEnableEXT;
+static PFN_vkCmdSetColorBlendEquationEXT vkCmdSetColorBlendEquationEXT;
+static PFN_vkCmdSetColorWriteMaskEXT vkCmdSetColorWriteMaskEXT;
+
+typedef struct { VkImage i; VkImageView v; VkDeviceMemory mem; int blk; VkDeviceSize at, len; VkImageLayout now; VkImageAspectFlags asp; int levels, w, h; } Img;
+typedef struct { VkBuffer b; VkDeviceMemory mem; uint8_t *p; VkDeviceSize n; int cached, quick; } Buf;   /* quick: the processor reads it as fast as its own memory */
+#define CHUNKS 256
+typedef struct { Buf c[CHUNKS]; int n, cur; VkDeviceSize off, chunk; int use, kind; } Arena;   /* memory handed out piece by piece, all of it again for the next picture */
+typedef struct { uint64_t key[17]; VkDescriptorSet s; uint32_t used; } SetKept;
+#define SETS 4096
+typedef struct {                                          /* what belongs to one picture on its way: two take turns */
+    VkCommandPool pool; VkCommandBuffer up, main; VkFence fence; int sent;
+    Arena uni, stage; Buf vb, ib, mb, back[2];           /* mb: the points' last places (motion) */
+    VkDescriptorPool dp[64]; int ndp, dpi, dpleft;
+    VkQueryPool q; int marks, draws;                     /* when the card got where (mark), and how many draws it had */
+} Slot;
+static VkInstance I; static VkPhysicalDevice PD; static VkDevice D; static VkQueue Q; static uint32_t QF;
+static VkPhysicalDeviceMemoryProperties MP; static VkPhysicalDeviceLimits LIM;
+#define MARKS 7
+static int clock_ok;                                      /* the card can say what time it is (see mark) */
+static void mark(int k);
+int vkr_place = -1; uint32_t *vkr_lent;
+static VkFormat ZF;                                       /* the depth's kind: whole numbers of 24 bits, or (AMD) floats */
+static int eds3;                                          /* the card changes its blending without a new pipeline */
+static int S = 1, lost, on;                               /* on: a picture is being recorded */
+static uint32_t turn = 1;
+static Slot slots[2]; static int cur;
+static Slot *L = &slots[0];
+static VkCommandBuffer C;                                 /* (the picture's main list) */
+static VkDescriptorSetLayout dsl; static VkPipelineLayout pl; static VkPipelineCache pcache;
+static VkShaderModule mods[VK_CODES];
+static VkSampler samp[36], s_lin, s_pt;
+static Img ec, ez, ecm, ezm, none, vel, velz, seen, hist[2], ecn, velo, aa_t, sm_e, sm_b, sm_area, sm_search, outs[2];
+static int MS = 1, ms_dirty, post, fresh_start = 1;
+static SetKept sets[SETS];
+static const VkFormat BGRA = VK_FORMAT_B8G8R8A8_UNORM;
+
+static int wrong(VkResult r) { if (r < 0) { lost = 1; return 1; } return 0; }
+
+/* ---- memory ---- */
+static int mem_type(uint32_t bits, uint32_t want)
+{
+    for (uint32_t i = 0; i < MP.memoryTypeCount; i++) if ((bits >> i & 1) && (MP.memoryTypes[i].propertyFlags & want) == want) return (int)i;
+    return -1;
+}
+/* kind: 0 the card reads it (its own memory when the processor can write there), 1 on the way to the card, 2 back from it */
+static int buf_make(VkDeviceSize n, int use, int kind, Buf *b)
+{
+    VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = (VkBufferUsageFlags)use};
+    memset(b, 0, sizeof *b);
+    if (wrong(vkCreateBuffer(D, &ci, NULL, &b->b))) return 0;
+    VkMemoryRequirements r;
+    vkGetBufferMemoryRequirements(D, b->b, &r);
+    const uint32_t vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, coh = vis | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const uint32_t tries[3][3] = {{coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, coh, coh}, {coh, coh, coh},
+                                  {coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, vis | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, coh}};
+    for (int t = 0; t < 3; t++) {
+        const int ty = mem_type(r.memoryTypeBits, tries[kind][t]);
+        if (ty < 0) continue;
+        VkMemoryAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r.size, .memoryTypeIndex = (uint32_t)ty};
+        if (vkAllocateMemory(D, &a, NULL, &b->mem) < 0) continue;
+        void *p = NULL;
+        if (vkBindBufferMemory(D, b->b, b->mem, 0) < 0 || vkMapMemory(D, b->mem, 0, VK_WHOLE_SIZE, 0, &p) < 0) { vkFreeMemory(D, b->mem, NULL); b->mem = VK_NULL_HANDLE; break; }
+        b->p = p; b->n = n; b->quick = (MP.memoryTypes[ty].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0; b->cached = !(MP.memoryTypes[ty].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        return 1;
+    }
+    vkDestroyBuffer(D, b->b, NULL);
+    memset(b, 0, sizeof *b);
+    lost = 1;
+    return 0;
+}
+static void buf_free(Buf *b)
+{
+    if (b->b) vkDestroyBuffer(D, b->b, NULL);
+    if (b->mem) vkFreeMemory(D, b->mem, NULL);
+    memset(b, 0, sizeof *b);
+}
+/* Pictures share big blocks of the card's memory (a card allows only some 4 000 separate pieces). */
+#define BLK ((VkDeviceSize)64 << 20)
+typedef struct { VkDeviceMemory mem; int type, nf; struct { VkDeviceSize at, len; } f[2048]; } Block;
+static Block *blocks[256]; static int nblocks;
+static int img_place(Img *m)
+{
+    VkMemoryRequirements r;
+    vkGetImageMemoryRequirements(D, m->i, &r);
+    int ty = mem_type(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ty < 0) ty = mem_type(r.memoryTypeBits, 0);
+    if (ty < 0) return 0;
+    VkMemoryAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r.size, .memoryTypeIndex = (uint32_t)ty};
+    m->blk = -1;
+    if (r.size > BLK / 4) return vkAllocateMemory(D, &a, NULL, &m->mem) >= 0 && vkBindImageMemory(D, m->i, m->mem, 0) >= 0;
+    for (int b = 0; b <= nblocks && b < 256; b++) {
+        if (b == nblocks) {
+            Block *n = calloc(1, sizeof *n);
+            if (!n) return 0;
+            a.allocationSize = BLK;
+            if (vkAllocateMemory(D, &a, NULL, &n->mem) < 0) { free(n); return 0; }
+            n->type = ty; n->nf = 1; n->f[0].at = 0; n->f[0].len = BLK;
+            blocks[nblocks++] = n;
+        }
+        Block *k = blocks[b];
+        if (k->type != ty || k->nf > 2040) continue;
+        for (int i = 0; i < k->nf; i++) {
+            const VkDeviceSize at = (k->f[i].at + r.alignment - 1) & ~(r.alignment - 1), end = k->f[i].at + k->f[i].len;
+            if (at + r.size > end) continue;
+            const VkDeviceSize from = k->f[i].at;
+            m->blk = b; m->at = from; m->len = at + r.size - from;   /* (the lost bytes before it belong to it) */
+            k->f[i].at = at + r.size; k->f[i].len = end - (at + r.size);
+            if (!k->f[i].len) { memmove(&k->f[i], &k->f[i + 1], (size_t)(k->nf - i - 1) * sizeof k->f[0]); k->nf--; }
+            return vkBindImageMemory(D, m->i, k->mem, at) >= 0;
+        }
+    }
+    return 0;
+}
+static void img_free(Img *m)
+{
+    if (m->v) vkDestroyImageView(D, m->v, NULL);
+    if (m->i) vkDestroyImage(D, m->i, NULL);
+    if (m->mem) vkFreeMemory(D, m->mem, NULL);
+    if (m->blk >= 0 && m->len) {
+        Block *k = blocks[m->blk];
+        int i = 0;
+        while (i < k->nf && k->f[i].at < m->at) i++;
+        const int join_l = i > 0 && k->f[i - 1].at + k->f[i - 1].len == m->at, join_r = i < k->nf && m->at + m->len == k->f[i].at;
+        if (join_l && join_r) { k->f[i - 1].len += m->len + k->f[i].len; memmove(&k->f[i], &k->f[i + 1], (size_t)(k->nf - i - 1) * sizeof k->f[0]); k->nf--; }
+        else if (join_l) k->f[i - 1].len += m->len;
+        else if (join_r) { k->f[i].at = m->at; k->f[i].len += m->len; }
+        else if (k->nf < 2048) { memmove(&k->f[i + 1], &k->f[i], (size_t)(k->nf - i) * sizeof k->f[0]); k->f[i].at = m->at; k->f[i].len = m->len; k->nf++; }
+    }
+    memset(m, 0, sizeof *m); m->blk = -1;
+}
+static int img_make(int w, int h, int levels, int samples, VkFormat f, int use, Img *m)
+{
+    const int depth = f == ZF;
+    memset(m, 0, sizeof *m); m->blk = -1;
+    m->w = w; m->h = h; m->levels = levels; m->now = VK_IMAGE_LAYOUT_UNDEFINED;
+    m->asp = !depth ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT | (f == VK_FORMAT_D24_UNORM_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = {(uint32_t)w, (uint32_t)h, 1},
+        .mipLevels = (uint32_t)levels, .arrayLayers = 1, .samples = (VkSampleCountFlagBits)samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = (VkImageUsageFlags)use};
+    if (vkCreateImage(D, &ci, NULL, &m->i) < 0 || !img_place(m)) { img_free(m); return 0; }
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = m->i, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
+        .subresourceRange = {depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)levels, 0, 1}};
+    if (vkCreateImageView(D, &vi, NULL, &m->v) < 0) { img_free(m); return 0; }
+    return 1;
+}
+/* Things the card may still be reading go when the picture they were last in is finished. */
+typedef struct { uint32_t turn; Img m; Buf b; Img *cell; } Trash;
+static Trash *trash; static int ntrash, mtrash;
+static Trash *bin(void)
+{
+    if (ntrash == mtrash) {
+        Trash *t = realloc(trash, (size_t)(mtrash + 256) * sizeof *t);
+        if (!t) { static Trash leak; return &leak; }
+        trash = t; mtrash += 256;
+    }
+    memset(&trash[ntrash], 0, sizeof *trash);
+    trash[ntrash].turn = turn; trash[ntrash].m.blk = -1;
+    return &trash[ntrash++];
+}
+static void bin_empty(uint32_t done)
+{
+    int k = 0;
+    for (int i = 0; i < ntrash; i++) {
+        if ((int32_t)(done - trash[i].turn) < 0) { trash[k++] = trash[i]; continue; }
+        img_free(&trash[i].m); buf_free(&trash[i].b); free(trash[i].cell);
+    }
+    ntrash = k;
+}
+static void *take(Arena *a, VkDeviceSize n, VkDeviceSize align, VkBuffer *b, uint32_t *off)
+{
+    if (a->n) {
+        VkDeviceSize at = (a->off + align - 1) / align * align;
+        while (at + n > a->c[a->cur].n) { if (++a->cur >= a->n) break; at = 0; }
+        if (a->cur < a->n) { a->off = at + n; *b = a->c[a->cur].b; *off = (uint32_t)at; return a->c[a->cur].p + at; }
+    }
+    if (a->n == CHUNKS) { a->cur = a->n - 1; lost = 1; return NULL; }
+    if (!buf_make(n > a->chunk ? n : a->chunk, a->use, a->kind, &a->c[a->n])) { a->cur = a->n ? a->n - 1 : 0; return NULL; }
+    a->cur = a->n++; a->off = n; *b = a->c[a->cur].b; *off = 0;
+    return a->c[a->cur].p;
+}
+static void arena_again(Arena *a)                         /* (unusually big pieces aren't kept) */
+{
+    int k = 0;
+    for (int i = 0; i < a->n; i++) { if (a->c[i].n > a->chunk || i >= 32) buf_free(&a->c[i]); else a->c[k++] = a->c[i]; }
+    a->n = k; a->cur = 0; a->off = 0;
+}
+
+/* ---- what a picture is used for: the card finishes the one before the other ---- */
+static void img_to(VkCommandBuffer c, Img *m, VkImageLayout to)
+{
+    static const struct { VkImageLayout l; VkPipelineStageFlags2 s; VkAccessFlags2 a; } how[6] = {
+        {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0},
+        {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT},
+        {VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT},
+        {VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+        {VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT},
+        {VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT}};
+    if (m->now == to && (to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || to == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) return;
+    int f = 0, t = 0;
+    for (int i = 0; i < 6; i++) { if (how[i].l == m->now) f = i; if (how[i].l == to) t = i; }
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = how[f].s, .srcAccessMask = how[f].a, .dstStageMask = how[t].s,
+        .dstAccessMask = how[t].a, .oldLayout = m->now, .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = m->i, .subresourceRange = {m->asp, 0, (uint32_t)m->levels, 0, 1}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(c, &d);
+    m->now = to;
+}
+static int img_fill(Img *m, const void *px, size_t n)     /* its picture, and the smaller versions of it (put before this picture's drawing) */
+{
+    VkBuffer b; uint32_t off;
+    void *p = take(&L->stage, n, 16, &b, &off);
+    if (!p) return 0;
+    memcpy(p, px, n);
+    img_to(L->up, m, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy r = {.bufferOffset = off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {(uint32_t)m->w, (uint32_t)m->h, 1}};
+    vkCmdCopyBufferToImage(L->up, b, m->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    VkImageMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = m->i,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &mb};
+    int w = m->w, h = m->h;
+    for (int l = 1; l < m->levels; l++) {
+        const int w2 = w > 1 ? w / 2 : 1, h2 = h > 1 ? h / 2 : 1;
+        mb.subresourceRange.baseMipLevel = (uint32_t)l - 1;
+        vkCmdPipelineBarrier2(L->up, &d);
+        VkImageBlit k = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)l - 1, 0, 1}, .srcOffsets = {{0, 0, 0}, {w, h, 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)l, 0, 1}, .dstOffsets = {{0, 0, 0}, {w2, h2, 1}}};
+        vkCmdBlitImage(L->up, m->i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &k, VK_FILTER_LINEAR);
+        w = w2; h = h2;
+    }
+    if (m->levels > 1) {                                  /* the last level is still a target: the same as the others, then all of them at once */
+        mb.subresourceRange.baseMipLevel = (uint32_t)m->levels - 1;
+        vkCmdPipelineBarrier2(L->up, &d);
+        m->now = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+    img_to(L->up, m, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return 1;
+}
+
+/* ---- how the card mixes a pixel with what is there (see blend_of in recomp_gpu.c) ---- */
+static void blend_of(int b, VkPipelineColorBlendAttachmentState *o)
+{
+    static const int sf[8] = {VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA};
+    static const int df[8] = {VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA};
+    int s = sf[b >> 6 & 7], d = df[b >> 9 & 7], seen = b & 16;
+    if (!seen) {                                          /* a picture without see-through counts as solid */
+        s = s == VK_BLEND_FACTOR_DST_ALPHA ? VK_BLEND_FACTOR_ONE : s == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA ? VK_BLEND_FACTOR_ZERO : s;
+        d = d == VK_BLEND_FACTOR_DST_ALPHA ? VK_BLEND_FACTOR_ONE : d == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA ? VK_BLEND_FACTOR_ZERO : d;
+    }
+    int sa = s == VK_BLEND_FACTOR_DST_COLOR ? (seen ? VK_BLEND_FACTOR_DST_ALPHA : VK_BLEND_FACTOR_ONE) : s == VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR ? (seen ? VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA : VK_BLEND_FACTOR_ZERO) : s;
+    int da = d == VK_BLEND_FACTOR_SRC_COLOR ? VK_BLEND_FACTOR_SRC1_ALPHA : d == VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR ? VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA : d;
+    int op = VK_BLEND_OP_ADD, opa = op;
+    if (b & 2) { s = d = sa = da = VK_BLEND_FACTOR_ONE; op = opa = VK_BLEND_OP_REVERSE_SUBTRACT; }
+    if (b & 32) { sa = VK_BLEND_FACTOR_ONE; da = VK_BLEND_FACTOR_ZERO; opa = VK_BLEND_OP_ADD; }
+    memset(o, 0, sizeof *o);
+    o->blendEnable = b & 1;
+    o->srcColorBlendFactor = (VkBlendFactor)s; o->dstColorBlendFactor = (VkBlendFactor)d; o->colorBlendOp = (VkBlendOp)op;
+    o->srcAlphaBlendFactor = (VkBlendFactor)sa; o->dstAlphaBlendFactor = (VkBlendFactor)da; o->alphaBlendOp = (VkBlendOp)opa;
+    o->colorWriteMask = (VkColorComponentFlags)((b & 4 ? 7 : 0) | (b & 8));
+}
+/* One pipeline: the programs, their fixed numbers, and what they draw into. The rest changes while drawing. */
+static VkPipeline pipe_make(int vs, int ps, const int32_t *spec, int nspec, VkFormat col, VkFormat dep, int samples, const VkPipelineColorBlendAttachmentState *mix, int game)
+{
+    VkSpecializationMapEntry me[69];
+    VkSpecializationInfo si = {(uint32_t)nspec, me, (size_t)nspec * 4, spec};
+    for (int i = 0; i < nspec; i++) { me[i].constantID = (uint32_t)i; me[i].offset = (uint32_t)i * 4; me[i].size = 4; }
+    VkPipelineShaderStageCreateInfo st[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = mods[vs], .pName = vk_code[vs].entry},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = mods[ps], .pName = vk_code[ps].entry, .pSpecializationInfo = nspec ? &si : NULL}};
+    /* (game: 0 no points, 1 the game's, 2 with their last places) */
+    VkVertexInputBindingDescription vb[2] = {{0, VERT, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 16, VK_VERTEX_INPUT_RATE_VERTEX}};
+    VkVertexInputAttributeDescription va[12] = {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16}, {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32}};
+    for (uint32_t i = 0; i < 8; i++) { va[3 + i].location = 3 + i; va[3 + i].binding = 0; va[3 + i].format = VK_FORMAT_R32G32B32_SFLOAT; va[3 + i].offset = 48 + 12 * i; }
+    va[11].location = 11; va[11].binding = 1; va[11].format = VK_FORMAT_R32G32B32A32_SFLOAT; va[11].offset = 0;
+    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = (uint32_t)game,
+        .pVertexBindingDescriptions = vb, .vertexAttributeDescriptionCount = game == 2 ? 12 : game ? 11 : 0, .pVertexAttributeDescriptions = va};
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    /* (depthClamp: a depth outside the range is held at its end, nothing is cut there - as with recomp_gpu.c's states) */
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .depthClampEnable = VK_TRUE, .polygonMode = VK_POLYGON_MODE_FILL,
+        .frontFace = VK_FRONT_FACE_CLOCKWISE, .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)samples};
+    VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = col != VK_FORMAT_UNDEFINED, .pAttachments = mix};
+    VkDynamicState dy[9] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT, VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT};
+    VkPipelineDynamicStateCreateInfo di = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = game == 1 && eds3 ? 9 : 6, .pDynamicStates = dy};
+    const VkFormat cols[2] = {col, BGRA}; VkPipelineColorBlendAttachmentState mix2[2];
+    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = col != VK_FORMAT_UNDEFINED, .pColorAttachmentFormats = cols, .depthAttachmentFormat = dep};
+    if (ps == VK_CODE_ps_taa) { mix2[0] = mix2[1] = *mix; cb.pAttachments = mix2; cb.attachmentCount = ri.colorAttachmentCount = 2; }   /* (the history, and the game's picture beside it) */
+    VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &di, .layout = pl};
+    VkPipeline p = VK_NULL_HANDLE;
+    return vkCreateGraphicsPipelines(D, pcache, 1, &gi, NULL, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
+}
+static VkPipeline game_pipe(int ps, const int32_t *spec, int nspec, int blend)
+{
+    VkPipelineColorBlendAttachmentState mix;
+    blend_of(blend, &mix);
+    return pipe_make(VK_CODE_vs_draw, ps, spec, nspec, BGRA, ZF, MS, &mix, 1);
+}
+static VkPipeline general(int one, int blend)             /* the two programs that can draw every set-up */
+{
+    static VkPipeline had[2][4096];
+    blend = eds3 ? 0 : blend & 4095;
+    VkPipeline *p = &had[one][blend];
+    if (!*p && !(*p = game_pipe(one ? VK_CODE_ps_one : VK_CODE_ps_draw, NULL, 0, blend))) lost = 1;
+    return *p;
+}
+static VkPipeline quad_pipe(int vs, int ps, VkFormat col, VkFormat dep, int samples, int mask)   /* the programs that cover a whole picture */
+{
+    static struct { int vs, ps, samples, mask; VkFormat col, dep; VkPipeline p; } had[64];
+    static int n;
+    for (int i = 0; i < n; i++) if (had[i].vs == vs && had[i].ps == ps && had[i].col == col && had[i].dep == dep && had[i].samples == samples && had[i].mask == mask) return had[i].p;
+    VkPipelineColorBlendAttachmentState mix = {.colorWriteMask = (VkColorComponentFlags)mask};
+    VkPipeline p = pipe_make(vs, ps, NULL, 0, col, dep, samples, &mix, 0);
+    if (!p || n == 64) { lost = 1; return p; }
+    had[n].vs = vs; had[n].ps = ps; had[n].col = col; had[n].dep = dep; had[n].samples = samples; had[n].mask = mask; had[n].p = p; n++;
+    return p;
+}
+/* Programs made for one set-up each (see spec_get in recomp_gpu.c): here the finished program gets the set-up's numbers
+   as constants and the card's driver drops all the rest. A helper thread builds them; until one is there, the general
+   program draws. */
+#define SP_N 4096
+#define SP_K 71
+typedef struct { int32_t k[SP_K]; int nk; volatile LONG state; VkPipeline p; } Spec;   /* state: 1 waiting, 3 ready, 4 failed */
+static Spec sp_tab[SP_N];
+static int sp_q[SP_N]; static volatile LONG sp_qw, sp_qr;
+static HANDLE sp_wake, sp_thr;
+static int sp_off;
+static DWORD WINAPI sp_worker(LPVOID u)
+{
+    (void)u;
+    for (;;) {
+        if (sp_qr == sp_qw) { WaitForSingleObject(sp_wake, 200); continue; }
+        Spec *e = &sp_tab[sp_q[sp_qr % SP_N]];
+        int32_t c[69] = {0};
+        memcpy(c, e->k + 1, (size_t)(e->nk - 1) * 4);
+        e->p = game_pipe(VK_CODE_ps_spec, c, 69, e->k[0]);
+        InterlockedExchange(&e->state, e->p ? 3 : 4);
+        InterlockedIncrement(&sp_qr);
+    }
+    return 0;
+}
+static VkPipeline spec_get(const GpuDraw *d, int blend)
+{
+    if (sp_off || d->ind[0] || d->m0[0] < 1 || d->m0[0] > 16) return VK_NULL_HANDLE;
+    int32_t k[SP_K]; int nk = 0;
+    k[nk++] = eds3 ? 0 : blend & 4095;
+    k[nk++] = d->m0[0]; k[nk++] = d->m0[1]; k[nk++] = d->m0[2]; k[nk++] = d->m0[3]; k[nk++] = d->ind[2];
+    for (int n = 0; n < d->m0[0]; n++) for (int j = 0; j < 4; j++) k[nk++] = d->st[n * 2][j];
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < nk; i++) { h ^= (uint32_t)k[i]; h *= 16777619u; }
+    for (int t = 0; t < 32; t++) {
+        Spec *e = &sp_tab[(h + (uint32_t)t) % SP_N];
+        if (!e->state) {                                  /* new: to the helper thread */
+            if (sp_qw - sp_qr >= SP_N - 1) return VK_NULL_HANDLE;
+            if (!sp_thr) { sp_wake = CreateEventA(NULL, FALSE, FALSE, NULL); sp_thr = CreateThread(NULL, 0, sp_worker, NULL, 0, NULL); if (sp_thr) SetThreadPriority(sp_thr, THREAD_PRIORITY_BELOW_NORMAL); }
+            memcpy(e->k, k, (size_t)nk * sizeof *k); e->nk = nk; e->state = 1;
+            sp_q[sp_qw % SP_N] = (int)((h + (uint32_t)t) % SP_N);
+            InterlockedIncrement(&sp_qw);
+            if (sp_wake) SetEvent(sp_wake);
+            return VK_NULL_HANDLE;
+        }
+        if (e->nk != nk || memcmp(e->k, k, (size_t)nk * sizeof *k)) continue;
+        return e->state == 3 ? e->p : VK_NULL_HANDLE;
+    }
+    return VK_NULL_HANDLE;
+}
+
+/* ---- the textures, looks at them and numbers a program gets ---- */
+static VkDescriptorSet set_of(const VkImageView *v, const VkSampler *s, VkBuffer ub)
+{
+    uint64_t key[17];
+    for (int i = 0; i < 8; i++) { key[i] = (uint64_t)(v[i] ? v[i] : none.v); key[8 + i] = (uint64_t)(s[i] ? s[i] : s_lin); }
+    key[16] = (uint64_t)ub;
+    uint64_t h = 0;
+    for (int i = 0; i < 17; i++) h = (h ^ key[i]) * 0x9E3779B97F4A7C15ull, h ^= h >> 29;
+    SetKept *old = NULL;
+    for (uint32_t t = 0; t < 8; t++) {
+        SetKept *e = &sets[(h + t) % SETS];
+        if (e->used != turn) { if (!old) old = e; break; }
+        if (!memcmp(e->key, key, sizeof key)) return e->s;
+    }
+    if (!old) old = &sets[h % SETS];
+    if (!L->dpleft) {
+        if (L->dpi == L->ndp) {
+            if (L->ndp == 64) { lost = 1; return VK_NULL_HANDLE; }
+            VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024 * 2}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024 * 8}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024 * 8}};
+            VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1024, .poolSizeCount = 3, .pPoolSizes = ps};
+            if (wrong(vkCreateDescriptorPool(D, &ci, NULL, &L->dp[L->ndp]))) return VK_NULL_HANDLE;
+            L->ndp++;
+        }
+        L->dpi++; L->dpleft = 1024;
+    }
+    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = L->dp[L->dpi - 1], .descriptorSetCount = 1, .pSetLayouts = &dsl};
+    VkDescriptorSet r;
+    if (wrong(vkAllocateDescriptorSets(D, &ai, &r))) return VK_NULL_HANDLE;
+    L->dpleft--;
+    VkDescriptorImageInfo im[8], sm[8];
+    memset(im, 0, sizeof im); memset(sm, 0, sizeof sm);
+    for (int i = 0; i < 8; i++) { im[i].imageView = v[i] ? v[i] : none.v; im[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; sm[i].sampler = s[i] ? s[i] : s_lin; }
+    VkDescriptorBufferInfo bi[2] = {{ub, 0, sizeof(GpuDraw)}, {ub, 0, 64}};
+    VkWriteDescriptorSet w[18];
+    memset(w, 0, sizeof w);
+    for (int i = 0; i < 18; i++) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = r; w[i].descriptorCount = 1;
+        if (i < 2) { w[i].dstBinding = (uint32_t)i; w[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; w[i].pBufferInfo = &bi[i]; }
+        else if (i < 10) { w[i].dstBinding = 10 + (uint32_t)i - 2; w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; w[i].pImageInfo = &im[i - 2]; }
+        else { w[i].dstBinding = 20 + (uint32_t)i - 10; w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; w[i].pImageInfo = &sm[i - 10]; }
+    }
+    vkUpdateDescriptorSets(D, 18, w, 0, NULL);
+    memcpy(old->key, key, sizeof key); old->s = r; old->used = turn;
+    return r;
+}
+static VkSampler samp_make(int linear, int aniso, VkSamplerAddressMode u, VkSamplerAddressMode v, float maxlod)
+{
+    VkSamplerCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST, .minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .mipmapMode = aniso ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = u, .addressModeV = v, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .anisotropyEnable = aniso > 1, .maxAnisotropy = aniso > 1 ? (float)aniso : 1.f, .maxLod = maxlod};
+    if (ci.maxAnisotropy > LIM.maxSamplerAnisotropy) ci.maxAnisotropy = LIM.maxSamplerAnisotropy;
+    VkSampler s = VK_NULL_HANDLE;
+    wrong(vkCreateSampler(D, &ci, NULL, &s));
+    return s;
+}
+static VkSampler sampler_of(const GpuTex *t)
+{
+    static const VkSamplerAddressMode am[3] = {VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT};
+    int ws = t->wrap_s % 3, wt = t->wrap_t % 3, k = (t->smooth ? (t->mips ? 3 : 2) : t->mips ? 1 : 0) * 9 + ws * 3 + wt;
+    if (!samp[k]) samp[k] = samp_make(t->smooth, t->smooth && t->mips ? (gpu_aniso < 1 ? 1 : gpu_aniso > 16 ? 16 : gpu_aniso) : 0, am[ws], am[wt], t->mips ? 20.f : 0.f);
+    return samp[k];
+}
+
+/* ---- where the card draws to ---- */
+static int in_pass, quad_on = 1;                          /* in_pass: 1 the game's picture, 2 another; quad_on: the game's state must be set again */
+static struct { VkPipeline p; int cull, depth, blend; int32_t box[4]; } last;   /* (what is set already) */
+static void pass_end(void) { if (in_pass) { vkCmdEndRendering(C); in_pass = 0; } }
+static void view(int w, int h)
+{
+    VkViewport v = {0, (float)h, (float)w, -(float)h, 0, 1};   /* (upside down against Direct3D: turned back here) */
+    VkRect2D r = {{0, 0}, {(uint32_t)w, (uint32_t)h}};
+    vkCmdSetViewport(C, 0, 1, &v); vkCmdSetScissor(C, 0, 1, &r);
+}
+static Img *second;                                       /* the next pass draws into this one too */
+static void pass_begin(Img *col, Img *dep, int clear, int w, int h, int kind)
+{
+    pass_end();
+    if (second) img_to(C, second, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (col) img_to(C, col, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (dep) img_to(C, dep, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo c = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = col ? col->v : VK_NULL_HANDLE, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = clear == 2 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingAttachmentInfo z = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dep ? dep->v : VK_NULL_HANDLE, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .loadOp = clear == 3 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    if (clear == 3) { c.clearValue.color.float32[0] = c.clearValue.color.float32[1] = 10000.f; z.clearValue.depthStencil.depth = 1.f; }   /* (the motion: unknown, and farthest) */
+    VkRenderingInfo r = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {(uint32_t)w, (uint32_t)h}}, .layerCount = 1, .colorAttachmentCount = col != NULL,
+        .pColorAttachments = &c, .pDepthAttachment = dep ? &z : NULL};
+    VkRenderingAttachmentInfo cc[2] = {c, c};
+    if (second) { cc[1].imageView = second->v; r.pColorAttachments = cc; r.colorAttachmentCount = 2; second = NULL; }
+    vkCmdBeginRendering(C, &r);
+    view(w, h);
+    in_pass = kind; quad_on = 1;
+}
+static void to_draw(void)
+{
+    ms_dirty = 1;
+    if (in_pass != 1) pass_begin(MS > 1 ? &ecm : &ec, MS > 1 ? &ezm : &ez, 0, EW * S, EH * S, 1);
+    if (!quad_on) return;
+    VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(C, 0, 1, &L->vb.b, &zero);
+    vkCmdBindIndexBuffer(C, L->ib.b, 0, VK_INDEX_TYPE_UINT32);
+    memset(&last, 0, sizeof last); last.cull = last.depth = last.blend = -1; last.box[2] = -1;
+    quad_on = 0;
+}
+static void depth_state(int z)                            /* 1 on, 2.. how to compare, 16 write */
+{
+    z &= 31;
+    if (!(z & 1)) z = 0;
+    vkCmdSetDepthTestEnable(C, z & 1); vkCmdSetDepthWriteEnable(C, (z & 16) != 0); vkCmdSetDepthCompareOp(C, (VkCompareOp)(z >> 1 & 7));   /* (both count alike) */
+}
+static void scissor(int x0, int y0, int x1, int y1)       /* (Vulkan wants the box inside the picture) */
+{
+    const int W = EW * S, H = EH * S;
+    x0 = x0 < 0 ? 0 : x0 > W ? W : x0; y0 = y0 < 0 ? 0 : y0 > H ? H : y0; x1 = x1 < x0 ? x0 : x1 > W ? W : x1; y1 = y1 < y0 ? y0 : y1 > H ? H : y1;
+    VkRect2D r = {{x0, y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}};
+    vkCmdSetScissor(C, 0, 1, &r);
+}
+static VkDescriptorSet set_now; static uint32_t off_now;   /* (what is bound: the motion pass uses it once more) */
+static int bind(const VkImageView *v, const VkSampler *s, const void *data, size_t n, int which)
+{
+    VkBuffer b; uint32_t off;
+    const VkDeviceSize al = LIM.minUniformBufferOffsetAlignment > 16 ? LIM.minUniformBufferOffsetAlignment : 16;
+    void *p = take(&L->uni, n < 256 ? 256 : n, al, &b, &off);
+    if (!p) return 0;
+    memcpy(p, data, n);
+    VkDescriptorSet d = set_of(v, s, b);
+    if (!d) return 0;
+    uint32_t o[2] = {which ? 0 : off, which ? off : 0};
+    set_now = d; off_now = off;
+    vkCmdBindDescriptorSets(C, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &d, 2, o);
+    return 1;
+}
+static int32_t rest[16];
+static void quad(int vs, int ps, VkFormat col, VkFormat dep, int samples, int mask, int depth, const VkImageView *v)   /* one triangle over all of it */
+{
+    static const VkSampler none_s[8];
+    static const VkImageView none_v[8];
+    VkSampler s[8]; memcpy(s, none_s, sizeof s); s[0] = s_lin; s[1] = s_pt;
+    VkPipeline p = quad_pipe(vs, ps, col, dep, samples, mask);
+    quad_on = 1;
+    if (!p || !bind(v ? v : none_v, s, rest, sizeof rest, 1)) return;
+    vkCmdBindPipeline(C, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdSetCullMode(C, VK_CULL_MODE_NONE);
+    depth_state(depth);
+    vkCmdDraw(C, 3, 1, 0, 0);
+}
+static void ms_resolve(void)                              /* MSAA: the many-sample picture and depth into ec and ez */
+{
+    if (MS < 2 || !ms_dirty) return;
+    ms_dirty = 0;
+    pass_end();
+    img_to(C, &ecm, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); img_to(C, &ec, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageResolve r = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {(uint32_t)(EW * S), (uint32_t)(EH * S), 1}};
+    vkCmdResolveImage(C, ecm.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ec.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    img_to(C, &ezm, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    memset(rest, 0, sizeof rest);
+    pass_begin(NULL, &ez, 0, EW * S, EH * S, 2);
+    VkImageView v[8] = {VK_NULL_HANDLE}; v[2] = ezm.v;
+    quad(VK_CODE_vs_quad, VK_CODE_ps_zres, VK_FORMAT_UNDEFINED, ZF, 1, 0, 1 | 7 << 1 | 16, v);
+    pass_end();
+}
+static void post_pass(int vs, int ps, Img *to, VkFormat f, int clear, Img *const *in)
+{
+    VkImageView v[8] = {VK_NULL_HANDLE};
+    pass_end();
+    for (int i = 0; i < 5; i++) if (in[i]) { img_to(C, in[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); v[i] = in[i]->v; }
+    pass_begin(to, NULL, clear ? 1 : 2, EW * S, EH * S, 2);
+    quad(vs, ps, f, VK_FORMAT_UNDEFINED, 1, 15, 0, v);
+    pass_end();
+}
+static Img *post_run(void)                                /* FXAA / SMAA over the finished picture: what to show */
+{
+    if (!post) return &ec;
+    memset(rest, 0, sizeof rest);
+    float *c = (float *)&rest[12];
+    c[0] = 1.f / (float)(EW * S); c[1] = 1.f / (float)(EH * S); c[2] = (float)(EW * S); c[3] = (float)(EH * S);
+    Img *a[5] = {&ec}, *b[5] = {NULL, &sm_e, NULL, &sm_area, &sm_search}, *d[5] = {&ec, NULL, &sm_b};
+    if (post == 1) { post_pass(VK_CODE_vs_quad, VK_CODE_ps_fxaa, &aa_t, BGRA, 0, a); return &aa_t; }
+    post_pass(VK_CODE_vs_se, VK_CODE_ps_se, &sm_e, VK_FORMAT_R8G8_UNORM, 1, a);
+    post_pass(VK_CODE_vs_sb, VK_CODE_ps_sb, &sm_b, VK_FORMAT_R8G8B8A8_UNORM, 1, b);
+    post_pass(VK_CODE_vs_sn, VK_CODE_ps_sn, &aa_t, BGRA, 0, d);
+    return &aa_t;
+}
+
+/* ---- motion ----
+   A picture of its own, as fine as the game's: how far what is seen at each pixel moved since the last picture (x, y in the
+   Wii's pixels; 10000: not known). The blending of the game's draws leaves no room for a second picture beside theirs, so
+   what covers the picture for good (what writes depth, and the backdrop before it) is noted while it is drawn and drawn
+   once more at the end, with a depth of its own - then it doesn't matter what became of the real one on the way. */
+typedef struct { VkDescriptorSet s; uint32_t off, z; int kind, cull, depth, test, first, n; int32_t box[4]; } Again;   /* kind: 0 a clear, 1 triangles */
+static Again *again; static int nagain, cagain;
+static int taa, hist_i, hist_ok, scene_done;              /* TAA: on; the history written last, usable; this picture's 3D is over */
+static float jit0[2];                                     /* ... and the last one's (velo: its motion) */
+static int velk = 1;                                      /* the motion is this many times coarser than the picture (each way) */
+static float jit[2];                                      /* ... this picture's shift, in the Wii's pixels */
+static int moving, solid_yet;                             /* moving: this picture has its points' last places; solid_yet: 3D with depth was drawn */
+static struct { int take, solid, reset; Again a; } mv_st;  /* the set-up in use, for the motion pass */
+static Again *again_new(void)
+{
+    if (nagain == cagain) { Again *a = realloc(again, (size_t)(cagain + 1024) * sizeof *a); if (!a) return NULL; again = a; cagain += 1024; }
+    return &again[nagain++];
+}
+static void motion_state(const GpuDraw *d, int depth, const int *box)
+{
+    const int persp = d->ind[3] & 4, zon = depth & 1, fn = depth >> 1 & 7, wr = zon && (depth & 16), l = d->m0[1], a0 = d->m0[2], a1 = d->m0[3];
+    mv_st.solid = persp && wr;
+    mv_st.reset = !persp && wr && fn == 7;                /* a flat picture over everything, at a set depth: the game's way to clear */
+    mv_st.take = wr || (persp && !solid_yet && (!zon || fn == 7));
+    if (!mv_st.take) return;
+    Again *a = &mv_st.a;
+    a->kind = 1; a->s = set_now; a->off = off_now; a->cull = d->ind[3] & 3; a->depth = depth;
+    a->test = !((a0 == 7 && a1 == 7 && l != 2) || (l == 1 && (a0 == 7 || a1 == 7)));   /* (pixels can be left out by their alpha) */
+    memcpy(a->box, box, sizeof a->box);
+}
+static void motion_draw(int first, int n)
+{
+    if (!mv_st.take) return;
+    if (mv_st.solid) solid_yet = 1; else if (mv_st.reset) solid_yet = 0;
+    Again *a = nagain ? &again[nagain - 1] : NULL;
+    if (a && a->kind == 1 && a->s == mv_st.a.s && a->off == mv_st.a.off && a->first + a->n == first) { a->n += n; return; }
+    if (!(a = again_new())) return;
+    *a = mv_st.a; a->first = first; a->n = n;
+}
+static VkPipeline move_pipe(int test)
+{
+    static VkPipeline p[2];
+    static const VkPipelineColorBlendAttachmentState mix = {.colorWriteMask = 3};
+    if (!p[test] && !(p[test] = pipe_make(VK_CODE_vs_move, test ? VK_CODE_ps_movt : VK_CODE_ps_move, NULL, 0, VK_FORMAT_R32G32_SFLOAT, ZF, 1, &mix, 2))) lost = 1;
+    return p[test];
+}
+static void motion_pass(void)
+{
+    velk = S >= 3 || getenv("TFU2_HALFMV") ? 2 : 1;                                /* (fine enough: it only says where a pixel came from) */
+    const int W = EW * S / velk, H = EH * S / velk, U = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!vel.i && (!img_make(W, H, 1, 1, VK_FORMAT_R32G32_SFLOAT, U | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &vel) ||
+                   !img_make(W, H, 1, 1, ZF, U | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &velz))) { img_free(&vel); gpu_show_motion = 0; return; }
+    scene_done = 1;
+    if (taa) {
+        if (!velo.i && !img_make(W, H, 1, 1, VK_FORMAT_R32G32_SFLOAT, U | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &velo)) { taa = 0; return; }
+        const Img t = vel; vel = velo; velo = t;
+    }
+    pass_begin(&vel, &velz, 3, W, H, 2);
+    float *c = (float *)&rest[12];
+    for (int i = 0; i < nagain; i++) {
+        const Again *a = &again[i];
+        if (a->kind == 0) {
+            memset(rest, 0, sizeof rest);
+            rest[8] = -1; rest[4] = (int32_t)a->z; c[0] = c[1] = 10000.f;
+            scissor(a->box[0] / velk, a->box[1] / velk, (a->box[2] + velk - 1) / velk, (a->box[3] + velk - 1) / velk);
+            quad(VK_CODE_vs_quad, VK_CODE_ps_fill, VK_FORMAT_R32G32_SFLOAT, ZF, 1, 3, 1 | 7 << 1 | 16, NULL);
+            continue;
+        }
+        if (quad_on) {
+            VkBuffer b[2] = {L->vb.b, L->mb.b}; const VkDeviceSize zero[2] = {0, 0};
+            vkCmdBindVertexBuffers(C, 0, 2, b, zero);
+            vkCmdBindIndexBuffer(C, L->ib.b, 0, VK_INDEX_TYPE_UINT32);
+            quad_on = 0;
+        }
+        const VkPipeline p = move_pipe(a->test);
+        if (!p) return;
+        const uint32_t o[2] = {a->off, 0};
+        vkCmdBindPipeline(C, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdBindDescriptorSets(C, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &a->s, 2, o);
+        vkCmdSetCullMode(C, a->cull == 1 ? VK_CULL_MODE_BACK_BIT : a->cull == 2 ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
+        depth_state(a->depth);
+        scissor(a->box[0] * S / velk, a->box[1] * S / velk, ((a->box[2] + 1) * S + velk - 1) / velk, ((a->box[3] + 1) * S + velk - 1) / velk);
+        vkCmdDrawIndexed(C, (uint32_t)a->n * 3, 1, (uint32_t)a->first * 3, 0, 0);
+    }
+    pass_end();
+}
+static Img *motion_look(Img *under)                       /* the motion, coloured by its direction, over a pale picture */
+{
+    if (!seen.i && !img_make(EW * S, EH * S, 1, 1, BGRA, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &seen)) return under;
+    img_to(C, under, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); img_to(C, &vel, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    pass_begin(&seen, NULL, 2, EW * S, EH * S, 2);
+    VkImageView v[8] = {under->v, vel.v};
+    memset(rest, 0, sizeof rest);
+    ((float *)rest)[12] = jit[0]; ((float *)rest)[13] = jit[1]; ((float *)rest)[14] = (float)velk;
+    quad(VK_CODE_vs_quad, VK_CODE_ps_see, BGRA, VK_FORMAT_UNDEFINED, 1, 15, 0, v);
+    pass_end();
+    return &seen;
+}
+/* ---- temporal anti-aliasing ----
+   Every picture is drawn a fraction of a pixel off the last one (jit: eight places in turn), and mixed into what the ones
+   before added up to, taken from where each pixel was then (the motion): over a few pictures every edge has been looked at
+   in many places. What the history says is held to the colours now around the pixel, so that it can't leave trails. All
+   this happens when the picture's 3D is done and the flat things on top (the HUD) are still to come: those stay as sharp
+   as they are drawn. */
+void vkr_scene_end(void)
+{
+    if (!moving || lost || scene_done) return;
+    const int W = EW * S, H = EH * S;
+    pass_end(); mark(1);
+    motion_pass(); mark(2);
+    if (!taa || lost || !vel.i) return;
+    for (int i = 0; i < 2; i++) if (!hist[i].i && !img_make(W, H, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &hist[i])) { taa = 0; return; }
+    if (!ecn.i && !img_make(W, H, 1, 1, BGRA, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &ecn)) { taa = 0; return; }
+    Img *was = &hist[hist_i], *to = &hist[hist_i ^ 1];
+    const int start = !hist_ok || gpu_cut;
+    if (start) was = &none;
+    img_to(C, &ec, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); img_to(C, &vel, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    img_to(C, &velz, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); img_to(C, was, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!start) img_to(C, &velo, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    second = &ecn;
+    pass_begin(to, NULL, 2, W, H, 2);
+    memset(rest, 0, sizeof rest);
+    float *c = (float *)&rest[12];
+    c[0] = jit[0]; c[1] = jit[1]; c[2] = (float)S; c[3] = (float)(start + (velk == 2 ? 2 : 0));
+    VkImageView v[8] = {ec.v, vel.v, velz.v, was->v, start ? none.v : velo.v};
+    memcpy(rest, jit0, sizeof jit0); memcpy(jit0, jit, sizeof jit);
+    quad(VK_CODE_vs_quad, VK_CODE_ps_taa, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_UNDEFINED, 1, 15, 0, v);
+    pass_end();
+    const Img t = ec; ec = ecn; ecn = t;                  /* what came out is the game's picture from here on */
+    hist_i ^= 1; hist_ok = 1; mark(3);
+}
+float *vkr_motion(int nv)
+{
+    const VkDeviceSize a = (VkDeviceSize)(nv < 1 ? 1 : nv) * 16;
+    if (!on) return NULL;
+    if (a > L->mb.n) { buf_free(&L->mb); if (!buf_make(a + a / 2 < (1u << 20) ? 1u << 20 : a + a / 2, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 0, &L->mb)) return NULL; }
+    moving = 1;
+    return (float *)L->mb.p;
+}
+
+/* ---- the start ---- */
+static int note_no(char *note, size_t n, const char *why) { snprintf(note, n, "%s", why); return 0; }
+static struct { const uint32_t *p; uint32_t n; } code[VK_CODES];
+static int code_load(char *note, size_t n)                /* native_vulkan.bin: "TFU2VK1\n", VK_SUM, how many; each one's name (16) and size; then all of them */
+{
+    FILE *f = fopen(gpu_vk_file, "rb");
+    if (!f) return note_no(note, n, "native_vulkan.bin is not there; starting the game from the launcher makes it");
+    fseek(f, 0, SEEK_END);
+    const long size = ftell(f);
+    const size_t head = 16 + VK_CODES * 20;
+    uint8_t *b = size >= (long)head && size < 16 << 20 ? malloc((size_t)size) : NULL;
+    fseek(f, 0, SEEK_SET);
+    const int ok = b && fread(b, 1, (size_t)size, f) == (size_t)size;
+    fclose(f);
+    if (!ok || memcmp(b, "TFU2VK1\n", 8)) { free(b); return note_no(note, n, "native_vulkan.bin is damaged; delete it and start the game from the launcher"); }
+    uint32_t v[2];
+    memcpy(v, b + 8, 8);
+    if (v[0] != VK_SUM || v[1] != VK_CODES) { free(b); return note_no(note, n, "native_vulkan.bin is from another version; starting the game from the launcher makes it again"); }
+    size_t at = head;
+    for (int i = 0; i < VK_CODES; i++) {
+        const uint8_t *e = b + 16 + i * 20;
+        uint32_t len, first = 0;
+        memcpy(&len, e + 16, 4);
+        if (len >= 20 && !(len & 3) && len <= (size_t)size - at) memcpy(&first, b + at, 4);
+        if (first != 0x07230203u || strncmp((const char *)e, vk_code[i].name, 16)) { free(b); return note_no(note, n, "native_vulkan.bin is damaged; delete it and start the game from the launcher"); }
+        code[i].p = (const uint32_t *)(b + at); code[i].n = len; at += len;   /* (head is a multiple of 4) */
+    }
+    return 1;
+}
+static int parts(char *note, size_t n, const char *name)
+{
+    const int W = EW * S, H = EH * S, T = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    snprintf(note, n, "Vulkan on %s: a part could not be set up", name);
+    for (int i = 0; i < VK_CODES; i++) {
+        VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code[i].n, .pCode = code[i].p};
+        if (vkCreateShaderModule(D, &ci, NULL, &mods[i]) < 0) return 0;
+    }
+    VkDescriptorSetLayoutBinding b[18];
+    memset(b, 0, sizeof b);
+    for (int i = 0; i < 18; i++) {
+        b[i].binding = (uint32_t)(i < 2 ? i : i < 10 ? 8 + i : 10 + i); b[i].descriptorCount = 1;
+        b[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : i < 10 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
+        b[i].stageFlags = i < 2 ? VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 18, .pBindings = b};
+    if (vkCreateDescriptorSetLayout(D, &li, NULL, &dsl) < 0) return 0;
+    VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl};
+    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    if (vkCreatePipelineLayout(D, &pi, NULL, &pl) < 0 || vkCreatePipelineCache(D, &ci, NULL, &pcache) < 0) return 0;
+    for (int i = 0; i < 2; i++) {
+        Slot *s = &slots[i];
+        VkCommandPoolCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = QF};
+        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateCommandPool(D, &cp, NULL, &s->pool) < 0 || vkCreateFence(D, &fi, NULL, &s->fence) < 0) return 0;
+        VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2};
+        VkCommandBuffer cb[2];
+        if (vkAllocateCommandBuffers(D, &ai, cb) < 0) return 0;
+        s->up = cb[0]; s->main = cb[1];
+        VkQueryPoolCreateInfo qc = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MARKS};
+        if (!clock_ok || vkCreateQueryPool(D, &qc, NULL, &s->q) < 0) s->q = VK_NULL_HANDLE;   /* (only for the report) */
+        s->uni.chunk = 4 << 20; s->uni.use = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT; s->uni.kind = 0;
+        s->stage.chunk = 16 << 20; s->stage.use = VK_BUFFER_USAGE_TRANSFER_SRC_BIT; s->stage.kind = 1;
+    }
+    s_lin = samp_make(1, 0, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 0);
+    s_pt = samp_make(0, 0, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 0);
+    if (lost || !img_make(1, 1, 1, 1, BGRA, T, &none) || !img_make(W, H, 1, 1, BGRA, T | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &ec) ||
+        !img_make(W, H, 1, 1, ZF, T | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &ez)) return 0;
+    if (gpu_aa == 6) taa = 1;
+    else if (gpu_aa >= 3) {                               /* MSAA: 2, 4 or 8 samples, or fewer if the card can't */
+        int want = gpu_aa == 3 ? 2 : gpu_aa == 4 ? 4 : 8;
+        const uint32_t can = LIM.framebufferColorSampleCounts & LIM.framebufferDepthSampleCounts & LIM.sampledImageDepthSampleCounts;
+        while (want > 1 && !(can & (uint32_t)want)) want >>= 1;
+        if (want > 1) {
+            if (img_make(W, H, 1, want, BGRA, T | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &ecm) && img_make(W, H, 1, want, ZF, T | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &ezm)) MS = want;
+            else { img_free(&ecm); img_free(&ezm); }
+        }
+    } else if (gpu_aa == 1) post = img_make(W, H, 1, 1, BGRA, T | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &aa_t);
+    else if (gpu_aa == 2 && img_make(W, H, 1, 1, BGRA, T | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &aa_t) && img_make(W, H, 1, 1, VK_FORMAT_R8G8_UNORM, T | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &sm_e) &&
+             img_make(W, H, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, T | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &sm_b) && img_make(160, 560, 1, 1, VK_FORMAT_R8G8_UNORM, T, &sm_area) &&
+             img_make(64, 16, 1, 1, VK_FORMAT_R8_UNORM, T, &sm_search)) post = 2;
+    sp_off = getenv("TFU2_NO_SPEC") != NULL;              /* (to compare: only the general programs) */
+    if (!general(0, 0x155D) || !general(1, 0x155D)) return 0;   /* (built now rather than in the first picture) */
+    if (MS > 1) snprintf(note, n, "%s (Vulkan), MSAA %dx", name, MS);
+    else snprintf(note, n, "%s (Vulkan)%s", name, post == 1 ? ", FXAA" : post == 2 ? ", SMAA" : taa ? ", TAA" : gpu_aa ? ", anti-aliasing not available" : "");
+    return 1;
+}
+static int only_check;                                    /* (see vkr_check) */
+int vkr_start(int scale, char *note, size_t n)
+{
+    if (!only_check && !code_load(note, n)) return 0;
+    HMODULE m = LoadLibraryA("vulkan-1.dll");
+    if (!m) return note_no(note, n, "Vulkan is not installed on this PC");
+    PFN_vkGetInstanceProcAddr gip = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(m, "vkGetInstanceProcAddr");
+    if (!gip) return note_no(note, n, "Vulkan did not start");
+#define F(f) f = (PFN_##f)gip(VK_NULL_HANDLE, #f);
+    VK_FIRST(F)
+#undef F
+    uint32_t ver = 0;
+    if (!vkCreateInstance || !vkEnumerateInstanceVersion || vkEnumerateInstanceVersion(&ver) < 0 || ver < VK_API_VERSION_1_3) return note_no(note, n, "Vulkan on this PC is older than 1.3 (a newer graphics driver may help)");
+    VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "TFU2 PC", .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
+    if (vkCreateInstance(&ii, NULL, &I) < 0) return note_no(note, n, "Vulkan did not start");
+#define F(f) if (!(f = (PFN_##f)gip(I, #f))) return note_no(note, n, "Vulkan on this PC lacks " #f);
+    VK_INST(F)
+#undef F
+    VkPhysicalDevice pd[16]; uint32_t npd = 16;
+    VkPhysicalDeviceProperties pr, bp;
+    int best = 0;
+    memset(&bp, 0, sizeof bp);
+    if (vkEnumeratePhysicalDevices(I, &npd, pd) < 0) npd = 0;
+    for (uint32_t i = 0; i < npd; i++) {                  /* the same choice as recomp_gpu.c's */
+        vkGetPhysicalDeviceProperties(pd[i], &pr);
+        vkGetPhysicalDeviceMemoryProperties(pd[i], &MP);
+        unsigned long long own = 0;
+        if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+            for (uint32_t k = 0; k < MP.memoryHeapCount; k++) if (MP.memoryHeaps[k].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) own += MP.memoryHeaps[k].size;
+        const int soft = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU, good = gpu_soft ? soft : gpu_suits(pr.vendorID, soft ? 2 : 0, own, gpu_chip);
+        if (good > best) { best = good; PD = pd[i]; bp = pr; }
+    }
+    if (!best) return note_no(note, n, gpu_chip ? "no Intel graphics chip that can do Vulkan found" : "no NVIDIA or AMD graphics card that can do Vulkan found");
+    const char *name = bp.deviceName;
+    LIM = bp.limits;
+    vkGetPhysicalDeviceMemoryProperties(PD, &MP);
+    if (bp.apiVersion < VK_API_VERSION_1_3) { snprintf(note, n, "%s: its Vulkan is older than 1.3 (a newer graphics driver may help)", name); return 0; }
+    static VkExtensionProperties ex[512]; uint32_t nex = 512;
+    int has3 = 0;
+    if (vkEnumerateDeviceExtensionProperties(PD, NULL, &nex, ex) < 0) nex = 0;
+    for (uint32_t i = 0; i < nex; i++) if (!strcmp(ex[i].extensionName, "VK_EXT_extended_dynamic_state3")) has3 = 1;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f3 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = has3 ? &f3 : NULL};
+    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
+    vkGetPhysicalDeviceFeatures2(PD, &f2);
+    if (!f2.features.dualSrcBlend || !f2.features.depthClamp || !f2.features.shaderClipDistance || !f2.features.samplerAnisotropy || !f13.dynamicRendering || !f13.synchronization2) {
+        snprintf(note, n, "%s: its Vulkan lacks a part the game needs", name); return 0;
+    }
+    eds3 = has3 && f3.extendedDynamicState3ColorBlendEnable && f3.extendedDynamicState3ColorBlendEquation && f3.extendedDynamicState3ColorWriteMask && !getenv("TFU2_VK_PLAIN");
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT g3 = {.sType = f3.sType, .extendedDynamicState3ColorBlendEnable = VK_TRUE, .extendedDynamicState3ColorBlendEquation = VK_TRUE, .extendedDynamicState3ColorWriteMask = VK_TRUE};
+    VkPhysicalDeviceVulkan13Features g13 = {.sType = f13.sType, .pNext = eds3 ? &g3 : NULL, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE};
+    VkPhysicalDeviceFeatures2 g2 = {.sType = f2.sType, .pNext = &g13};
+    g2.features.dualSrcBlend = g2.features.depthClamp = g2.features.shaderClipDistance = g2.features.samplerAnisotropy = VK_TRUE;
+    const VkFormat zk[3] = {VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT};
+    for (int i = getenv("TFU2_VK_PLAIN") ? 2 : 0; i < 3 && !ZF; i++) {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(PD, zk[i], &fp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if ((fp.optimalTilingFeatures & need) == need) ZF = zk[i];
+    }
+    VkQueueFamilyProperties qp[32]; uint32_t nq = 32; int q = -1;
+    vkGetPhysicalDeviceQueueFamilyProperties(PD, &nq, qp);
+    for (uint32_t i = 0; i < nq && q < 0; i++) if (qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) q = (int)i;
+    if (q < 0 || !ZF) return note_no(note, n, "Vulkan: this card can't draw");
+    QF = (uint32_t)q; clock_ok = qp[q].timestampValidBits >= 36 && LIM.timestampPeriod > 0;
+    float one = 1;
+    const char *want[1] = {"VK_EXT_extended_dynamic_state3"};
+    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = QF, .queueCount = 1, .pQueuePriorities = &one};
+    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &g2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .enabledExtensionCount = eds3 ? 1 : 0, .ppEnabledExtensionNames = want};
+    const VkResult r = vkCreateDevice(PD, &di, NULL, &D);
+    if (r < 0) { snprintf(note, n, "Vulkan on %s did not start (%d)", name, (int)r); return 0; }
+    if (only_check) { snprintf(note, n, "%s", name); return 1; }
+#define F(f) if (!(f = (PFN_##f)vkGetDeviceProcAddr(D, #f))) return note_no(note, n, "Vulkan on this PC lacks " #f);
+    VK_DEV(F)
+    if (eds3) { F(vkCmdSetColorBlendEnableEXT) F(vkCmdSetColorBlendEquationEXT) F(vkCmdSetColorWriteMaskEXT) }
+#undef F
+    vkGetDeviceQueue(D, QF, 0, &Q);
+    S = scale;
+    static char nm[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    snprintf(nm, sizeof nm, "%s", name);
+    return parts(note, n, nm);
+}
+/* "TFU2Native.exe --vulkan-check": the launcher asks before it makes the shaders. The very same steps as the real start,
+   up to a working device; the program ends right after. */
+int vkr_check(char *note, size_t n) { only_check = 1; return vkr_start(1, note, n); }
+
+/* ---- one picture ---- */
+/* Where the time goes, for the report. The card's clock is read at a few places of every picture (mark); pictures with few
+   draws - menus, loading - are left out of the sums. */
+static uint64_t now_us(void) { static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (uint64_t)(c.QuadPart / f.QuadPart * 1000000 + c.QuadPart % f.QuadPart * 1000000 / f.QuadPart); }
+static struct { double part[MARKS]; unsigned long long n, all, slow; uint64_t wait_us, copy_us, pics, lent; } tm;
+static void mark(int k)
+{
+    if (!L->q || L->marks >> k & 1) return;
+    vkCmdWriteTimestamp2(C, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, L->q, (uint32_t)k); L->marks |= 1 << k;
+}
+static void marks_read(Slot *s)                           /* (the card is done with this one) */
+{
+    uint64_t t[MARKS] = {0}, last = 0;
+    if (s->q && (s->marks & 1) && s->marks >> (MARKS - 1) & 1 && s->draws >= 40) {
+        for (int k = 0; k < MARKS; k++) if (s->marks >> k & 1 && vkGetQueryPoolResults(D, s->q, (uint32_t)k, 1, 8, &t[k], 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) { s->marks = 0; return; }
+        last = t[0];
+        for (int k = 1; k < MARKS; k++) if (s->marks >> k & 1) { if (t[k] > last) tm.part[k] += (double)(t[k] - last) * LIM.timestampPeriod * 1e-6; last = t[k]; }
+        tm.n++;
+    }
+    s->marks = 0;
+}
+void vkr_times(char *t, size_t n)
+{
+    t[0] = 0;
+    if (!tm.pics) return;
+    const double c = tm.n ? 1. / (double)tm.n : 0, p = 1e-3 / (double)tm.pics;
+    snprintf(t, n, "  Vulkan, a picture in a level (%llu of them), ms on the card: drawing up to the end of the 3D %.2f, motion %.2f, TAA %.2f, the rest of the drawing %.2f, smoothing and the window's size %.2f, back to the processor %.2f\n"
+             "  The drawing thread, ms a picture: waiting for the card %.2f, copying the picture %.2f (%llu of %llu handed on without a copy); set-ups drawn with the slower general program: %llu of %llu\n",
+             tm.n, tm.part[1] * c, tm.part[2] * c, tm.part[3] * c, tm.part[4] * c, tm.part[5] * c, tm.part[6] * c,
+             (double)tm.wait_us * p, (double)tm.copy_us * p, (unsigned long long)tm.lent, (unsigned long long)tm.pics, tm.slow, tm.all);
+}
+static int lists_open(void)
+{
+    VkCommandBufferBeginInfo b = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (wrong(vkResetCommandPool(D, L->pool, 0)) || wrong(vkBeginCommandBuffer(L->up, &b)) || wrong(vkBeginCommandBuffer(L->main, &b))) return 0;
+    C = L->main; in_pass = 0; quad_on = 1; L->marks = L->draws = 0;
+    if (L->q) { vkCmdResetQueryPool(C, L->q, 0, MARKS); mark(0); }
+    return 1;
+}
+static int lists_send(void)                               /* the card starts on what is recorded */
+{
+    pass_end();
+    if (wrong(vkEndCommandBuffer(L->up)) || wrong(vkEndCommandBuffer(L->main)) || wrong(vkResetFences(D, 1, &L->fence))) return 0;
+    VkCommandBuffer c[2] = {L->up, L->main};
+    VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 2, .pCommandBuffers = c};
+    if (lost || wrong(vkQueueSubmit(Q, 1, &s, L->fence))) return 0;
+    L->sent = 1;
+    return 1;
+}
+static int slot_wait(Slot *s)
+{
+    if (s->sent) {
+        const uint64_t t = now_us();
+        if (wrong(vkWaitForFences(D, 1, &s->fence, VK_TRUE, UINT64_MAX))) return 0;
+        tm.wait_us += now_us() - t; s->sent = 0;
+        marks_read(s);
+    }
+    return 1;
+}
+int vkr_begin(int nv, int ntri, void **verts, uint32_t **index)
+{
+    const VkDeviceSize a = (VkDeviceSize)(nv < 1 ? 1 : nv) * VERT, b = (VkDeviceSize)(ntri < 1 ? 1 : ntri) * 12;
+    if (lost) return 0;
+    if (!on) {
+        L = &slots[cur];
+        if (!slot_wait(L)) return 0;
+        turn++;
+        bin_empty(turn - 2);
+        arena_again(&L->uni); arena_again(&L->stage);
+        for (int i = 0; i < L->dpi; i++) vkResetDescriptorPool(D, L->dp[i], 0);
+        L->dpi = L->dpleft = 0;
+        if (!lists_open()) return 0;
+        on = 1; moving = 0; nagain = 0; solid_yet = 0; scene_done = 0;
+        jit[0] = jit[1] = 0;
+        if (taa) {                                        /* (Halton's 2, 3: eight places spread evenly over the pixel) */
+            static const float at[8][2] = {{0, -.16667f}, {-.25f, .16667f}, {.25f, -.38889f}, {-.375f, -.05556f}, {.125f, .27778f}, {-.125f, -.27778f}, {.375f, .05556f}, {-.4375f, .38889f}};
+            jit[0] = at[turn & 7][0] / (float)S; jit[1] = at[turn & 7][1] / (float)S;
+        }
+    }
+    if (a > L->vb.n) { buf_free(&L->vb); if (!buf_make(a + a / 2 < (1u << 21) ? 1u << 21 : a + a / 2, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 0, &L->vb)) return 0; }
+    if (b > L->ib.n) { buf_free(&L->ib); if (!buf_make(b + b / 2 < (1u << 18) ? 1u << 18 : b + b / 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, 0, &L->ib)) return 0; }
+    if (fresh_start) {                                    /* the first picture: everything black and nearest, the fixed pictures there */
+        static const uint32_t clear_px;
+        VkClearColorValue black = {{0, 0, 0, 0}};
+        VkClearDepthStencilValue zero = {0, 0};
+        Img *c[2] = {&ec, &ecm}, *z[2] = {&ez, &ezm};
+        for (int i = 0; i < (MS > 1 ? 2 : 1); i++) {
+            VkImageSubresourceRange r = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, q = {z[i]->asp, 0, 1, 0, 1};
+            img_to(L->up, c[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL); img_to(L->up, z[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            vkCmdClearColorImage(L->up, c[i]->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &r);
+            vkCmdClearDepthStencilImage(L->up, z[i]->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &q);
+        }
+        img_fill(&none, &clear_px, 4);
+        if (post == 2) { img_fill(&sm_area, smaa_area, 179200); img_fill(&sm_search, smaa_search, 1024); }
+        fresh_start = 0;
+    }
+    *verts = L->vb.p; *index = (uint32_t *)L->ib.p;
+    return !lost;
+}
+void vkr_ready(void) { quad_on = 1; to_draw(); }
+static int skip;                                          /* this set-up could not be set: its triangles are left out */
+void vkr_state(const GpuDraw *d, const GpuTex *tex, int blend, int depth, const int *box)
+{
+    to_draw();
+    VkPipeline p = spec_get(d, blend);
+    tm.all++; tm.slow += !p; L->draws++;
+    if (!p) p = general(d->m0[0] == 1 && !d->ind[0], blend);
+    skip = 1;
+    if (!p) return;
+    if (p != last.p) { vkCmdBindPipeline(C, VK_PIPELINE_BIND_POINT_GRAPHICS, p); last.p = p; }
+    static GpuDraw off_d;
+    if (moving && taa && !scene_done && (d->ind[3] & 4) && (d->vp0[0] >= 250 || d->vp0[0] <= -250)) {   /* 3D of the whole view: a fraction of a pixel aside */
+        off_d = *d; off_d.vp0[2] += jit[0]; off_d.vp0[3] += jit[1]; d = &off_d;
+    }
+    VkImageView v[8]; VkSampler s[8];
+    for (int i = 0; i < 8; i++) { const Img *m = tex[i].view; v[i] = m ? m->v : VK_NULL_HANDLE; s[i] = m ? sampler_of(&tex[i]) : VK_NULL_HANDLE; }
+    if (!bind(v, s, d, sizeof *d, 0)) return;
+    const int cu = d->ind[3] & 3;
+    if (cu != last.cull) { vkCmdSetCullMode(C, cu == 1 ? VK_CULL_MODE_BACK_BIT : cu == 2 ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE); last.cull = cu; }
+    if (depth != last.depth) { depth_state(depth); last.depth = depth; }
+    if (eds3 && blend != last.blend) {
+        VkPipelineColorBlendAttachmentState m;
+        blend_of(blend, &m);
+        VkColorBlendEquationEXT e = {m.srcColorBlendFactor, m.dstColorBlendFactor, m.colorBlendOp, m.srcAlphaBlendFactor, m.dstAlphaBlendFactor, m.alphaBlendOp};
+        vkCmdSetColorBlendEnableEXT(C, 0, 1, &m.blendEnable); vkCmdSetColorBlendEquationEXT(C, 0, 1, &e); vkCmdSetColorWriteMaskEXT(C, 0, 1, &m.colorWriteMask);
+        last.blend = blend;
+    }
+    if (memcmp(last.box, box, sizeof last.box)) { scissor(box[0] * S, box[1] * S, (box[2] + 1) * S, (box[3] + 1) * S); memcpy(last.box, box, sizeof last.box); }
+    if (moving) motion_state(d, depth, box);
+    skip = 0;
+}
+void vkr_draw(int first_tri, int n)
+{
+    if (skip) return;
+    vkCmdDrawIndexed(C, (uint32_t)n * 3, 1, (uint32_t)first_tri * 3, 0, 0);
+    if (moving) motion_draw(first_tri, n);
+}
+void vkr_clear(int x0, int y0, int w, int h, uint32_t colour, uint32_t keep, int depth_too, uint32_t z)
+{
+    float *c = (float *)&rest[12];
+    memset(rest, 0, sizeof rest);
+    rest[8] = -1; rest[4] = (int32_t)(z & 0xFFFFFFu);
+    c[0] = (float)(colour >> 16 & 255) / 255.f; c[1] = (float)(colour >> 8 & 255) / 255.f; c[2] = (float)(colour & 255) / 255.f; c[3] = (float)(colour >> 24) / 255.f;
+    to_draw();
+    scissor(x0 * S, y0 * S, (x0 + w) * S, (y0 + h) * S);
+    quad(VK_CODE_vs_quad, VK_CODE_ps_fill, BGRA, ZF, MS, (keep & 0xFFFFFFu ? 0 : 7) | (keep >> 24 ? 0 : 8), depth_too ? 1 | 7 << 1 | 16 : 0, NULL);
+    if (moving && depth_too) {
+        Again *a = again_new();
+        if (a) { memset(a, 0, sizeof *a); a->z = z & 0xFFFFFFu; a->box[0] = x0 * S; a->box[1] = y0 * S; a->box[2] = (x0 + w) * S; a->box[3] = (y0 + h) * S; }
+        if (w >= EW * 3 / 4 && h >= EH * 3 / 4) solid_yet = 0;
+    }
+}
+#define COPIES 128
+static struct { uint32_t at; int W, H, fmt; Img *m; uint32_t used; } copies[COPIES];
+static void img_drop(Img *m) { Trash *t = bin(); t->m = *m; t->cell = m; }
+void *vkr_copied(uint32_t at, int *W, int *H, int *fmt)
+{
+    for (int i = 0; i < COPIES; i++) if (copies[i].m && copies[i].at == at) {
+        copies[i].used = turn; *W = copies[i].W; *H = copies[i].H; *fmt = copies[i].fmt;
+        return copies[i].m;
+    }
+    return NULL;
+}
+void vkr_copy(const GpuCopy *k)
+{
+    ms_resolve();
+    int c = -1, old = 0;
+    for (int i = 0; i < COPIES; i++) {
+        if (copies[i].m && copies[i].at == k->dst) c = i;
+        if (copies[old].m && (!copies[i].m || copies[i].used < copies[old].used)) old = i;
+    }
+    if (c < 0) c = old;
+    if (copies[c].m && (copies[c].W != k->W || copies[c].H != k->H)) { img_drop(copies[c].m); memset(&copies[c], 0, sizeof copies[c]); }
+    if (!copies[c].m) {
+        Img *m = calloc(1, sizeof *m);
+        if (!m) return;
+        if (!img_make(k->W * S, k->H * S, 1, 1, BGRA, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, m)) { free(m); lost = 1; return; }
+        copies[c].m = m; copies[c].W = k->W; copies[c].H = k->H;
+    }
+    Img *m = copies[c].m;
+    copies[c].at = k->dst; copies[c].fmt = k->fmt; copies[c].used = turn;
+    memset(rest, 0, sizeof rest);
+    rest[0] = k->x0 * S; rest[1] = k->y0 * S; rest[2] = S; rest[3] = k->half;
+    rest[4] = k->filt[0]; rest[5] = k->filt[1]; rest[6] = k->filt[2]; rest[7] = k->pixfmt;
+    rest[8] = k->fmt; rest[9] = k->inten; rest[10] = k->W; rest[11] = k->H;
+    ((float *)rest)[12] = k->gamma;
+    pass_end();
+    img_to(C, &ec, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); img_to(C, &ez, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    pass_begin(m, NULL, 2, k->W * S, k->H * S, 2);
+    VkImageView v[8] = {ec.v, ez.v};
+    quad(VK_CODE_vs_quad, VK_CODE_ps_copy, BGRA, VK_FORMAT_UNDEFINED, 1, 15, 0, v);
+    pass_end();
+    img_to(C, m, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+#define KEPT 8192
+static struct Kept { uint64_t key; Img *m; uint32_t used, size; } kept[KEPT];
+static struct Kept *place(uint64_t key)
+{
+    struct Kept *old = NULL;
+    for (uint32_t i = 0, h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 51); i < 24; i++) {
+        struct Kept *k = &kept[(h + i) % KEPT];
+        if (k->m && k->key == key) return k;
+        if (!old || (old->m && (!k->m || k->used < old->used))) old = k;
+    }
+    return old;
+}
+static void forget(struct Kept *k) { img_drop(k->m); gpu_bytes -= k->size; memset(k, 0, sizeof *k); }
+void *vkr_tex_find(uint64_t key)
+{
+    struct Kept *k = place(key);
+    if (!k->m || k->key != key) return NULL;
+    k->used = turn;
+    return k->m;
+}
+void *vkr_tex_make(uint64_t key, int w, int h, const uint32_t *px)
+{
+    struct Kept *k = place(key);
+    if (!on) return NULL;
+    if (k->m) forget(k);
+    if (gpu_bytes > ((unsigned long long)1500 << 20)) for (int i = 0; i < KEPT; i++) if (kept[i].m && kept[i].used + 300 < turn) forget(&kept[i]);
+    Img *m = calloc(1, sizeof *m);
+    int lv = 1;
+    while ((w > h ? w : h) >> lv) lv++;
+    if (!m) return NULL;
+    if (!img_make(w, h, lv, 1, BGRA, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, m)) { free(m); return NULL; }
+    if (!img_fill(m, px, (size_t)w * (size_t)h * 4)) { img_drop(m); return NULL; }
+    k->m = m; k->key = key; k->used = turn; k->size = (uint32_t)(w * h * 4 / 3 * 4);
+    gpu_made++; gpu_bytes += k->size;
+    return m;
+}
+static void to_host(VkBuffer b)                           /* the processor may read it once the picture is finished */
+{
+    VkBufferMemoryBarrier2 m = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = b, .size = VK_WHOLE_SIZE};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &m};
+    vkCmdPipelineBarrier2(C, &d);
+}
+static void img_out(Img *m, Buf *b, VkImageAspectFlags a)
+{
+    pass_end();
+    img_to(C, m, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy r = {.imageSubresource = {a, 0, 0, 1}, .imageExtent = {(uint32_t)m->w, (uint32_t)m->h, 1}};
+    vkCmdCopyImageToBuffer(C, m->i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b->b, 1, &r);
+    to_host(b->b);
+}
+static void read_back(const Buf *b, uint32_t *to, size_t n)
+{
+    if (b->cached) {
+        VkMappedMemoryRange r = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = b->mem, .size = VK_WHOLE_SIZE};
+        wrong(vkInvalidateMappedMemoryRanges(D, 1, &r));
+    }
+    memcpy(to, b->p, n);
+}
+int vkr_show(int x0, int y0, int w, int h, uint32_t *small_px, int bw, int bh, uint32_t *big)
+{
+    static int have_last, lw, lh, lbw, lbh, lbig;         /* the sizes of the picture before */
+    if (lost || !on) return 0;
+    ms_resolve(); pass_end(); mark(4);
+    Img *src = post_run();
+    if (moving && !scene_done) { motion_pass(); hist_ok = 0; }
+    if (!moving) hist_ok = 0;
+    if (moving && gpu_show_motion && !lost) src = motion_look(src);
+    pass_end();
+    img_to(C, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    for (int i = 0; i < 2; i++) {
+        int tw = i ? bw : w, th = i ? bh : h;
+        if (i && !big) break;
+        if (outs[i].w != tw || outs[i].h != th) {
+            if (outs[i].i) { Trash *t = bin(); t->m = outs[i]; memset(&outs[i], 0, sizeof outs[i]); }
+            if (!img_make(tw, th, 1, 1, BGRA, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &outs[i])) { lost = 1; return 0; }
+        }
+        const VkDeviceSize need = (VkDeviceSize)tw * (VkDeviceSize)th * 4;
+        if (L->back[i].n < need) { buf_free(&L->back[i]); if (!buf_make(need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 2, &L->back[i])) return 0; }   /* (this slot's last picture was read) */
+        memset(rest, 0, sizeof rest);
+        rest[2] = S; rest[10] = tw; rest[11] = th;
+        float *c = (float *)&rest[12];
+        c[0] = (float)(x0 * S); c[1] = (float)(y0 * S); c[2] = (float)(w * S); c[3] = (float)(h * S);
+        pass_begin(&outs[i], NULL, 2, tw, th, 2);
+        VkImageView v[8] = {src->v};
+        quad(VK_CODE_vs_quad, VK_CODE_ps_show, BGRA, VK_FORMAT_UNDEFINED, 1, 15, 0, v);
+    }
+    pass_end(); mark(5);
+    for (int i = 0; i < (big ? 2 : 1); i++) img_out(&outs[i], &L->back[i], VK_IMAGE_ASPECT_COLOR_BIT);
+    mark(6);
+    on = 0;
+    if (!lists_send()) return 0;
+    /* The picture comes back one frame late, as with Direct3D 11 (see gpu_show there): the one before this, unless a size changed. */
+    const int same = have_last && lw == w && lh == h && lbw == bw && lbh == bh && lbig == (big != NULL);
+    Slot *from = same ? &slots[cur ^ 1] : L;
+    if (!slot_wait(from)) return 0;
+    const uint64_t t = now_us();
+    read_back(&from->back[0], small_px, (size_t)w * (size_t)h * 4);
+    vkr_lent = NULL;
+    if (big && same && vkr_place >= 0 && vkr_place < 3 && from->back[1].quick) {
+        /* a big picture isn't copied: the memory it came back in is handed on, and what was handed on under this number
+           before (nobody looks at it any more) takes its place. (Not the first one of a new size: the next picture shows that one once more) */
+        static Buf out[3];
+        Buf b = from->back[1];
+        if (b.cached) { VkMappedMemoryRange r = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = b.mem, .size = VK_WHOLE_SIZE}; wrong(vkInvalidateMappedMemoryRanges(D, 1, &r)); }
+        from->back[1] = out[vkr_place]; out[vkr_place] = b;
+        vkr_lent = (uint32_t *)b.p; tm.lent++;
+    }
+    else if (big) read_back(&from->back[1], big, (size_t)bw * (size_t)bh * 4);
+    tm.copy_us += now_us() - t; tm.pics++;
+    have_last = 1; lw = w; lh = h; lbw = bw; lbh = bh; lbig = big != NULL;
+    cur ^= 1;
+    return !lost;
+}
+int vkr_peek_motion(float *xy)                             /* (for tests, after vkr_show) */
+{
+    Buf a;
+    const int W = EW * S / velk, H = EH * S / velk;
+    if (!vel.i || !buf_make((VkDeviceSize)W * (VkDeviceSize)H * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 2, &a)) return 0;
+    L = &slots[cur];
+    if (!slot_wait(&slots[0]) || !slot_wait(&slots[1]) || !lists_open()) return 0;
+    img_out(&vel, &a, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!lists_send() || !slot_wait(L)) return 0;
+    for (int y = 0; y < EH * S; y++) for (int x = 0; x < EW * S; x++) memcpy(&xy[2 * (y * EW * S + x)], a.p + (size_t)(y / velk * W + x / velk) * 8, 8);
+    buf_free(&a);
+    return 1;
+}
+int vkr_peek(uint32_t *colour, uint32_t *z)
+{
+    Buf a, b;
+    const size_t n = (size_t)(EW * S) * (size_t)(EH * S) * 4;
+    if (!on || !buf_make(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 2, &a) || !buf_make(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 2, &b)) return 0;
+    ms_resolve();
+    img_out(&ec, &a, VK_IMAGE_ASPECT_COLOR_BIT); img_out(&ez, &b, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (!lists_send() || !slot_wait(L)) return 0;
+    read_back(&a, colour, n); read_back(&b, z, n);
+    for (size_t i = 0; i < n / 4; i++) if (ZF == VK_FORMAT_D32_SFLOAT) { float f; memcpy(&f, &z[i], 4); z[i] = (uint32_t)(f * 16777215.f + .5f); } else z[i] &= 0xFFFFFFu;
+    buf_free(&a); buf_free(&b);
+    return lists_open() && !lost;                         /* (and the picture goes on) */
+}
+"""
+#@@KV
 GPU_C = r"""/* recomp_gpu.c - draws the recorded pictures with the graphics card (Direct3D 11; generated by dol2c).
    The runtime hands over the same list of jobs that its own drawing threads work through. One
    big pixel program follows the Wii chip's colour stages with whole numbers, so nothing has to
@@ -1669,6 +4301,11 @@ GPU_C = r"""/* recomp_gpu.c - draws the recorded pictures with the graphics card
 @@GPU_API@@
 unsigned long long gpu_made, gpu_bytes;
 int gpu_soft, gpu_chip;
+int gpu_aa, gpu_aniso = 16;
+int gpu_api;
+char gpu_vk_file[1100];
+int gpu_show_motion, gpu_cut;
+int gpu_vk;                                               /* 1: recomp_vk.c draws, and every call below goes there */
 int gpu_suits(unsigned vendor, unsigned flags, unsigned long long own_mem, int chip)
 {
     if (flags & 2) return 0;                              /* Windows' software renderer */
@@ -1704,41 +4341,131 @@ int gpu_peek(uint32_t *colour, uint32_t *z) { return 0; }
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* recomp_vk.c: the same calls through Vulkan */
+int vkr_start(int scale, char *note, size_t n);
+int vkr_begin(int nv, int ntri, void **verts, uint32_t **index);
+void vkr_ready(void);
+void vkr_state(const GpuDraw *d, const GpuTex *tex, int blend, int depth, const int *box);
+void vkr_draw(int first_tri, int n);
+void vkr_clear(int x0, int y0, int w, int h, uint32_t colour, uint32_t keep, int depth_too, uint32_t z);
+void vkr_copy(const GpuCopy *c);
+void *vkr_copied(uint32_t at, int *W, int *H, int *fmt);
+void *vkr_tex_find(uint64_t key);
+void *vkr_tex_make(uint64_t key, int w, int h, const uint32_t *px);
+int vkr_show(int x0, int y0, int w, int h, uint32_t *small_px, int bw, int bh, uint32_t *big);
+int vkr_peek(uint32_t *colour, uint32_t *z);
 #define EW 640
 #define EH 528
 #define VERT 148                                          /* one point: place 4, colours 2 x 4, texture places 8 x 3, a mark */
 static const char hlsl_draw[] =
-"cbuffer C : register(b0) { float4 vp0, vp1; int4 m0, m1; int4 reg[4]; float4 ts[8]; int4 st[32]; };\n"
+"cbuffer C : register(b0) { float4 vp0, vp1; int4 m0, m1; int4 reg[4]; float4 ts[8]; int4 st[32]; int4 ind; int4 iref[4]; int4 icmd[4]; int4 imtx[6]; int4 su[8]; int4 tsz[8];\n"
+" int4 lctl, lsel; float4 lmat[2], lamb[2], lcol[8], la[8], lk[8], lkn[8], lpos[8], ldir[8]; };\n"
 "struct VI { float4 p:P; float4 c0:C0; float4 c1:C1; float3 t0:T0; float3 t1:T1; float3 t2:T2; float3 t3:T3; float3 t4:T4; float3 t5:T5; float3 t6:T6; float3 t7:T7; };\n"
-"struct VO { float4 p:SV_Position; float4 c0:C0; float4 c1:C1; float3 t0:T0; float3 t1:T1; float3 t2:T2; float3 t3:T3; float3 t4:T4; float3 t5:T5; float3 t6:T6; float3 t7:T7; };\n"
+"struct VO { float4 p:SV_Position; float4 c0:C0; float4 c1:C1; float3 t0:T0; float3 t1:T1; float3 t2:T2; float3 t3:T3; float3 t4:T4; float3 t5:T5; float3 t6:T6; float3 t7:T7; float3 cd:SV_ClipDistance0; };\n"
+/* cd: a 3D draw is cut where the chip cuts (gx_side): behind the camera, nearer than the nearest, beyond the farthest */
+/* the chip's lighting (gx_lights_f and the colour channels in gx_decode), the same sums, for draws whose points bring
+   their raw colours, and their place and normal in view space in two spare texture places (lsel) */
+"float3 tsel(VI v, int i) { return i == 0 ? v.t0 : i == 1 ? v.t1 : i == 2 ? v.t2 : i == 3 ? v.t3 : i == 4 ? v.t4 : i == 5 ? v.t5 : i == 6 ? v.t6 : v.t7; }\n"
+"float4 lights(int ctl, float3 P, float3 N, float4 acc, bool alpha) {\n"
+" int mask = ((ctl >> 2) & 15) | ((ctl >> 7) & 0xF0); if ((ctl & 2) == 0 || mask == 0) return acc;\n"
+" int dif = (ctl >> 7) & 3, att = (ctl >> 9) & 3;\n"
+" [loop] for (int i = 0; i < 8; i++) { if (((mask >> i) & 1) == 0) continue;\n"
+"  float3 L = lpos[i].xyz - P, D = ldir[i].xyz; float d2 = dot(L, L), d = sqrt(d2), a = 1;\n"
+"  if (d > 0) L /= d; else L = N; float nl = dot(L, N);\n"
+"  if (att == 1) { float h = nl >= 0 ? dot(D, N) : 0; h = max(h, 0); float3 K = dif != 0 ? lkn[i].xyz : lk[i].xyz;\n"
+"   float top = la[i].x + la[i].y * h + la[i].z * h * h, bot = K.x + K.y * h + K.z * h * h; a = top <= 0 || bot == 0 ? 0 : top / bot; }\n"
+"  else if (att == 3) { float c = max(dot(L, D), 0);\n"
+"   float top = la[i].x + la[i].y * c + la[i].z * c * c, bot = lk[i].x + lk[i].y * d + lk[i].z * d2; a = top <= 0 || bot == 0 ? 0 : top / bot; }\n"
+"  if (dif == 1) a *= nl; else if (dif == 2) a *= nl > 0 ? nl : 0;\n"
+"  if (alpha) acc.a += a * lcol[i].a / 255.0; else acc.rgb += a * lcol[i].rgb / 255.0; }\n"
+" return acc; }\n"
+"float4 chan(int k, float4 vc, float3 P, float3 N) { int cc = lctl[2 * k], ac = lctl[2 * k + 1];\n"
+" float4 lit = float4((cc >> 6) & 1 ? vc.rgb : lamb[k].rgb, (ac >> 6) & 1 ? vc.a : lamb[k].a);\n"
+" lit = lights(cc, P, N, lit, false); lit = lights(ac, P, N, lit, true);\n"
+" float4 o = float4((cc & 1) ? vc.rgb : lmat[k].rgb, (ac & 1) ? vc.a : lmat[k].a);\n"
+" if (cc & 2) o.rgb *= saturate(lit.rgb); if (ac & 2) o.a *= saturate(lit.a); return o; }\n"
 "VO vs(VI v) { VO o; float w = v.p.w; float sx = v.p.x * vp0.x + vp0.z * w, sy = v.p.y * vp0.y + vp0.w * w;\n"
+" o.cd = float3(1, 1, 1); if (ind.w & 4) { o.cd.x = v.p.z + w * 1.000001 + 2e-6; o.cd.z = w - 1e-5; if (ind.w & 8) o.cd.y = 2e-6 - v.p.z; }\n"
 " o.p = float4(sx * (2.0 / 640.0) - w, w - sy * (2.0 / 528.0), (v.p.z * vp1.x + vp1.y * w) / 16777215.0, w);\n"
-" o.c0 = v.c0; o.c1 = v.c1; o.t0 = v.t0; o.t1 = v.t1; o.t2 = v.t2; o.t3 = v.t3; o.t4 = v.t4; o.t5 = v.t5; o.t6 = v.t6; o.t7 = v.t7; return o; }\n"
+" o.c0 = v.c0; o.c1 = v.c1;\n"
+" if (lsel.x != 0) { float3 P = tsel(v, lsel.y), N = tsel(v, lsel.z); if (lsel.w & 1) o.c0 = chan(0, v.c0, P, N); if (lsel.w & 2) o.c1 = chan(1, v.c1, P, N); }\n"
+" o.t0 = v.t0; o.t1 = v.t1; o.t2 = v.t2; o.t3 = v.t3; o.t4 = v.t4; o.t5 = v.t5; o.t6 = v.t6; o.t7 = v.t7; return o; }\n"
 "Texture2D T0:register(t0); Texture2D T1:register(t1); Texture2D T2:register(t2); Texture2D T3:register(t3); Texture2D T4:register(t4); Texture2D T5:register(t5); Texture2D T6:register(t6); Texture2D T7:register(t7);\n"
 "SamplerState S0:register(s0); SamplerState S1:register(s1); SamplerState S2:register(s2); SamplerState S3:register(s3); SamplerState S4:register(s4); SamplerState S5:register(s5); SamplerState S6:register(s6); SamplerState S7:register(s7);\n"
 "float4 tx(int m, float2 u, float2 a, float2 b) { u *= ts[m].xy; a *= ts[m].xy; b *= ts[m].xy; [branch] switch (m) {\n"
 " case 0: return T0.SampleGrad(S0, u, a, b); case 1: return T1.SampleGrad(S1, u, a, b); case 2: return T2.SampleGrad(S2, u, a, b); case 3: return T3.SampleGrad(S3, u, a, b);\n"
 " case 4: return T4.SampleGrad(S4, u, a, b); case 5: return T5.SampleGrad(S5, u, a, b); case 6: return T6.SampleGrad(S6, u, a, b); default: return T7.SampleGrad(S7, u, a, b); } }\n"
+"int wrapi(int i, int n, int md) { if (md == 1) { i %= n; if (i < 0) i += n; } else if (md == 2) { int p = 2 * n; i %= p; if (i < 0) i += p; if (i >= n) i = p - 1 - i; } else i = clamp(i, 0, n - 1); return i; }\n"
+"int iwrap(int c, int md) { return md == 0 || md == 7 ? c : md == 6 ? 0 : c % ((256 >> (md - 1)) << 7); }\n"
+"int4 ld(int m, int2 c) { int4 z = tsz[m]; c = int2(wrapi(c.x, z.x, z.z), wrapi(c.y, z.y, z.w)); float2 u = (float2(c) + 0.5) / float2(z.xy) * ts[m].xy; uint W, H; float4 r;\n"
+" [branch] switch (m) { case 0: T0.GetDimensions(W, H); r = T0.Load(int3(int2(u * float2(W, H)), 0)); break; case 1: T1.GetDimensions(W, H); r = T1.Load(int3(int2(u * float2(W, H)), 0)); break;\n"
+"  case 2: T2.GetDimensions(W, H); r = T2.Load(int3(int2(u * float2(W, H)), 0)); break; case 3: T3.GetDimensions(W, H); r = T3.Load(int3(int2(u * float2(W, H)), 0)); break;\n"
+"  case 4: T4.GetDimensions(W, H); r = T4.Load(int3(int2(u * float2(W, H)), 0)); break; case 5: T5.GetDimensions(W, H); r = T5.Load(int3(int2(u * float2(W, H)), 0)); break;\n"
+"  case 6: T6.GetDimensions(W, H); r = T6.Load(int3(int2(u * float2(W, H)), 0)); break; default: T7.GetDimensions(W, H); r = T7.Load(int3(int2(u * float2(W, H)), 0)); break; }\n"
+" return int4(round(r * 255.0)); }\n"
+/* an indirect texture the game wants smoothed (c: texels with 7 bits after the point): between the four around it, as the
+   chip does. Read as whole texels, a small one stretched over the picture moved it in blocks (Lightsaber Duels' hit flashes). */
+"int4 lds(int m, int2 c) { c -= 64; int2 f = c & 127, b = c >> 7; int4 p = ld(m, b), q = ld(m, b + int2(1, 0)), r = ld(m, b + int2(0, 1)), s = ld(m, b + int2(1, 1));\n"
+" return ((p * (128 - f.x) + q * f.x) * (128 - f.y) + (r * (128 - f.x) + s * f.x) * f.y + 8192) >> 14; }\n"
 "int4 fin(int4 v, int clampit) { return clampit ? clamp(v, 0, 255) : clamp(v, -1024, 1023); }\n"
 "int4 tev(int4 a, int4 b, int4 c, int4 d, int bias, int sub, int scale, int clampit) { a &= 255; b &= 255; c &= 255; c += c >> 7;\n"
 " int4 l = (a * (256 - c) + b * c) >> 8; int4 v = sub ? d - l : d + l; v += bias == 1 ? 128 : bias == 2 ? -128 : 0;\n"
 " v = scale == 1 ? v * 2 : scale == 2 ? v * 4 : scale == 3 ? (v + (v < 0 ? 1 : 0)) >> 1 : v; return fin(v, clampit); }\n"
 "bool cmpf(int v, int r, int f) { switch (f) { case 0: return false; case 1: return v < r; case 2: return v == r; case 3: return v <= r; case 4: return v > r; case 5: return v != r; case 6: return v >= r; default: return true; } }\n"
-"int4 pick(int4 v, int s) { return int4(v[s & 3], v[(s >> 2) & 3], v[(s >> 4) & 3], v[(s >> 6) & 3]); }\n"
+/* Everything below picks by fixed choices (a chain of "this or that"), never by a number worked out while drawing: a
+   card keeps values looked up by such a number in slow memory instead of its registers - for every stage of every
+   pixel (native_report: 15 ms a picture at 3200 x 2640 on an RTX 5080, the card 94 % busy). */
+"int cpk(int4 v, int s) { s &= 3; return s == 0 ? v.x : s == 1 ? v.y : s == 2 ? v.z : v.w; }\n"
+"int4 pick(int4 v, int s) { return int4(cpk(v, s), cpk(v, s >> 2), cpk(v, s >> 4), cpk(v, s >> 6)); }\n"
+"int4 sv(int k, int4 v0, int4 v1, int4 v2, int4 v3, int4 v4, int4 v5, int4 v6) { return k == 0 ? v0 : k == 1 ? v1 : k == 2 ? v2 : k == 3 ? v3 :\n"
+" k == 4 ? v4 : k == 5 ? v5 : k == 6 ? v6 : k == 7 ? int4(255, 255, 255, 255) : k == 8 ? int4(128, 128, 128, 128) : int4(0, 0, 0, 0); }\n"
+"float2 f8(int k, float2 a[8]) { return k == 0 ? a[0] : k == 1 ? a[1] : k == 2 ? a[2] : k == 3 ? a[3] : k == 4 ? a[4] : k == 5 ? a[5] : k == 6 ? a[6] : a[7]; }\n"
+"int2 i8(int k, int2 a[8]) { return k == 0 ? a[0] : k == 1 ? a[1] : k == 2 ? a[2] : k == 3 ? a[3] : k == 4 ? a[4] : k == 5 ? a[5] : k == 6 ? a[6] : a[7]; }\n"
+"int4 i4(int k, int4 a[4]) { return k == 0 ? a[0] : k == 1 ? a[1] : k == 2 ? a[2] : a[3]; }\n"
+"int ic(int n) { int4 c = n < 4 ? icmd[0] : n < 8 ? icmd[1] : n < 12 ? icmd[2] : icmd[3]; return cpk(c, n & 3); }\n"
 "struct PO { float4 c:SV_Target0; float4 a:SV_Target1; };\n"
+/* ONE: the same program for one colour stage without indirect textures (most of what is drawn: smoke, sparks, glows),
+   with only the one texture place that stage reads worked out (a QTE's sparks covered the screen 60 to 220 times) */
+/* SPEC: made for one set-up (see spec_get): its stages and tests are fixed numbers, so the card's compiler drops all the rest */
+"#if defined(SPEC)\n#define NST NSTC\n#define INDON 0\n#define SPA(n) spa[n]\n#define LOOPA [unroll]\n"
+"#elif defined(ONE)\n#define NST 1\n#define INDON 0\n#define SPA(n) st[(n) * 2]\n#define LOOPA [loop]\n#define MY m0.y\n#define MZ m0.z\n#define MW m0.w\n#define IZ ind.z\n"
+"#else\n#define NST m0.x\n#define INDON ind.x\n#define SPA(n) st[(n) * 2]\n#define LOOPA [loop]\n#define MY m0.y\n#define MZ m0.z\n#define MW m0.w\n#define IZ ind.z\n#endif\n"
 "PO ps(VO i) {\n"
 " float3 q[8] = { i.t0, i.t1, i.t2, i.t3, i.t4, i.t5, i.t6, i.t7 }; float2 uv[8], du[8], dv[8]; int n;\n"
+"#if defined(ONE) && !defined(SPEC)\n"
+" { int k = (st[0].w >> 4) & 7; float3 c = k == 0 ? q[0] : k == 1 ? q[1] : k == 2 ? q[2] : k == 3 ? q[3] : k == 4 ? q[4] : k == 5 ? q[5] : k == 6 ? q[6] : q[7];\n"
+"   float z = c.z == 0 ? 1 : c.z; float2 u = c.xy / z, a = ddx(u), b = ddy(u); [unroll] for (n = 0; n < 8; n++) { uv[n] = u; du[n] = a; dv[n] = b; } }\n"
+"#else\n"
 " [unroll] for (n = 0; n < 8; n++) { float z = q[n].z == 0 ? 1 : q[n].z; uv[n] = q[n].xy / z; du[n] = ddx(uv[n]); dv[n] = ddy(uv[n]); }\n"
+"#endif\n"
 " int4 ras[2] = { int4(floor(saturate(i.c0) * 255.0 + 0.5)), int4(floor(saturate(i.c1) * 255.0 + 0.5)) };\n"
-" int4 V[10]; V[0] = reg[0]; V[1] = reg[1]; V[2] = reg[2]; V[3] = reg[3]; V[4] = 255; V[5] = 0; V[6] = 0; V[7] = 255; V[8] = 128; V[9] = 0;\n"
-" [loop] for (n = 0; n < m0.x; n++) {\n"
-"  int4 A = st[n * 2]; int w = A.w, o = A.z;\n"
-"  V[4] = 255; V[5] = 0; V[6] = st[n * 2 + 1];\n"
-"  [branch] if (w & 1) { int m = (w >> 1) & 7, k = (w >> 4) & 7; V[4] = pick(int4(round(tx(m, uv[k], du[k], dv[k]) * 255.0)), w >> 17); }\n"
-"  int ch = (w >> 7) & 3; if (ch < 2) V[5] = pick(ras[ch & 1], w >> 9);\n"
-"  int4 ca = V[A.x & 15], cb = V[(A.x >> 4) & 15], cc = V[(A.x >> 8) & 15], cd = V[(A.x >> 12) & 15];\n"
+" int4 P0 = reg[0], P1 = reg[1], P2 = reg[2], P3 = reg[3], TX = 255, RS = 0, KO = 0;\n"
+" int2 ib[8]; int4 itx[4]; int its = 0, itt = 0;\n"
+" [branch] if (INDON) {\n"
+"  [unroll] for (n = 0; n < 8; n++) ib[n] = int2(floor(clamp(uv[n] * float2(su[n].xy) * 128.0, -1.0e9, 1.0e9)));\n"
+"  [unroll] for (n = 0; n < 4; n++) { itx[n] = 0; [branch] if (n < ind.y) { int4 r = iref[n]; int2 bb = i8(r.y, ib); bb = int2(bb.x >> r.z, bb.y >> r.w); [branch] if (r.x & 8) itx[n] = lds(r.x & 7, bb); else itx[n] = ld(r.x, bb >> 7); } }\n"
+" } else { [unroll] for (n = 0; n < 8; n++) ib[n] = 0; [unroll] for (n = 0; n < 4; n++) itx[n] = 0; }\n"
+" LOOPA for (n = 0; n < NST; n++) {\n"
+"  int4 A = SPA(n); int w = A.w, o = A.z;\n"
+"  TX = 255; RS = 0; KO = st[n * 2 + 1];\n"
+"  [branch] if (INDON) { int cmd = ic(n), fm = (cmd >> 2) & 3, mid = (cmd >> 9) & 15, kp = fm == 0 ? 255 : fm == 1 ? 31 : fm == 2 ? 15 : 7, bi = fm == 0 ? -128 : 1;\n"
+"   int4 im = i4(cmd & 3, itx); int3 ic = int3(im.a & kp, im.b & kp, im.g & kp) + int3((cmd >> 4) & 1, (cmd >> 5) & 1, (cmd >> 6) & 1) * bi;\n"
+"   int2 cb = i8((w >> 4) & 7, ib), dd = int2(0, 0);\n"
+"   [branch] if (mid & 3) { int4 M0 = imtx[((mid & 3) - 1) * 2], M1 = imtx[((mid & 3) - 1) * 2 + 1]; int sh = 0;\n"
+"    if ((mid & 12) == 0) { dd = int2(M0.x * ic.x + M0.z * ic.y + M1.x * ic.z, M0.y * ic.x + M0.w * ic.y + M1.y * ic.z); sh = 3 - (M1.z - 17); }\n"
+"    else if ((mid & 12) == 4) { dd = cb * ic.x; sh = 8 - (M1.z - 17); } else if ((mid & 12) == 8) { dd = cb * ic.y; sh = 8 - (M1.z - 17); }\n"
+"    dd = sh >= 0 ? dd >> sh : dd << min(-sh, 31); }\n"
+"   int2 wr = int2(iwrap(cb.x, (cmd >> 13) & 7), iwrap(cb.y, (cmd >> 16) & 7));\n"
+"   if ((cmd >> 20) & 1) { its += wr.x; itt += wr.y; } else { its = wr.x; itt = wr.y; } its += dd.x; itt += dd.y; }\n"
+"  [branch] if (w & 1) { int m = (w >> 1) & 7, k = (w >> 4) & 7; float2 u = f8(k, uv), a = f8(k, du), b = f8(k, dv);\n"
+"   if (INDON) { float2 sz = float2(tsz[m].xy), rr = float2(su[k].xy) / sz; u = float2(its, itt) / 128.0 / sz; a *= rr; b *= rr; }\n"
+"   TX = pick(int4(round(tx(m, u, a, b) * 255.0)), w >> 17); }\n"
+"  int ch = (w >> 7) & 3; if (ch < 2) RS = pick((ch & 1) ? ras[1] : ras[0], w >> 9);\n"
+"  int4 ca = sv(A.x & 15, P0, P1, P2, P3, TX, RS, KO), cb = sv((A.x >> 4) & 15, P0, P1, P2, P3, TX, RS, KO);\n"
+"  int4 cc = sv((A.x >> 8) & 15, P0, P1, P2, P3, TX, RS, KO), cd = sv((A.x >> 12) & 15, P0, P1, P2, P3, TX, RS, KO);\n"
 "  if (A.x & 0x10000) ca = ca.aaaa; if (A.x & 0x20000) cb = cb.aaaa; if (A.x & 0x40000) cc = cc.aaaa; if (A.x & 0x80000) cd = cd.aaaa;\n"
-"  int aa = V[A.y & 15].a, ab = V[(A.y >> 4) & 15].a, ac = V[(A.y >> 8) & 15].a, ad = V[(A.y >> 12) & 15].a;\n"
+"  int aa = sv(A.y & 15, P0, P1, P2, P3, TX, RS, KO).a, ab = sv((A.y >> 4) & 15, P0, P1, P2, P3, TX, RS, KO).a;\n"
+"  int ac = sv((A.y >> 8) & 15, P0, P1, P2, P3, TX, RS, KO).a, ad = sv((A.y >> 12) & 15, P0, P1, P2, P3, TX, RS, KO).a;\n"
 "  int bias = o & 3, sub = (o >> 2) & 1, cl = (o >> 3) & 1, sc = (o >> 4) & 3, cdst = (o >> 6) & 3; int4 r;\n"
 "  int3 xa = ca.rgb & 255, xb = cb.rgb & 255; int md, va, vb; bool hit;\n"
 "  [branch] if (bias != 3) r = tev(ca, cb, cc, cd, bias, sub, sc, cl);\n"
@@ -1751,10 +4478,13 @@ static const char hlsl_draw[] =
 "  else { md = asc * 2 + asub; va = aa & 255; vb = ab & 255;\n"
 "   if (md < 6) { va = xa.r; vb = xb.r; if (md >= 2) { va |= xa.g << 8; vb |= xb.g << 8; } if (md >= 4) { va |= xa.b << 16; vb |= xb.b << 16; } }\n"
 "   hit = (md & 1) ? va == vb : va > vb; ra = fin(int4(ad + (hit ? (ac & 255) : 0), 0, 0, 0), acl).x; }\n"
-"  V[cdst] = int4(r.rgb, V[cdst].a); V[adst] = int4(V[adst].rgb, ra);\n"
+"  P0 = int4(cdst == 0 ? r.rgb : P0.rgb, adst == 0 ? ra : P0.a); P1 = int4(cdst == 1 ? r.rgb : P1.rgb, adst == 1 ? ra : P1.a);\n"
+"  P2 = int4(cdst == 2 ? r.rgb : P2.rgb, adst == 2 ? ra : P2.a); P3 = int4(cdst == 3 ? r.rgb : P3.rgb, adst == 3 ? ra : P3.a);\n"
 " }\n"
-" int4 e = clamp(V[0], 0, 255); bool p0 = cmpf(e.a, m1.x, m0.z), p1 = cmpf(e.a, m1.y, m0.w);\n"
-" bool ok = m0.y == 0 ? p0 && p1 : m0.y == 1 ? p0 || p1 : m0.y == 2 ? p0 != p1 : p0 == p1; if (!ok) discard;\n"
+" int4 e = clamp(P0, 0, 255); bool p0 = cmpf(e.a, m1.x, MZ), p1 = cmpf(e.a, m1.y, MW);\n"
+" bool ok = MY == 0 ? p0 && p1 : MY == 1 ? p0 || p1 : MY == 2 ? p0 != p1 : p0 == p1; if (!ok) discard;\n"
+/* ind.z: blending where a pixel with nothing in it changes nothing (1: alpha 0; 2: also no colour): it is not written at all */
+" int oa = m1.z >= 0 ? m1.z : e.a; if (IZ != 0 && oa == 0 && (IZ == 1 || all(e.rgb == 0))) discard;\n"
 " PO o2; o2.c = float4(e.rgb, m1.z >= 0 ? m1.z : e.a) / 255.0; o2.a = (e.a / 255.0).xxxx; return o2; }\n";
 static const char hlsl_rest[] =
 /* k0: x0 y0 (inner pixels), scale, half; k1: filter x3, kind of source; k2: format, brightness, W, H; k3: gamma, or a colour, or a part of the picture */
@@ -1763,6 +4493,9 @@ static const char hlsl_rest[] =
 "struct Q { float4 p:SV_Position; float4 c:C0; };\n"
 "Q vq(uint i:SV_VertexID) { Q o; float2 p = float2((i << 1) & 2, i & 2); o.c = k3; o.p = float4(p * float2(2, -2) + float2(-1, 1), k2.x == -1 ? k1.x / 16777215.0 : 0, 1); return o; }\n"
 "float4 pc(Q i) : SV_Target { return i.c; }\n"
+/* MSAA: the depth of the many-sample picture into the plain one (sample 0), for the game's copies of it */
+"Texture2DMS<float> ZM:register(t2);\n"
+"float pz(Q i) : SV_Depth { return ZM.Load(int2(i.p.xy), 0); }\n"
 "int4 at(int2 q) { int2 lim = int2(640, 528) * k0.z - 1; q = clamp(q, 0, lim);\n"
 " if (k1.w == 3) { int z = int(round(Z.Load(int3(q, 0)) * 16777215.0)); return int4((z >> 16) & 255, (z >> 8) & 255, z & 255, 255); }\n"
 " int4 v = int4(round(A.Load(int3(q, 0)) * 255.0)); int al = k1.w == 1 ? v.a : 255;\n"
@@ -1782,10 +4515,60 @@ static const char hlsl_rest[] =
 /* the way to the window: each new pixel is the average of what it covers (four soft looks) */
 "float4 pw(Q i) : SV_Target { float2 step = k3.zw / float2(k2.zw), c = k3.xy + i.p.xy * step, d = step >= 2 ? step * 0.25 : max(step - 1, 0) * 0.5; float2 m = float2(640, 528) * k0.z;\n"
 " return float4((A.SampleLevel(L, (c + float2(-d.x, -d.y)) / m, 0) + A.SampleLevel(L, (c + float2(d.x, -d.y)) / m, 0) + A.SampleLevel(L, (c + float2(-d.x, d.y)) / m, 0) + A.SampleLevel(L, (c + d) / m, 0)).rgb * 0.25, 1); }\n";
+/* FXAA (after Timothy Lottes' FXAA 3.11, "quality" kind): finds the edge through each pixel from the brightness around it,
+   follows it both ways to its ends and mixes in the pixel across it by how far along the edge it is; k3: 1 / size, size */
+static const char hlsl_fxaa[] =
+"cbuffer K : register(b1) { int4 k0, k1, k2; float4 k3; };\n"
+"Texture2D A:register(t0); SamplerState L:register(s0);\n"
+"struct Q { float4 p:SV_Position; float4 c:C0; };\n"
+"float lu(float2 u) { return dot(A.SampleLevel(L, u, 0).rgb, float3(0.299, 0.587, 0.114)); }\n"
+"float4 pf(Q i) : SV_Target { float2 rc = k3.xy, uv = i.p.xy * rc; float4 cM = A.SampleLevel(L, uv, 0);\n"
+" float lM = dot(cM.rgb, float3(0.299, 0.587, 0.114)), lN = lu(uv + float2(0, -rc.y)), lS = lu(uv + float2(0, rc.y)), lW = lu(uv + float2(-rc.x, 0)), lE = lu(uv + float2(rc.x, 0));\n"
+" float mn = min(lM, min(min(lN, lS), min(lW, lE))), mx = max(lM, max(max(lN, lS), max(lW, lE))), rg = mx - mn;\n"
+" if (rg < max(0.0312, mx * 0.125)) return float4(cM.rgb, 1);\n"
+" float lNW = lu(uv - rc), lSE = lu(uv + rc), lNE = lu(uv + float2(rc.x, -rc.y)), lSW = lu(uv + float2(-rc.x, rc.y));\n"
+" float lNS = lN + lS, lWE = lW + lE;\n"
+" float eH = abs(-2.0 * lW + lNW + lSW) + abs(-2.0 * lM + lNS) * 2.0 + abs(-2.0 * lE + lNE + lSE);\n"
+" float eV = abs(-2.0 * lN + lNW + lNE) + abs(-2.0 * lM + lWE) * 2.0 + abs(-2.0 * lS + lSW + lSE);\n"
+" bool hz = eH >= eV; float l1 = hz ? lN : lW, l2 = hz ? lS : lE, g1 = l1 - lM, g2 = l2 - lM; bool st1 = abs(g1) >= abs(g2);\n"
+" float gs = 0.25 * max(abs(g1), abs(g2)), sl = hz ? rc.y : rc.x, ll;\n"
+" if (st1) { sl = -sl; ll = 0.5 * (l1 + lM); } else ll = 0.5 * (l2 + lM);\n"
+" float2 cu = uv; if (hz) cu.y += sl * 0.5; else cu.x += sl * 0.5;\n"
+" float2 of = hz ? float2(rc.x, 0) : float2(0, rc.y), u1 = cu - of, u2 = cu + of;\n"
+" float e1 = lu(u1) - ll, e2 = lu(u2) - ll; bool r1 = abs(e1) >= gs, r2 = abs(e2) >= gs;\n"
+" static const float QS[12] = { 1, 1, 1, 1, 1, 1.5, 2, 2, 2, 2, 4, 8 };\n"
+" [loop] for (int k = 0; k < 12 && !(r1 && r2); k++) {\n"
+"  if (!r1) { u1 -= of * QS[k]; e1 = lu(u1) - ll; r1 = abs(e1) >= gs; }\n"
+"  if (!r2) { u2 += of * QS[k]; e2 = lu(u2) - ll; r2 = abs(e2) >= gs; } }\n"
+" float d1 = hz ? uv.x - u1.x : uv.y - u1.y, d2 = hz ? u2.x - uv.x : u2.y - uv.y; bool dir1 = d1 < d2; float dm = min(d1, d2), el = d1 + d2;\n"
+" float po = -dm / el + 0.5; bool ok = ((dir1 ? e1 : e2) < 0.0) != (lM < ll); float fo = ok ? po : 0.0;\n"
+" float av = (2.0 * (lNS + lWE) + (lNW + lSW + lNE + lSE)) / 12.0, s1 = saturate(abs(av - lM) / rg), s2 = (-2.0 * s1 + 3.0) * s1 * s1;\n"
+" fo = max(fo, s2 * s2 * 0.75);\n"
+" float2 fu = uv; if (hz) fu.y += fo * sl; else fu.x += fo * sl;\n"
+" return float4(A.SampleLevel(L, fu, 0).rgb, 1); }\n";
+@@SMAA@@
+/* SMAA 1x around its library: three passes (edges, blending weights, mixing the neighbours) over the whole picture */
+static const char hlsl_smaa_head[] =
+"cbuffer K : register(b1) { int4 k0, k1, k2; float4 k3; };\n"
+"#define SMAA_RT_METRICS k3\n#define SMAA_HLSL_4 1\n#define SMAA_PRESET_HIGH 1\n";
+static const char hlsl_smaa_tail[] =
+"Texture2D colorTex:register(t0); Texture2D edgesTex:register(t1); Texture2D blendTex:register(t2); Texture2D areaTex:register(t3); Texture2D searchTex:register(t4);\n"
+"float4 fsq(uint i, out float2 uv) { float2 t = float2((i << 1) & 2, i & 2); uv = t; return float4(t * float2(2, -2) + float2(-1, 1), 0, 1); }\n"
+"void ve(uint i:SV_VertexID, out float4 p:SV_Position, out float2 uv:TEXCOORD0, out float4 o0:TEXCOORD1, out float4 o1:TEXCOORD2, out float4 o2:TEXCOORD3)\n"
+"{ p = fsq(i, uv); float4 o[3]; SMAAEdgeDetectionVS(uv, o); o0 = o[0]; o1 = o[1]; o2 = o[2]; }\n"
+"float2 pe(float4 p:SV_Position, float2 uv:TEXCOORD0, float4 o0:TEXCOORD1, float4 o1:TEXCOORD2, float4 o2:TEXCOORD3) : SV_Target\n"
+"{ float4 o[3] = { o0, o1, o2 }; return SMAALumaEdgeDetectionPS(uv, o, colorTex); }\n"
+"void vb(uint i:SV_VertexID, out float4 p:SV_Position, out float2 uv:TEXCOORD0, out float2 px:TEXCOORD1, out float4 o0:TEXCOORD2, out float4 o1:TEXCOORD3, out float4 o2:TEXCOORD4)\n"
+"{ p = fsq(i, uv); float4 o[3]; SMAABlendingWeightCalculationVS(uv, px, o); o0 = o[0]; o1 = o[1]; o2 = o[2]; }\n"
+"float4 pb(float4 p:SV_Position, float2 uv:TEXCOORD0, float2 px:TEXCOORD1, float4 o0:TEXCOORD2, float4 o1:TEXCOORD3, float4 o2:TEXCOORD4) : SV_Target\n"
+"{ float4 o[3] = { o0, o1, o2 }; return SMAABlendingWeightCalculationPS(uv, px, o, edgesTex, areaTex, searchTex, float4(0, 0, 0, 0)); }\n"
+"void vn(uint i:SV_VertexID, out float4 p:SV_Position, out float2 uv:TEXCOORD0, out float4 o:TEXCOORD1) { p = fsq(i, uv); SMAANeighborhoodBlendingVS(uv, o); }\n"
+"float4 pn(float4 p:SV_Position, float2 uv:TEXCOORD0, float4 o:TEXCOORD1) : SV_Target { return SMAANeighborhoodBlendingPS(uv, o, colorTex, blendTex); }\n";
 
 typedef struct { uint64_t key; ID3D11ShaderResourceView *v; uint32_t used, size; } Kept;
 typedef struct { uint32_t at; int W, H, fmt; ID3D11Texture2D *t; ID3D11ShaderResourceView *v; ID3D11RenderTargetView *r; uint32_t used; } Copied;
-typedef struct { int w, h; ID3D11Texture2D *t, *back; ID3D11RenderTargetView *r; } Out;
+@@TAA@@
+typedef struct { int w, h; ID3D11Texture2D *t, *back[2]; ID3D11RenderTargetView *r; } Out;   /* (two read-back copies: see gpu_show) */
 static ID3D11Device *D;
 static ID3D11DeviceContext *X;
 static int S = 1, lost;
@@ -1795,11 +4578,12 @@ static ID3D11RenderTargetView *ec_r;
 static ID3D11ShaderResourceView *ec_v, *ez_v;
 static ID3D11DepthStencilView *ez_d;
 static ID3D11VertexShader *vs_draw, *vs_quad;
-static ID3D11PixelShader *ps_draw, *ps_fill, *ps_copy, *ps_show;
+static pD3DCompile sp_comp;                               /* (see spec_get) */
+static ID3D11PixelShader *ps_draw, *ps_one, *ps_fill, *ps_copy, *ps_show;   /* ps_one: ps_draw for one stage without indirect textures */
 static ID3D11InputLayout *layout;
 static ID3D11Buffer *cb_draw, *cb_rest, *vb, *ib;
 static size_t vb_n, ib_n;
-static ID3D11RasterizerState *rast, *rast_box;
+static ID3D11RasterizerState *rast, *rast_box, *rast_cull[2];   /* rast_cull: backs, fronts turned away (with the box) */
 static ID3D11BlendState *blends[4096], *masks[16];
 static ID3D11DepthStencilState *depths[32];
 static ID3D11SamplerState *samplers[36], *soft;
@@ -1808,6 +4592,29 @@ static Kept kept[KEPT];
 #define COPIES 128
 static Copied copies[COPIES];
 static Out outs[2];
+/* Anti-aliasing. MSAA: the game draws into many-sample copies of its picture and depth (ecm, ezm); before anything looks
+   at the picture (a copy for the game's effects, the way to the window) they are boiled down into ec and ez. FXAA / SMAA:
+   one or three passes over the finished picture on its way to the window (aa_t), nothing else changes. */
+static int MS = 1, ms_dirty, post;                        /* samples; drawn into since the last boiling down; 1 FXAA, 2 SMAA ready */
+static ID3D11Texture2D *ecm, *ezm;
+static ID3D11RenderTargetView *ecm_r;
+static ID3D11DepthStencilView *ezm_d;
+static ID3D11ShaderResourceView *ezm_v;
+static ID3D11PixelShader *ps_zres, *ps_fxaa, *ps_se, *ps_sb, *ps_sn;
+static ID3D11VertexShader *vs_se, *vs_sb, *vs_sn;
+static ID3D11Texture2D *aa_t, *sm_e, *sm_b;
+static ID3D11RenderTargetView *aa_r, *sm_er, *sm_br;
+static ID3D11ShaderResourceView *aa_v, *sm_ev, *sm_bv, *sm_av, *sm_sv;
+static ID3D11SamplerState *sm_lin, *sm_pt;
+/* TAA (see "temporal anti-aliasing" below). Nothing of it exists, and nothing below asks for it, unless it was chosen. */
+typedef struct { ID3D11Texture2D *t; ID3D11RenderTargetView *r; ID3D11ShaderResourceView *v; } Pic;
+static int taa, velk = 1;                                 /* on; the motion is this many times coarser than the picture (each way) */
+static Pic hist[2], vel, velo, ecn;                       /* the history (two in turn), this picture's motion and the last one's, the game's picture as it comes out */
+static ID3D11Texture2D *velz; static ID3D11DepthStencilView *velz_d; static ID3D11ShaderResourceView *velz_v;
+static ID3D11VertexShader *vs_move; static ID3D11PixelShader *ps_move, *ps_movt, *ps_taa;
+static ID3D11InputLayout *layout_mv; static ID3D11Buffer *mb; static size_t mb_n; static int mb_open;
+static int moving, scene_done, hist_i, hist_ok;
+static float jit[2], jit0[2];                             /* this picture's shift and the last one's, in the Wii's pixels */
 static int wrong(HRESULT h) { if (FAILED(h)) { lost = 1; return 1; } return 0; }
 #define RES(x) ((ID3D11Resource *)(x))
 
@@ -1844,7 +4651,146 @@ static ID3DBlob *build(pD3DCompile comp, const char *src, const char *name, cons
     }
     return b;
 }
+static int rt_view(int w, int h, DXGI_FORMAT f, ID3D11Texture2D **t, ID3D11RenderTargetView **r, ID3D11ShaderResourceView **v)
+{                                                         /* (optional parts: a failure isn't the card lost) */
+    D3D11_TEXTURE2D_DESC d;
+    memset(&d, 0, sizeof d);
+    d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1; d.Format = f; d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    return !FAILED(ID3D11Device_CreateTexture2D(D, &d, NULL, t)) && !FAILED(ID3D11Device_CreateRenderTargetView(D, RES(*t), NULL, r)) &&
+           !FAILED(ID3D11Device_CreateShaderResourceView(D, RES(*t), NULL, v));
+}
+static int fixed_tex(int w, int h, DXGI_FORMAT f, const unsigned char *px, int pitch, ID3D11ShaderResourceView **v)
+{
+    D3D11_TEXTURE2D_DESC d;
+    D3D11_SUBRESOURCE_DATA s = {px, (UINT)pitch, 0};
+    ID3D11Texture2D *t = NULL;
+    memset(&d, 0, sizeof d);
+    d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1; d.Format = f; d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(D, &d, &s, &t))) return 0;
+    const int ok = !FAILED(ID3D11Device_CreateShaderResourceView(D, RES(t), NULL, v));
+    ID3D11Texture2D_Release(t);
+    return ok;
+}
+static ID3D11PixelShader *ps_from(pD3DCompile comp, const char *src, const char *name)
+{
+    char note[600];
+    ID3D11PixelShader *p = NULL;
+    ID3DBlob *b = build(comp, src, name, "ps_5_0", note, sizeof note);
+    if (!b) return NULL;
+    if (FAILED(ID3D11Device_CreatePixelShader(D, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &p))) p = NULL;
+    ID3D10Blob_Release(b);
+    return p;
+}
+static ID3D11VertexShader *vs_from(pD3DCompile comp, const char *src, const char *name)
+{
+    char note[600];
+    ID3D11VertexShader *p = NULL;
+    ID3DBlob *b = build(comp, src, name, "vs_5_0", note, sizeof note);
+    if (!b) return NULL;
+    if (FAILED(ID3D11Device_CreateVertexShader(D, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &p))) p = NULL;
+    ID3D10Blob_Release(b);
+    return p;
+}
+static int taa_setup(pD3DCompile comp)                    /* 0: this card or its driver can't: SMAA then */
+{
+    char note[600];
+    velk = S >= 3 || getenv("TFU2_HALFMV") ? 2 : 1;
+    const int W = EW * S, H = EH * S, w = W / velk, h = H / velk;
+    ID3DBlob *b = build(comp, hlsl_move, "vs", "vs_5_0", note, sizeof note);
+    if (!b) return 0;
+    D3D11_INPUT_ELEMENT_DESC ie[12] = {{"P", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0}, {"C", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16}, {"C", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32}};
+    for (int i = 0; i < 8; i++) { D3D11_INPUT_ELEMENT_DESC e = {"T", (UINT)i, DXGI_FORMAT_R32G32B32_FLOAT, 0, 48 + 12 * (UINT)i}; ie[3 + i] = e; }
+    { D3D11_INPUT_ELEMENT_DESC e = {"Q", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0}; ie[11] = e; }   /* (the point's last place: a list of its own) */
+    const int ok = !FAILED(ID3D11Device_CreateVertexShader(D, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &vs_move)) &&
+                   !FAILED(ID3D11Device_CreateInputLayout(D, ie, 12, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), &layout_mv));
+    ID3D10Blob_Release(b);
+    if (!ok || !(ps_move = ps_from(comp, hlsl_move, "pm")) || !(ps_movt = ps_from(comp, hlsl_move, "ps")) || !(ps_taa = ps_from(comp, hlsl_taa, "ps"))) return 0;
+    D3D11_TEXTURE2D_DESC d;
+    memset(&d, 0, sizeof d);
+    d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
+    d.Format = DXGI_FORMAT_R24G8_TYPELESS; d.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_DEPTH_STENCIL_VIEW_DESC zd;
+    memset(&zd, 0, sizeof zd);
+    zd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; zd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    D3D11_SHADER_RESOURCE_VIEW_DESC zv;
+    memset(&zv, 0, sizeof zv);
+    zv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; zv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; zv.Texture2D.MipLevels = 1;
+    if (FAILED(ID3D11Device_CreateTexture2D(D, &d, NULL, &velz)) || FAILED(ID3D11Device_CreateDepthStencilView(D, RES(velz), &zd, &velz_d)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(D, RES(velz), &zv, &velz_v))) return 0;
+    for (int i = 0; i < 2; i++) if (!rt_view(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, &hist[i].t, &hist[i].r, &hist[i].v)) return 0;
+    return rt_view(w, h, DXGI_FORMAT_R32G32_FLOAT, &vel.t, &vel.r, &vel.v) && rt_view(w, h, DXGI_FORMAT_R32G32_FLOAT, &velo.t, &velo.r, &velo.v) &&
+           rt_view(W, H, DXGI_FORMAT_B8G8R8A8_UNORM, &ecn.t, &ecn.r, &ecn.v);
+}
+static void aa_setup(pD3DCompile comp)                    /* what the launcher's Anti-Aliasing asks for, as far as the card can */
+{
+    const int W = EW * S, H = EH * S;
+    D3D11_SAMPLER_DESC sd;
+    memset(&sd, 0, sizeof sd);
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.ComparisonFunc = D3D11_COMPARISON_NEVER; sd.MaxAnisotropy = 1;
+    sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    if (FAILED(ID3D11Device_CreateSamplerState(D, &sd, &sm_lin))) return;
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    if (FAILED(ID3D11Device_CreateSamplerState(D, &sd, &sm_pt))) return;
+    if (gpu_aa == 6) { if (taa_setup(comp)) { taa = 1; return; } gpu_aa = 2; }   /* (SMAA is the nearest it has) */
+    if (gpu_aa >= 3) {                                    /* MSAA: 2, 4 or 8 samples, or fewer if the card can't */
+        int want = gpu_aa == 3 ? 2 : gpu_aa == 4 ? 4 : 8;
+        for (; want > 1; want >>= 1) {
+            UINT q1 = 0, q2 = 0;
+            ID3D11Device_CheckMultisampleQualityLevels(D, DXGI_FORMAT_B8G8R8A8_UNORM, (UINT)want, &q1);
+            ID3D11Device_CheckMultisampleQualityLevels(D, DXGI_FORMAT_D24_UNORM_S8_UINT, (UINT)want, &q2);
+            if (q1 && q2) break;
+        }
+        if (want < 2 || !(ps_zres = ps_from(comp, hlsl_rest, "pz"))) return;
+        D3D11_TEXTURE2D_DESC d;
+        memset(&d, 0, sizeof d);
+        d.Width = (UINT)W; d.Height = (UINT)H; d.MipLevels = 1; d.ArraySize = 1; d.SampleDesc.Count = (UINT)want; d.Usage = D3D11_USAGE_DEFAULT;
+        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(ID3D11Device_CreateTexture2D(D, &d, NULL, &ecm))) return;
+        d.Format = DXGI_FORMAT_R24G8_TYPELESS; d.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(ID3D11Device_CreateTexture2D(D, &d, NULL, &ezm))) return;
+        D3D11_DEPTH_STENCIL_VIEW_DESC zd;
+        memset(&zd, 0, sizeof zd);
+        zd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; zd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+        D3D11_SHADER_RESOURCE_VIEW_DESC zv;
+        memset(&zv, 0, sizeof zv);
+        zv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; zv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+        if (FAILED(ID3D11Device_CreateRenderTargetView(D, RES(ecm), NULL, &ecm_r)) || FAILED(ID3D11Device_CreateDepthStencilView(D, RES(ezm), &zd, &ezm_d)) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(D, RES(ezm), &zv, &ezm_v))) return;
+        float black[4] = {0, 0, 0, 0};
+        ID3D11DeviceContext_ClearRenderTargetView(X, ecm_r, black);
+        ID3D11DeviceContext_ClearDepthStencilView(X, ezm_d, D3D11_CLEAR_DEPTH, 0, 0);
+        MS = want;
+    } else if (gpu_aa == 1) {                             /* FXAA */
+        if ((ps_fxaa = ps_from(comp, hlsl_fxaa, "pf")) && rt_view(W, H, DXGI_FORMAT_B8G8R8A8_UNORM, &aa_t, &aa_r, &aa_v)) post = 1;
+    } else if (gpu_aa == 2) {                             /* SMAA */
+        const size_t n = sizeof hlsl_smaa_head + sizeof hlsl_smaa_lib + sizeof hlsl_smaa_tail;
+        char *src = malloc(n);
+        if (!src) return;
+        snprintf(src, n, "%s%s%s", hlsl_smaa_head, hlsl_smaa_lib, hlsl_smaa_tail);
+        vs_se = vs_from(comp, src, "ve"); ps_se = ps_from(comp, src, "pe");
+        vs_sb = vs_from(comp, src, "vb"); ps_sb = ps_from(comp, src, "pb");
+        vs_sn = vs_from(comp, src, "vn"); ps_sn = ps_from(comp, src, "pn");
+        free(src);
+        if (vs_se && ps_se && vs_sb && ps_sb && vs_sn && ps_sn &&
+            fixed_tex(160, 560, DXGI_FORMAT_R8G8_UNORM, smaa_area, 160 * 2, &sm_av) && fixed_tex(64, 16, DXGI_FORMAT_R8_UNORM, smaa_search, 64, &sm_sv) &&
+            rt_view(W, H, DXGI_FORMAT_R8G8_UNORM, &sm_e, &sm_er, &sm_ev) && rt_view(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, &sm_b, &sm_br, &sm_bv) &&
+            rt_view(W, H, DXGI_FORMAT_B8G8R8A8_UNORM, &aa_t, &aa_r, &aa_v)) post = 2;
+    }
+}
+static int d3d_start(int scale, char *note, size_t n);
 int gpu_start(int scale, char *note, size_t n)
+{
+    char why[200] = "";
+    if (gpu_api == 1) {                                   /* Vulkan when asked for; if it can't, Direct3D 11 as before, and the note says why */
+        if (vkr_start(scale, why, sizeof why)) { snprintf(note, n, "%s", why); return gpu_vk = 1; }
+    }
+    if (!d3d_start(scale, note, n)) return 0;
+    if (why[0]) { const size_t k = strlen(note); snprintf(note + k, n - k, " (Direct3D 11 instead of Vulkan: %s)", why); }
+    return 1;
+}
+static int d3d_start(int scale, char *note, size_t n)
 {
     HMODULE dx = LoadLibraryA("d3d11.dll"), dg = LoadLibraryA("dxgi.dll"), dc = LoadLibraryA("d3dcompiler_47.dll");
     if (!dx || !dg || !dc) { snprintf(note, n, "DirectX 11 is not complete on this PC"); return 0; }
@@ -1884,6 +4830,19 @@ int gpu_start(int scale, char *note, size_t n)
 #undef P
 #undef N
     ID3D10Blob_Release(v1); ID3D10Blob_Release(p1); ID3D10Blob_Release(v2); ID3D10Blob_Release(p2); ID3D10Blob_Release(p3); ID3D10Blob_Release(p4);
+    if (!getenv("TFU2_NO_SPEC")) sp_comp = comp;           /* (TFU2_NO_SPEC=1: only the general programs, to compare) */
+    if (!getenv("TFU2_NO_FASTPS"))                        /* (TFU2_NO_FASTPS=1: no one-stage program either) */
+    {                                                     /* (without it every draw takes ps_draw) */
+        static const char one[] = "#define ONE 1\n";
+        char *src = malloc(sizeof one + sizeof hlsl_draw);
+        if (src) {
+            memcpy(src, one, sizeof one - 1); memcpy(src + sizeof one - 1, hlsl_draw, sizeof hlsl_draw);
+            char why[400];
+            ID3DBlob *b = build(comp, src, "ps", "ps_5_0", why, sizeof why);
+            if (b) { if (FAILED(ID3D11Device_CreatePixelShader(D, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_one))) ps_one = NULL; ID3D10Blob_Release(b); }
+            free(src);
+        }
+    }
     if (!make_tex(EW * S, EH * S, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &ec) ||
         !make_tex(EW * S, EH * S, 1, DXGI_FORMAT_R24G8_TYPELESS, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, &ez)) return 0;
     D3D11_DEPTH_STENCIL_VIEW_DESC zd;
@@ -1901,10 +4860,18 @@ int gpu_start(int scale, char *note, size_t n)
     if (FAILED(ID3D11Device_CreateRasterizerState(D, &rd, &rast))) return 0;
     rd.ScissorEnable = TRUE;
     if (FAILED(ID3D11Device_CreateRasterizerState(D, &rd, &rast_box))) return 0;
+    /* the chip's "back": its corners anticlockwise on the screen (gx_tri_front: area < 0) - the card's back with clockwise
+       in front (its picture is the right way up: see vs) */
+    rd.CullMode = D3D11_CULL_BACK;
+    if (FAILED(ID3D11Device_CreateRasterizerState(D, &rd, &rast_cull[0]))) return 0;
+    rd.CullMode = D3D11_CULL_FRONT;
+    if (FAILED(ID3D11Device_CreateRasterizerState(D, &rd, &rast_cull[1]))) return 0;
     float black[4] = {0, 0, 0, 0};
     ID3D11DeviceContext_ClearRenderTargetView(X, ec_r, black);
     ID3D11DeviceContext_ClearDepthStencilView(X, ez_d, D3D11_CLEAR_DEPTH, 0, 0);
-    snprintf(note, n, "%ls", bd.Description);
+    aa_setup(comp);
+    if (MS > 1) snprintf(note, n, "%ls, MSAA %dx", bd.Description, MS);
+    else snprintf(note, n, "%ls%s", bd.Description, taa ? ", TAA" : post == 1 ? ", FXAA" : post == 2 ? ", SMAA" : gpu_aa ? ", anti-aliasing not available" : "");
     return 1;
 }
 static ID3D11BlendState *blend_of(int b)                  /* 1 on, 2 subtract, 4 colour, 8 alpha, 16 has see-through, 32 fixed alpha, 64.. source factor, 512.. target factor */
@@ -1966,7 +4933,8 @@ static ID3D11SamplerState *sampler_of(const GpuTex *t)
     D3D11_SAMPLER_DESC d;
     memset(&d, 0, sizeof d);
     d.Filter = t->smooth ? (t->mips ? D3D11_FILTER_ANISOTROPIC : D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT) : D3D11_FILTER_MIN_MAG_MIP_POINT;
-    d.MaxAnisotropy = t->smooth && t->mips ? 8 : 1;
+    d.MaxAnisotropy = t->smooth && t->mips ? (UINT)(gpu_aniso < 1 ? 1 : gpu_aniso > 16 ? 16 : gpu_aniso) : 1;   /* (the launcher's
+                                                             Anisotropic filtering) */
     d.AddressU = am[ws]; d.AddressV = am[wt]; d.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     d.ComparisonFunc = D3D11_COMPARISON_NEVER;
     d.MaxLOD = t->mips ? 20.f : 0.f;
@@ -1978,21 +4946,84 @@ static void view(int w, int h)
     D3D11_VIEWPORT v = {0, 0, (float)w, (float)h, 0, 1};
     ID3D11DeviceContext_RSSetViewports(X, 1, &v);
 }
+/* Programs made for one set-up each (as Dolphin does): the draw program reads the stages from numbers it is given,
+   which costs the card a lot where effects cover the screen many times over. A helper thread builds one for each
+   set-up it sees (stages, alpha test), and until it is there, the general program draws. */
+#define SP_N 4096
+#define SP_K 70
+typedef struct { int32_t k[SP_K]; int nk; volatile LONG state; ID3DBlob *blob; ID3D11PixelShader *ps; } Spec;   /* state: 1 waiting, 2 built, 3 ready, 4 failed */
+static Spec sp_tab[SP_N];
+static int sp_q[SP_N]; static volatile LONG sp_qw, sp_qr;
+static HANDLE sp_wake, sp_thr;
+static DWORD WINAPI sp_worker(LPVOID u)
+{
+    (void)u;
+    static char src[sizeof hlsl_draw + 4096];
+    for (;;) {
+        if (sp_qr == sp_qw) { WaitForSingleObject(sp_wake, 200); continue; }
+        Spec *e = &sp_tab[sp_q[sp_qr % SP_N]];
+        const int32_t *k = e->k;
+        const int nst = k[0];
+        int at = snprintf(src, 4096, "#define SPEC 1\n#define NSTC %d\n#define MY %d\n#define MZ %d\n#define MW %d\n#define IZ %d\nstatic const int4 spa[%d] = {",
+                          nst, k[1], k[2], k[3], k[4], nst);
+        for (int n = 0; n < nst; n++) at += snprintf(src + at, 4096 - at, "%sint4(%d, %d, %d, %d)", n ? ", " : "", k[5 + 4 * n], k[6 + 4 * n], k[7 + 4 * n], k[8 + 4 * n]);
+        at += snprintf(src + at, 4096 - at, "};\n");
+        memcpy(src + at, hlsl_draw, sizeof hlsl_draw);
+        ID3DBlob *b = NULL, *er = NULL;
+        if (!FAILED(sp_comp(src, strlen(src), NULL, NULL, NULL, "ps", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &er)) && b) { e->blob = b; InterlockedExchange(&e->state, 2); }
+        else InterlockedExchange(&e->state, 4);
+        if (er) ID3D10Blob_Release(er);
+        InterlockedIncrement(&sp_qr);
+    }
+    return 0;
+}
+static ID3D11PixelShader *spec_get(const GpuDraw *d)       /* this set-up's own program, if there is one by now */
+{
+    if (!sp_comp || d->ind[0] || d->m0[0] < 1 || d->m0[0] > 16) return NULL;
+    int32_t k[SP_K]; int nk = 0;
+    k[nk++] = d->m0[0]; k[nk++] = d->m0[1]; k[nk++] = d->m0[2]; k[nk++] = d->m0[3]; k[nk++] = d->ind[2];
+    for (int n = 0; n < d->m0[0]; n++) for (int j = 0; j < 4; j++) k[nk++] = d->st[n * 2][j];
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < nk; i++) { h ^= (uint32_t)k[i]; h *= 16777619u; }
+    for (int t = 0; t < 32; t++) {
+        Spec *e = &sp_tab[(h + (uint32_t)t) % SP_N];
+        if (!e->state) {                                  /* new: to the helper thread */
+            if (sp_qw - sp_qr >= SP_N - 1) return NULL;
+            if (!sp_thr) { sp_wake = CreateEventA(NULL, FALSE, FALSE, NULL); sp_thr = CreateThread(NULL, 0, sp_worker, NULL, 0, NULL); if (sp_thr) SetThreadPriority(sp_thr, THREAD_PRIORITY_BELOW_NORMAL); }
+            memcpy(e->k, k, (size_t)nk * sizeof *k); e->nk = nk; e->state = 1;
+            sp_q[sp_qw % SP_N] = (int)((h + (uint32_t)t) % SP_N);
+            InterlockedIncrement(&sp_qw);
+            if (sp_wake) SetEvent(sp_wake);
+            return NULL;
+        }
+        if (e->nk != nk || memcmp(e->k, k, (size_t)nk * sizeof *k)) continue;
+        if (e->state == 2) {
+            if (FAILED(ID3D11Device_CreatePixelShader(D, ID3D10Blob_GetBufferPointer(e->blob), ID3D10Blob_GetBufferSize(e->blob), NULL, &e->ps))) e->ps = NULL;
+            ID3D10Blob_Release(e->blob); e->blob = NULL;
+            e->state = e->ps ? 3 : 4;
+        }
+        return e->state == 3 ? e->ps : NULL;
+    }
+    return NULL;
+}
 static int quad_on;                                       /* the card is set up for a clear, copy or show, not for the game's triangles */
+static int quad_was = 1;                                  /* to_draw set ps_draw: gpu_state sets its pixel program again */
 static void to_draw(void)
 {
+    ms_dirty = 1;
     if (!quad_on) return;
-    ID3D11ShaderResourceView *none[2] = {NULL, NULL};
-    ID3D11DeviceContext_PSSetShaderResources(X, 0, 2, none);
+    ID3D11ShaderResourceView *none[3] = {NULL, NULL, NULL};
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 3, none);
     UINT stride = VERT, off = 0;
-    ID3D11DeviceContext_OMSetRenderTargets(X, 1, &ec_r, ez_d);
+    ID3D11RenderTargetView *rt = MS > 1 ? ecm_r : ec_r;
+    ID3D11DeviceContext_OMSetRenderTargets(X, 1, &rt, MS > 1 ? ezm_d : ez_d);
     view(EW * S, EH * S);
     ID3D11DeviceContext_IASetInputLayout(X, layout);
     ID3D11DeviceContext_IASetPrimitiveTopology(X, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     if (vb) ID3D11DeviceContext_IASetVertexBuffers(X, 0, 1, &vb, &stride, &off);
     if (ib) ID3D11DeviceContext_IASetIndexBuffer(X, ib, DXGI_FORMAT_R32_UINT, 0);
     ID3D11DeviceContext_VSSetShader(X, vs_draw, NULL, 0);
-    ID3D11DeviceContext_PSSetShader(X, ps_draw, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(X, ps_draw, NULL, 0); quad_was = 1;
     ID3D11DeviceContext_VSSetConstantBuffers(X, 0, 1, &cb_draw);
     ID3D11DeviceContext_PSSetConstantBuffers(X, 0, 1, &cb_draw);
     ID3D11DeviceContext_RSSetState(X, rast_box);
@@ -2011,11 +5042,248 @@ static void to_quad(ID3D11PixelShader *ps, int scissor)
     ID3D11DeviceContext_RSSetState(X, scissor ? rast_box : rast);
     quad_on = 1;
 }
+static void ms_resolve(void)                              /* MSAA: the many-sample picture and depth into ec and ez */
+{
+    if (MS < 2 || !ms_dirty) return;
+    ms_dirty = 0;
+    ID3D11ShaderResourceView *none[8] = {NULL};
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, none);
+    ID3D11DeviceContext_OMSetRenderTargets(X, 0, NULL, NULL);
+    ID3D11DeviceContext_ResolveSubresource(X, RES(ec), 0, RES(ecm), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+    memset(rest, 0, sizeof rest);
+    to_quad(ps_zres, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(X, 0, NULL, ez_d);
+    ID3D11DeviceContext_PSSetShaderResources(X, 2, 1, &ezm_v);
+    ID3D11DeviceContext_OMSetBlendState(X, mask_of(0), NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(1 | 7 << 1 | 16), 0);   /* (always, written) */
+    view(EW * S, EH * S);
+    ID3D11DeviceContext_Draw(X, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(X, 2, 1, none);
+}
+static void post_pass(ID3D11VertexShader *vs, ID3D11PixelShader *ps, ID3D11RenderTargetView *to, int clear, ID3D11ShaderResourceView **in, int nin)
+{
+    float zero[4] = {0, 0, 0, 0};
+    ID3D11ShaderResourceView *none[8] = {NULL};
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, none);
+    to_quad(ps, 0);
+    if (vs) ID3D11DeviceContext_VSSetShader(X, vs, NULL, 0);
+    if (clear) ID3D11DeviceContext_ClearRenderTargetView(X, to, zero);
+    ID3D11DeviceContext_OMSetRenderTargets(X, 1, &to, NULL);
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, (UINT)nin, in);
+    ID3D11SamplerState *sm[2] = {sm_lin, sm_pt};
+    ID3D11DeviceContext_PSSetSamplers(X, 0, 2, sm);
+    ID3D11DeviceContext_OMSetBlendState(X, mask_of(15), NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(0), 0);
+    view(EW * S, EH * S);
+    ID3D11DeviceContext_Draw(X, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, none);
+}
+static ID3D11ShaderResourceView *post_run(void)           /* FXAA / SMAA over the finished picture: what to show */
+{
+    if (!post) return ec_v;
+    memset(rest, 0, sizeof rest);
+    float *c = (float *)&rest[12];
+    c[0] = 1.f / (float)(EW * S); c[1] = 1.f / (float)(EH * S); c[2] = (float)(EW * S); c[3] = (float)(EH * S);
+    if (post == 1) { post_pass(NULL, ps_fxaa, aa_r, 0, &ec_v, 1); return aa_v; }
+    ID3D11ShaderResourceView *e[1] = {ec_v}, *b[5] = {NULL, sm_ev, NULL, sm_av, sm_sv}, *f[3] = {ec_v, NULL, sm_bv};
+    post_pass(vs_se, ps_se, sm_er, 1, e, 1);
+    post_pass(vs_sb, ps_sb, sm_br, 1, b, 5);
+    post_pass(vs_sn, ps_sn, aa_r, 0, f, 3);
+    return aa_v;
+}
+/* ---- temporal anti-aliasing ----
+   The same as recomp_vk.c's, where it is explained: every picture is drawn a fraction of a pixel aside (jit); what covers
+   it for good is drawn once more into a picture of its own that says how far everything moved; and the picture is mixed
+   into what the ones before added up to, taken from where each pixel was then. All of it only with taa. */
+typedef struct { GpuDraw d; ID3D11ShaderResourceView *v[8]; ID3D11SamplerState *s[8]; int cull, depth, test; int32_t box[4]; } Setup;   /* a set-up to be drawn with again */
+typedef struct { int setup, first, n; uint32_t z; int32_t box[4]; } Again;   /* setup -1: a clear */
+static Setup *setups; static int nsetups, csetups;
+static Again *again; static int nagain, cagain;
+static int mv_take, mv_solid, mv_reset, solid_yet;        /* the set-up in use: wanted, 3D with depth, a clear in disguise */
+/* the card's clock at four places of a picture (only for the report) */
+static struct { ID3D11Query *dis, *t[4]; int marks; } tq[6]; static int tq_i, tq_off;
+static double tq_ms[3]; static unsigned long long tq_n;
+static void mark(int k)
+{
+    if (!taa || tq_off) return;
+    if (!k) {
+        if (!tq[tq_i].dis) {
+            D3D11_QUERY_DESC q = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, c = {D3D11_QUERY_TIMESTAMP, 0};
+            if (FAILED(ID3D11Device_CreateQuery(D, &q, &tq[tq_i].dis))) { tq[tq_i].dis = NULL; tq_off = 1; return; }
+            for (int i = 0; i < 4; i++) if (FAILED(ID3D11Device_CreateQuery(D, &c, &tq[tq_i].t[i]))) { tq_off = 1; return; }
+        } else if (tq[tq_i].marks == 15) {                /* what it said six pictures ago; not there yet: left out, nobody waits for it */
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT q; UINT64 t[4]; int ok = 1;
+            #define GOT(a_, p_) (ID3D11DeviceContext_GetData(X, (ID3D11Asynchronous *)(a_), p_, sizeof *(p_), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK)
+            ok = GOT(tq[tq_i].dis, &q) && !q.Disjoint && q.Frequency;
+            for (int i = 0; i < 4 && ok; i++) ok = GOT(tq[tq_i].t[i], &t[i]);
+            #undef GOT
+            if (ok) { for (int i = 0; i < 3; i++) if (t[i + 1] > t[i]) tq_ms[i] += (double)(t[i + 1] - t[i]) * 1e3 / (double)q.Frequency; tq_n++; }
+        }
+        tq[tq_i].marks = 0;
+        ID3D11DeviceContext_Begin(X, (ID3D11Asynchronous *)tq[tq_i].dis);
+    }
+    if (!tq[tq_i].dis || (k && !(tq[tq_i].marks & 1))) return;
+    ID3D11DeviceContext_End(X, (ID3D11Asynchronous *)tq[tq_i].t[k]); tq[tq_i].marks |= 1 << k;
+}
+static void mark_end(void)                                /* (the picture is on its way) */
+{
+    if (!taa || tq_off || !(tq[tq_i].marks & 1)) return;
+    ID3D11DeviceContext_End(X, (ID3D11Asynchronous *)tq[tq_i].dis);
+    tq_i = (tq_i + 1) % 6;
+}
+void gpu_times(char *t, size_t n)
+{
+    t[0] = 0;
+    if (gpu_vk) { vkr_times(t, n); return; }
+    if (tq_n) snprintf(t, n, "  Direct3D 11 with TAA, a picture with 3D in it (%llu of them), ms on the card: drawing up to the end of the 3D %.2f, motion %.2f, TAA %.2f\n",
+                       tq_n, tq_ms[0] / (double)tq_n, tq_ms[1] / (double)tq_n, tq_ms[2] / (double)tq_n);
+}
+static void taa_begin(void)
+{
+    static const float at[8][2] = {{0, -.16667f}, {-.25f, .16667f}, {.25f, -.38889f}, {-.375f, -.05556f}, {.125f, .27778f}, {-.125f, -.27778f}, {.375f, .05556f}, {-.4375f, .38889f}};
+    moving = scene_done = solid_yet = mv_take = 0; nagain = nsetups = 0;
+    jit[0] = at[turn & 7][0] / (float)S; jit[1] = at[turn & 7][1] / (float)S;
+}
+static void motion_state(const GpuDraw *d, ID3D11ShaderResourceView **v, ID3D11SamplerState **s, int depth, const int *box)
+{
+    const int persp = d->ind[3] & 4, zon = depth & 1, fn = depth >> 1 & 7, wr = zon && (depth & 16), l = d->m0[1], a0 = d->m0[2], a1 = d->m0[3];
+    mv_solid = persp && wr;
+    mv_reset = !persp && wr && fn == 7;                   /* a flat picture over everything, at a set depth: the game's way to clear */
+    mv_take = wr || (persp && !solid_yet && (!zon || fn == 7));
+    if (!mv_take) return;
+    if (nsetups == csetups) { Setup *p = realloc(setups, (size_t)(csetups + 256) * sizeof *p); if (!p) { mv_take = 0; return; } setups = p; csetups += 256; }
+    Setup *u = &setups[nsetups++];
+    u->d = *d; u->cull = d->ind[3] & 3; u->depth = depth;
+    u->test = !((a0 == 7 && a1 == 7 && l != 2) || (l == 1 && (a0 == 7 || a1 == 7)));   /* (pixels can be left out by their alpha) */
+    memcpy(u->box, box, sizeof u->box);
+    if (u->test) for (int i = 0; i < 8; i++) { u->v[i] = v[i]; u->s[i] = s[i]; if (v[i]) ID3D11ShaderResourceView_AddRef(v[i]); }   /* (held until it was drawn with) */
+}
+static Again *again_new(void)
+{
+    if (nagain == cagain) { Again *a = realloc(again, (size_t)(cagain + 1024) * sizeof *a); if (!a) return NULL; again = a; cagain += 1024; }
+    return &again[nagain++];
+}
+static void motion_draw(int first, int n)
+{
+    if (!mv_take) return;
+    if (mv_solid) solid_yet = 1; else if (mv_reset) solid_yet = 0;
+    Again *a = nagain ? &again[nagain - 1] : NULL;
+    if (a && a->setup == nsetups - 1 && a->first + a->n == first) { a->n += n; return; }
+    if (!(a = again_new())) return;
+    a->setup = nsetups - 1; a->first = first; a->n = n;
+}
+static void motion_drop(void)                             /* the pictures held for it */
+{
+    for (int i = 0; i < nsetups; i++) if (setups[i].test) for (int k = 0; k < 8; k++) if (setups[i].v[k]) ID3D11ShaderResourceView_Release(setups[i].v[k]);
+    nsetups = nagain = 0;
+}
+static void motion_pass(void)
+{
+    const float far_[4] = {10000.f, 10000.f, 0, 0};       /* (all of it unknown, and farthest) */
+    ID3D11ShaderResourceView *none[8] = {NULL};
+    const Pic t = vel; vel = velo; velo = t;
+    scene_done = 1;
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, none);
+    ID3D11DeviceContext_ClearRenderTargetView(X, vel.r, far_);
+    ID3D11DeviceContext_ClearDepthStencilView(X, velz_d, D3D11_CLEAR_DEPTH, 1.f, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(X, 1, &vel.r, velz_d);
+    ID3D11DeviceContext_OMSetBlendState(X, mask_of(15), NULL, 0xFFFFFFFFu);
+    view(EW * S / velk, EH * S / velk);
+    quad_on = 1;
+    int ready = 0, had = -1;
+    for (int i = 0; i < nagain; i++) {
+        const Again *a = &again[i];
+        if (a->setup < 0) {
+            float *c = (float *)&rest[12];
+            memset(rest, 0, sizeof rest);
+            rest[8] = -1; rest[4] = (int32_t)a->z; c[0] = c[1] = 10000.f;
+            to_quad(ps_fill, 1);
+            const D3D11_RECT r = {a->box[0] / velk, a->box[1] / velk, (a->box[2] + velk - 1) / velk, (a->box[3] + velk - 1) / velk};
+            ID3D11DeviceContext_RSSetScissorRects(X, 1, &r);
+            ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(1 | 7 << 1 | 16), 0);
+            ID3D11DeviceContext_Draw(X, 3, 0);
+            ready = 0; had = -1;
+            continue;
+        }
+        if (!ready) {
+            ID3D11Buffer *b[2] = {vb, mb}; const UINT stride[2] = {VERT, 16}, off[2] = {0, 0};
+            ID3D11DeviceContext_IASetInputLayout(X, layout_mv);
+            ID3D11DeviceContext_IASetPrimitiveTopology(X, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ID3D11DeviceContext_IASetVertexBuffers(X, 0, 2, b, stride, off);
+            ID3D11DeviceContext_IASetIndexBuffer(X, ib, DXGI_FORMAT_R32_UINT, 0);
+            ID3D11DeviceContext_VSSetShader(X, vs_move, NULL, 0);
+            ID3D11DeviceContext_VSSetConstantBuffers(X, 0, 1, &cb_draw);
+            ID3D11DeviceContext_PSSetConstantBuffers(X, 0, 1, &cb_draw);
+            ready = 1;
+        }
+        const Setup *u = &setups[a->setup];
+        if (a->setup != had) {
+            const Setup *w = had < 0 ? NULL : &setups[had];
+            fill(cb_draw, &u->d, sizeof u->d);
+            if (!w || w->test != u->test) ID3D11DeviceContext_PSSetShader(X, u->test ? ps_movt : ps_move, NULL, 0);
+            if (u->test) { ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, u->v); ID3D11DeviceContext_PSSetSamplers(X, 0, 8, u->s); }
+            if (!w || w->cull != u->cull) ID3D11DeviceContext_RSSetState(X, u->cull == 1 ? rast_cull[0] : u->cull == 2 ? rast_cull[1] : rast_box);
+            if (!w || w->depth != u->depth) ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(u->depth), 0);
+            const D3D11_RECT r = {u->box[0] * S / velk, u->box[1] * S / velk, ((u->box[2] + 1) * S + velk - 1) / velk, ((u->box[3] + 1) * S + velk - 1) / velk};
+            ID3D11DeviceContext_RSSetScissorRects(X, 1, &r);
+            had = a->setup;
+        }
+        ID3D11DeviceContext_DrawIndexed(X, (UINT)a->n * 3, (UINT)a->first * 3, 0);
+    }
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, none);
+    motion_drop();
+    quad_on = 1;
+}
+float *gpu_motion(int nv)
+{
+    if (gpu_vk) return vkr_motion(nv);
+    if (!taa || lost) return NULL;
+    const size_t a = (size_t)(nv < 1 ? 1 : nv) * 16;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (a > mb_n) {
+        if (mb) ID3D11Buffer_Release(mb);
+        mb = NULL; mb_n = a + a / 2;
+        if (mb_n < (1u << 20)) mb_n = 1u << 20;
+        if (!make_buf(mb_n, D3D11_BIND_VERTEX_BUFFER, &mb)) return NULL;
+    }
+    if (wrong(ID3D11DeviceContext_Map(X, RES(mb), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return NULL;
+    moving = mb_open = 1;
+    return m.pData;
+}
+void gpu_scene_end(void)
+{
+    if (gpu_vk) { vkr_scene_end(); return; }
+    if (!taa || !moving || lost || scene_done) return;
+    mark(1);
+    motion_pass(); mark(2);
+    const int start = !hist_ok || gpu_cut;
+    ID3D11ShaderResourceView *in[5] = {ec_v, vel.v, velz_v, start ? NULL : hist[hist_i].v, start ? NULL : velo.v}, *none[8] = {NULL};
+    ID3D11RenderTargetView *to[2] = {hist[hist_i ^ 1].r, ecn.r}, *no[2] = {NULL, NULL};
+    memset(rest, 0, sizeof rest);
+    float *c = (float *)&rest[12];
+    c[0] = jit[0]; c[1] = jit[1]; c[2] = (float)S; c[3] = (float)(start + (velk == 2 ? 2 : 0));
+    memcpy(rest, jit0, sizeof jit0); memcpy(jit0, jit, sizeof jit);
+    to_quad(ps_taa, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(X, 2, to, NULL);
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 5, in);
+    ID3D11DeviceContext_PSSetSamplers(X, 0, 1, &sm_lin);
+    ID3D11DeviceContext_OMSetBlendState(X, mask_of(15), NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(0), 0);
+    view(EW * S, EH * S);
+    ID3D11DeviceContext_Draw(X, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, none);
+    ID3D11DeviceContext_OMSetRenderTargets(X, 2, no, NULL);
+    const Pic t = {ec, ec_r, ec_v};                       /* what came out is the game's picture from here on */
+    ec = ecn.t; ec_r = ecn.r; ec_v = ecn.v; ecn = t;
+    hist_i ^= 1; hist_ok = 1; mark(3);
+}
 int gpu_begin(int nv, int ntri, void **verts, uint32_t **index)
 {
+    if (gpu_vk) return vkr_begin(nv, ntri, verts, index);
     D3D11_MAPPED_SUBRESOURCE m;
     size_t a = (size_t)(nv < 1 ? 1 : nv) * VERT, b = (size_t)(ntri < 1 ? 1 : ntri) * 12;
     turn++;
+    if (taa) { motion_drop(); taa_begin(); mark(0); }
     if (a > vb_n) {
         if (vb) ID3D11Buffer_Release(vb);
         vb = NULL; vb_n = a + a / 2;
@@ -2036,14 +5304,31 @@ int gpu_begin(int nv, int ntri, void **verts, uint32_t **index)
 }
 void gpu_ready(void)
 {
+    if (gpu_vk) { vkr_ready(); return; }
     ID3D11DeviceContext_Unmap(X, RES(vb), 0);
     ID3D11DeviceContext_Unmap(X, RES(ib), 0);
+    if (mb_open) { ID3D11DeviceContext_Unmap(X, RES(mb), 0); mb_open = 0; }
     quad_on = 1;
     to_draw();
 }
 void gpu_state(const GpuDraw *d, const GpuTex *tex, int blend, int depth, const int *box)
 {
+    if (gpu_vk) { vkr_state(d, tex, blend, depth, box); return; }
     to_draw();
+    {
+        const int cu = d->ind[3] & 3;
+        ID3D11DeviceContext_RSSetState(X, cu == 1 ? rast_cull[0] : cu == 2 ? rast_cull[1] : rast_box);
+    }
+    {
+        static ID3D11PixelShader *now;
+        ID3D11PixelShader *want = spec_get(d);
+        if (!want) want = ps_one && d->m0[0] == 1 && !d->ind[0] ? ps_one : ps_draw;
+        if (want != now || quad_was) { ID3D11DeviceContext_PSSetShader(X, want, NULL, 0); now = want; quad_was = 0; }
+    }
+    if (moving && !scene_done && (d->ind[3] & 4) && (d->vp0[0] >= 250 || d->vp0[0] <= -250)) {   /* (TAA) 3D of the whole view: a fraction of a pixel aside */
+        static GpuDraw off_d;
+        off_d = *d; off_d.vp0[2] += jit[0]; off_d.vp0[3] += jit[1]; d = &off_d;
+    }
     fill(cb_draw, d, sizeof *d);
     ID3D11ShaderResourceView *v[8];
     ID3D11SamplerState *s[8];
@@ -2054,10 +5339,17 @@ void gpu_state(const GpuDraw *d, const GpuTex *tex, int blend, int depth, const 
     ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(depth), 0);
     D3D11_RECT r = {box[0] * S, box[1] * S, (box[2] + 1) * S, (box[3] + 1) * S};
     ID3D11DeviceContext_RSSetScissorRects(X, 1, &r);
+    if (moving && !scene_done) motion_state(d, v, s, depth, box); else mv_take = 0;
 }
-void gpu_draw(int first_tri, int n) { ID3D11DeviceContext_DrawIndexed(X, (UINT)n * 3, (UINT)first_tri * 3, 0); }
+void gpu_draw(int first_tri, int n)
+{
+    if (gpu_vk) { vkr_draw(first_tri, n); return; }
+    ID3D11DeviceContext_DrawIndexed(X, (UINT)n * 3, (UINT)first_tri * 3, 0);
+    if (moving && !scene_done) motion_draw(first_tri, n);
+}
 void gpu_clear(int x0, int y0, int w, int h, uint32_t colour, uint32_t keep, int depth_too, uint32_t z)
 {
+    if (gpu_vk) { vkr_clear(x0, y0, w, h, colour, keep, depth_too, z); return; }
     float *c = (float *)&rest[12];
     memset(rest, 0, sizeof rest);
     rest[8] = -1; rest[4] = (int32_t)(z & 0xFFFFFFu);
@@ -2069,9 +5361,15 @@ void gpu_clear(int x0, int y0, int w, int h, uint32_t colour, uint32_t keep, int
     ID3D11DeviceContext_OMSetBlendState(X, mask_of((keep & 0xFFFFFFu ? 0 : 7) | (keep >> 24 ? 0 : 8)), NULL, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(depth_too ? 1 | 7 << 1 | 16 : 0), 0);
     ID3D11DeviceContext_Draw(X, 3, 0);
+    if (moving && !scene_done && depth_too) {
+        Again *a = again_new();
+        if (a) { a->setup = -1; a->n = 0; a->z = z & 0xFFFFFFu; a->box[0] = x0 * S; a->box[1] = y0 * S; a->box[2] = (x0 + w) * S; a->box[3] = (y0 + h) * S; }
+        if (w >= EW * 3 / 4 && h >= EH * 3 / 4) solid_yet = 0;
+    }
 }
 void *gpu_copied(uint32_t at, int *W, int *H, int *fmt)
 {
+    if (gpu_vk) return vkr_copied(at, W, H, fmt);
     for (int i = 0; i < COPIES; i++) if (copies[i].v && copies[i].at == at) {
         copies[i].used = turn; *W = copies[i].W; *H = copies[i].H; *fmt = copies[i].fmt;
         return copies[i].v;
@@ -2080,6 +5378,8 @@ void *gpu_copied(uint32_t at, int *W, int *H, int *fmt)
 }
 void gpu_copy(const GpuCopy *k)
 {
+    if (gpu_vk) { vkr_copy(k); return; }
+    ms_resolve();
     Copied *c = NULL, *old = &copies[0];
     for (int i = 0; i < COPIES; i++) {
         if (copies[i].v && copies[i].at == k->dst) c = &copies[i];
@@ -2125,6 +5425,7 @@ static Kept *place(uint64_t key)
 static void forget(Kept *k) { ID3D11ShaderResourceView_Release(k->v); gpu_bytes -= k->size; memset(k, 0, sizeof *k); }
 void *gpu_tex_find(uint64_t key)
 {
+    if (gpu_vk) return vkr_tex_find(key);
     Kept *k = place(key);
     if (!k->v || k->key != key) return NULL;
     k->used = turn;
@@ -2132,6 +5433,7 @@ void *gpu_tex_find(uint64_t key)
 }
 void *gpu_tex_make(uint64_t key, int w, int h, const uint32_t *px)
 {
+    if (gpu_vk) return vkr_tex_make(key, w, h, px);
     Kept *k = place(key);
     ID3D11Texture2D *t = NULL;
     if (k->v) forget(k);
@@ -2148,9 +5450,10 @@ void *gpu_tex_make(uint64_t key, int w, int h, const uint32_t *px)
 static int out_make(Out *o, int w, int h)
 {
     if (o->t && o->w == w && o->h == h) return 1;
-    if (o->t) { ID3D11Texture2D_Release(o->t); ID3D11Texture2D_Release(o->back); ID3D11RenderTargetView_Release(o->r); memset(o, 0, sizeof *o); }
+    if (o->t) { ID3D11Texture2D_Release(o->t); ID3D11Texture2D_Release(o->back[0]); ID3D11Texture2D_Release(o->back[1]); ID3D11RenderTargetView_Release(o->r); memset(o, 0, sizeof *o); }
     if (!make_tex(w, h, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, &o->t) ||
-        !make_tex(w, h, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, 0, &o->back) || wrong(ID3D11Device_CreateRenderTargetView(D, RES(o->t), NULL, &o->r))) return 0;
+        !make_tex(w, h, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, 0, &o->back[0]) || !make_tex(w, h, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, 0, &o->back[1]) ||
+        wrong(ID3D11Device_CreateRenderTargetView(D, RES(o->t), NULL, &o->r))) return 0;
     o->w = w; o->h = h;
     return 1;
 }
@@ -2164,6 +5467,8 @@ static int read_back(ID3D11Texture2D *t, int w, int h, uint32_t *to)
 }
 int gpu_show(int x0, int y0, int w, int h, uint32_t *small_px, int bw, int bh, uint32_t *big)
 {
+    if (gpu_vk) return vkr_show(x0, y0, w, h, small_px, bw, bh, big);
+    static int cur, have_last, lw, lh, lbw, lbh, lbig;              /* the read-back copy written now; the sizes of the picture before */
     if (!soft) {
         D3D11_SAMPLER_DESC d;
         memset(&d, 0, sizeof d);
@@ -2171,6 +5476,9 @@ int gpu_show(int x0, int y0, int w, int h, uint32_t *small_px, int bw, int bh, u
         d.ComparisonFunc = D3D11_COMPARISON_NEVER; d.MaxAnisotropy = 1;
         if (wrong(ID3D11Device_CreateSamplerState(D, &d, &soft))) return 0;
     }
+    ms_resolve();
+    if (taa && !scene_done) hist_ok = 0;                  /* (a picture without 3D: what comes after it starts anew) */
+    ID3D11ShaderResourceView *src = post_run();
     ID3D11ShaderResourceView *none[8] = {NULL};
     ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, none);
     for (int i = 0; i < 2; i++) {
@@ -2183,22 +5491,37 @@ int gpu_show(int x0, int y0, int w, int h, uint32_t *small_px, int bw, int bh, u
         c[0] = (float)(x0 * S); c[1] = (float)(y0 * S); c[2] = (float)(w * S); c[3] = (float)(h * S);
         to_quad(ps_show, 0);
         ID3D11DeviceContext_OMSetRenderTargets(X, 1, &outs[i].r, NULL);
-        ID3D11DeviceContext_PSSetShaderResources(X, 0, 1, &ec_v);
+        ID3D11DeviceContext_PSSetShaderResources(X, 0, 1, &src);
         ID3D11DeviceContext_PSSetSamplers(X, 0, 1, &soft);
         ID3D11DeviceContext_OMSetBlendState(X, mask_of(15), NULL, 0xFFFFFFFFu);
         ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(0), 0);
         view(tw, th);
         ID3D11DeviceContext_Draw(X, 3, 0);
-        ID3D11DeviceContext_CopyResource(X, RES(outs[i].back), RES(outs[i].t));
+        ID3D11DeviceContext_CopyResource(X, RES(outs[i].back[cur]), RES(outs[i].t));
     }
+    mark_end();
     ID3D11DeviceContext_Flush(X);
-    if (!read_back(outs[0].back, w, h, small_px)) return 0;
-    if (big && !read_back(outs[1].back, bw, bh, big)) return 0;
+    /* The picture comes back one frame late: the card's copy of THIS picture is left to finish while the game goes on, and the
+       one from the frame before (long finished) is read now. Waiting for each picture had the card and the processor take
+       turns - 14 ms a picture at 3200 x 2640 with nothing else happening (native_report). When the sizes change (another
+       part of the picture, the window resized) this picture is waited for once, as before; the next one is then shown a
+       second time while the line fills again. */
+    /* (The window's pictures go round three buffers, so a frame where nothing was read handed over one from three pictures
+       back - or, if that buffer was new, nothing at all: a black frame. So something is always read: the other read-back
+       copy always holds the picture before this one, whether it was read late or waited for.) */
+    const int same = have_last && lw == w && lh == h && lbw == bw && lbh == bh && lbig == (big != NULL);
+    const int from = same ? cur ^ 1 : cur;
+    if (!read_back(outs[0].back[from], w, h, small_px)) return 0;
+    if (big && !read_back(outs[1].back[from], bw, bh, big)) return 0;
+    have_last = 1; lw = w; lh = h; lbw = bw; lbh = bh; lbig = big != NULL;
+    cur ^= 1;
     return !lost;
 }
 int gpu_peek(uint32_t *colour, uint32_t *z)
 {
+    if (gpu_vk) return vkr_peek(colour, z);
     ID3D11Texture2D *t;
+    ms_resolve();
     if (!make_tex(EW * S, EH * S, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, 0, &t)) return 0;
     ID3D11DeviceContext_CopyResource(X, RES(t), RES(ec));
     int ok = read_back(t, EW * S, EH * S, colour);
@@ -2234,8 +5557,10 @@ RUNTIME_MAIN_C = r"""/* runtime_main.c - the native port's runtime (generated by
 #define MEM1_SIZE 0x01800000u   /* 24 MB */
 #define MEM2_SIZE 0x04000000u   /* 64 MB */
 uint8_t mem1[MEM1_SIZE + 16];                             /* (+16: a read across the very end stays inside) */
-static uint8_t mem2[MEM2_SIZE + 16];
+uint8_t mem2[MEM2_SIZE + 16];                             /* (not static: the translated code reaches it straight) */
 uint32_t g_trace[TRACE_N], g_trace_sp[TRACE_N];
+uint32_t g_reservation_addr;
+int g_reservation_valid;
 uint32_t g_trace_pos;
 uint32_t g_pc;
 static unsigned hic_n, hic_max, hic_job[6];
@@ -2248,6 +5573,8 @@ extern const uint32_t g_func_count;
 
 static char g_report_path[1024] = "native_report.txt";
 static char g_learned_path[1024] = "native_learned.txt";
+static unsigned long long it_instr, it_runs;              /* the interpreter (new code run at once): instructions, runs */
+static uint32_t it_addr[64]; static unsigned it_n;         /* addresses it ran this session (for the report) */
 static FILE *g_report;
 
 static void out(const char *fmt, ...)
@@ -2272,6 +5599,23 @@ static unsigned long long gx_fifo_bytes;
 static void rt_stop(const char *fmt, ...);
 static __thread int g_snap;                              /* 1: write the report but keep the game running */
 static __thread const char *thr_name = "the game's own code";   /* for the crash report */
+/* the threads the F3 overlay measures (its Threads line): each signs itself in, once, with what it does */
+enum { THR_GAME, THR_CHIP, THR_SOUND, THR_DRAW, THR_UNPACK };
+#define THR_MAX 32
+static void *thr_h[THR_MAX];
+static unsigned char thr_kind[THR_MAX];
+static volatile int thr_n;
+__declspec(dllimport) void *__stdcall OpenThread(unsigned long what, int inherit, unsigned long id);
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+static void thr_sign_in(int kind)
+{
+    void *h = OpenThread(0x0800u, 0, GetCurrentThreadId());   /* THREAD_QUERY_LIMITED_INFORMATION: its times */
+    if (!h) return;
+    const int i = __atomic_fetch_add(&thr_n, 1, __ATOMIC_SEQ_CST);
+    if (i >= THR_MAX) return;
+    thr_kind[i] = (unsigned char)kind;
+    __atomic_store_n(&thr_h[i], h, __ATOMIC_RELEASE);
+}
 static char g_update_path[1100];                         /* the launcher's update folder: a newer translator waits there */
 static time_t g_started;
 /* Stuck on a screen with nobody playing: a fresh start gets further than waiting, because the dead
@@ -2984,6 +6328,9 @@ static uint64_t tb_now(void)
 /* Video: the display interrupts DI0-DI3 (CC002030-3F). Bit 28 = enabled,
    bit 31 = happened. Here they happen once per frame, 60 times a second. */
 static uint32_t vi_di[4];
+static unsigned vi_hz = 60;                               /* the display interrupts a second: 60 as on a Wii (the 60 frame rate
+                                                             changes the game's own limiter instead, see "Frame rate: 60"; 120 and
+                                                             240 set this too) */
 static uint64_t vi_frame;
 static unsigned long long vi_frames;
 static int is_vi_di(uint32_t a) { return (a & 0xFFFFFFF0u) == 0xCC002030u; }
@@ -3117,6 +6464,7 @@ static int tev_reg[4][4], tev_k[4][4];            /* PREV, C0, C1, C2 and the 4 
 static int gx_show;                               /* main() turns the window on */
 static void *gx_hwnd;
 static unsigned long long gx_tris, gx_pixels, gx_tex_copies, gx_tex_fmts, gx_lines, gx_render_us, gx_presents, gx_skipped;
+static void stats_note_picture(void);                     /* (the F3 overlay's frame time) */
 static int gx_skip;                               /* this picture isn't drawn: drawing is too slow to draw every one */
 static uint64_t gx_frame_us, gx_next_draw;
 static void gx_window_show(void);
@@ -3128,6 +6476,8 @@ enum { HINT_NONE, HINT_CLICK, HINT_POINT, HINT_MENU, HINT_FIGHT, HINT_PAD_POINT,
        HINT_Q_DIR, HINT_Q_SHAKE, HINT_Q_PRS, HINT_QP_DIR, HINT_QP_SHAKE, HINT_QP_PRS,
        HINT_F6_OFF, HINT_F6_BODY, HINT_F6_ALL, HINT_F6_NO, HINT_P2_IN, HINT_P2_OUT, HINT_N };
 static int hint_mode;                                     /* help bar: 0 by itself, 1 always, 2 never (F1) */
+static void stats_key(void);                               /* F3 (below, with the picture code) */
+static int hint_off = -1;                                 /* the launcher's "Help bar in the game: Hide": never at all, F1 included (-1: not read yet) */
 static int shape_mode;                                    /* F7: 0 as the game draws, 1 always 4:3, 2 always 16:9 */
 static int pic_nice = 1;                                  /* smooth and sharp picture; F9 switches it off and on */
 static void gx_window_blit(void);
@@ -3210,14 +6560,29 @@ static const uint8_t *gx_tex_mem(uint32_t ph, uint32_t n, int *copied)
    only worked out (and handed to the helpers) again after a setting really changed. */
 static int gx_dirty = 1;
 static int gx_drop;                                       /* this picture will not be drawn: don't record it */
+static unsigned lt_ver = 1;                               /* goes up when a light or a colour channel's setting changes (gx_lt_get) */
 static void xf_write(uint32_t a, uint32_t v)
 {
-    if (a < 0x1000) xf_raw[a] = v;                        /* matrices and lights: read fresh for every vertex */
-    else if (a < 0x1100 && xf_reg[a - 0x1000] != v) { xf_reg[a - 0x1000] = v; gx_dirty = 1; }
+    if (a < 0x1000) { if (a >= 0x600 && a < 0x680 && xf_raw[a] != v) lt_ver++; xf_raw[a] = v; }   /* matrices and lights */
+    else if (a < 0x1100 && xf_reg[a - 0x1000] != v) { xf_reg[a - 0x1000] = v; gx_dirty = 1; lt_ver++; }
+}
+/* For the report: the texture matrices many draws share (30: the first one, 60: "no change", and the same for the
+   second step). In one run in four every texture was a single colour: one of them was all 0. The last loads of each. */
+static const struct { uint32_t at; const char *n; } xf_key[4] = {{30 * 4, "30"}, {60 * 4, "60"}, {0x500 + 61 * 4, "post 61"}, {0x500, "post 0"}};
+static struct { double t; uint32_t a, n, v0; uint8_t kind; } xf_ld[4][6];
+static unsigned xf_ld_n[4];
+static void xf_note(uint32_t a, uint32_t n, uint32_t v0, int kind)
+{
+    for (int k = 0; k < 4; k++) if (a <= xf_key[k].at && a + n > xf_key[k].at) {
+        const unsigned i = xf_ld_n[k] < 3 ? xf_ld_n[k] : 3 + (xf_ld_n[k] % 3);   /* the first three and the last three */
+        xf_ld_n[k]++;
+        xf_ld[k][i].t = (double)host_us() / 1e6; xf_ld[k][i].a = a; xf_ld[k][i].n = n; xf_ld[k][i].v0 = v0; xf_ld[k][i].kind = (uint8_t)kind;
+    }
 }
 static void xf_load(const uint8_t *p)
 {
     uint32_t h = gx_be32(p + 1), a = h & 0xFFFFu, n = ((h >> 16) & 0xFFFFu) + 1;
+    if (a < 0x600 && n) xf_note(a, n, gx_be32(p + 5), 0);
     for (uint32_t i = 0; i < n; i++) xf_write(a + i, gx_be32(p + 5 + 4 * i));
 }
 static void xf_load_indexed(const uint8_t *p)    /* matrices fetched from a table in memory */
@@ -3225,7 +6590,7 @@ static void xf_load_indexed(const uint8_t *p)    /* matrices fetched from a tabl
     uint32_t v = gx_be32(p + 1), arr = 12 + ((p[0] >> 3) & 3);
     uint32_t idx = v >> 16, n = ((v >> 12) & 15) + 1, a = v & 0xFFF;
     const uint8_t *q = gx_phys(cp_reg[0xA0 + arr] + idx * (cp_reg[0xB0 + arr] & 0xFF), n * 4);
-    if (q) for (uint32_t i = 0; i < n; i++) xf_write(a + i, gx_be32(q + 4 * i));
+    if (q) { if (a < 0x600) xf_note(a, n, gx_be32(q), 1); for (uint32_t i = 0; i < n; i++) xf_write(a + i, gx_be32(q + 4 * i)); }
 }
 
 /* ---- vertices ---- */
@@ -3259,6 +6624,63 @@ static float gx_clamp1(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 /* The game's lights (up to 8, kept at 0x600 in the transform unit, 16 words each: colour, angle fade
    a0 a1 a2, distance fade k0 k1 k2, position, direction), added onto the ambient like the chip does.
    ctl: one channel's settings; alpha: 0 = add to red/green/blue, 1 = add to alpha. */
+/* The lights and colour-channel settings as numbers ready to use, worked out once when they change (they were read and
+   turned into numbers again for every point: a quarter of the chip thread's drawing time). The same sums as before. */
+typedef struct { float col[4], a[3], k[3], kn[3], pos[3], dir[3]; } GxLightF;
+static struct { unsigned ver; GxLightF l[8]; float mat[2][4], amb[2][4], P[6]; } gx_lt;
+static void gx_lt_get(void)
+{
+    if (gx_lt.ver == lt_ver) return;
+    for (int i = 0; i < 8; i++) {
+        const unsigned b = 0x600 + (unsigned)i * 16;
+        GxLightF *L = &gx_lt.l[i];
+        const uint32_t col = xf_raw[b + 3];
+        for (int c = 0; c < 3; c++) L->col[c] = (float)((col >> (24 - 8 * c)) & 255);
+        L->col[3] = (float)(col & 255);
+        for (int j = 0; j < 3; j++) { L->a[j] = xff(b + 4 + j); L->k[j] = xff(b + 7 + j); L->pos[j] = xff(b + 10 + j); L->dir[j] = xff(b + 13 + j); }
+        float k0 = L->k[0], k1 = L->k[1], k2 = L->k[2];
+        const float kl = sqrtf(k0 * k0 + k1 * k1 + k2 * k2);
+        if (kl > 0) { k0 /= kl; k1 /= kl; k2 /= kl; }
+        L->kn[0] = k0; L->kn[1] = k1; L->kn[2] = k2;
+    }
+    for (int k = 0; k < 2; k++) {
+        const uint32_t mat = xf_reg[0x0C + k], amb = xf_reg[0x0A + k];
+        for (int i = 0; i < 4; i++) { gx_lt.mat[k][i] = (float)((mat >> (24 - 8 * i)) & 255) / 255.f; gx_lt.amb[k][i] = (float)((amb >> (24 - 8 * i)) & 255) / 255.f; }
+    }
+    for (int i = 0; i < 6; i++) gx_lt.P[i] = f_of(xf_reg[0x20 + i]);
+    gx_lt.ver = lt_ver;
+}
+static void gx_lights_f(uint32_t ctl, const float *pos, const float *n, float *acc, int alpha)
+{
+    uint32_t mask = ((ctl >> 2) & 15) | ((ctl >> 7) & 0xF0);
+    if (!(ctl & 2) || !mask) return;
+    int dif = (ctl >> 7) & 3, att = (ctl >> 9) & 3;
+    for (int i = 0; i < 8; i++) {
+        if (!(mask >> i & 1)) continue;
+        const GxLightF *Lt = &gx_lt.l[i];
+        float L[3] = {Lt->pos[0] - pos[0], Lt->pos[1] - pos[1], Lt->pos[2] - pos[2]};
+        const float *D = Lt->dir;
+        float d2 = L[0] * L[0] + L[1] * L[1] + L[2] * L[2], d = sqrtf(d2), a = 1;
+        if (d > 0) { L[0] /= d; L[1] /= d; L[2] /= d; } else { L[0] = n[0]; L[1] = n[1]; L[2] = n[2]; }
+        float nl = L[0] * n[0] + L[1] * n[1] + L[2] * n[2];
+        if (att == 1) {                                   /* shiny highlight */
+            float h = nl >= 0 ? D[0] * n[0] + D[1] * n[1] + D[2] * n[2] : 0;
+            if (h < 0) h = 0;
+            const float *K = dif ? Lt->kn : Lt->k;
+            float top = Lt->a[0] + Lt->a[1] * h + Lt->a[2] * h * h, bot = K[0] + K[1] * h + K[2] * h * h;
+            a = top <= 0 || bot == 0 ? 0 : top / bot;
+        } else if (att == 3) {                            /* spot light with distance fade */
+            float c = L[0] * D[0] + L[1] * D[1] + L[2] * D[2];
+            if (c < 0) c = 0;
+            float top = Lt->a[0] + Lt->a[1] * c + Lt->a[2] * c * c, bot = Lt->k[0] + Lt->k[1] * d + Lt->k[2] * d2;
+            a = top <= 0 || bot == 0 ? 0 : top / bot;
+        }
+        if (dif == 1) a *= nl;
+        else if (dif == 2) a *= nl > 0 ? nl : 0;
+        if (alpha) acc[3] += a * Lt->col[3] / 255.f;
+        else for (int c2 = 0; c2 < 3; c2++) acc[c2] += a * Lt->col[c2] / 255.f;
+    }
+}
 static void gx_lights(uint32_t ctl, const float *pos, const float *n, float *acc, int alpha)
 {
     uint32_t mask = ((ctl >> 2) & 15) | ((ctl >> 7) & 0xF0);
@@ -3345,6 +6767,19 @@ static inline const uint8_t *gx_at(const GxAttr *a, const uint8_t **pp)   /* whe
     if (a->mode == 2) { idx = p[0]; *pp += 1; } else { idx = (uint32_t)p[0] << 8 | p[1]; *pp += 2; }
     return idx < a->count ? a->base + idx * a->stride : NULL;
 }
+/* For the report: the texture coordinates of each set-up of the last picture, as the game sent them
+   (raw) and after the texture matrices (final): s low, s high, t low, t high for each. */
+#define GX_MIX_MAX 12
+static int gx_mix_at;                                     /* where the last draw was counted; -1: nowhere */
+static float gx_mixr_cur[GX_MIX_MAX][4][8], gx_mixr_last[GX_MIX_MAX][4][8];
+static inline void gx_mixr_put(float *r, float a, float b)
+{
+    if (a < r[0]) r[0] = a; if (a > r[1]) r[1] = a;
+    if (b < r[2]) r[2] = b; if (b > r[3]) r[3] = b;
+}
+static __thread int ct_on;                                /* the chip's own thread (gx_draw: shares big draws' points with helpers) */
+static volatile int gx_lit_on, gx_lit_ta, gx_lit_tb;      /* this draw is lit on the card (lit_pick; read by the point helpers too) */
+static __thread int gx_no_mix;                            /* (a decode helper: the report's texture ranges are left to the chip's thread) */
 static void gx_decode(const uint8_t *p, GxVert *v)
 {
     int pm = gx_pl.pm, tm[8];
@@ -3380,8 +6815,8 @@ static void gx_decode(const uint8_t *p, GxVert *v)
     float vx = xff(b) * pos[0] + xff(b + 1) * pos[1] + xff(b + 2) * pos[2] + xff(b + 3);
     float vy = xff(b + 4) * pos[0] + xff(b + 5) * pos[1] + xff(b + 6) * pos[2] + xff(b + 7);
     float vz = xff(b + 8) * pos[0] + xff(b + 9) * pos[1] + xff(b + 10) * pos[2] + xff(b + 11);
-    float P[6];
-    for (int i = 0; i < 6; i++) P[i] = f_of(xf_reg[0x20 + i]);
+    gx_lt_get();
+    const float *P = gx_lt.P;
     if (xf_reg[0x26] == 0) {                              /* perspective */
         v->p[0] = (P[0] * vx + P[1] * vz) * shape_more; v->p[1] = P[2] * vy + P[3] * vz;
         v->p[2] = P[4] * vz + P[5];      v->p[3] = -vz;
@@ -3398,15 +6833,18 @@ static void gx_decode(const uint8_t *p, GxVert *v)
         if (l > 0) { vn[0] /= l; vn[1] /= l; vn[2] /= l; }
     }
     float vpos[3] = {vx, vy, vz};
+    if (gx_lit_on) {                                      /* lit on the card (lit_pick): its raw colours, and its place and normal */
+        for (int k = 0; k < 2; k++) for (int i = 0; i < 4; i++) v->c[k][i] = vc[k][i];
+        for (int i = 0; i < 3; i++) { v->t[gx_lit_ta][i] = vpos[i]; v->t[gx_lit_tb][i] = vn[i]; }
+    } else
     for (int k = 0; k < 2; k++) {                         /* colour channels: material x (ambient + lights) */
         if (!gx_need_ras[k]) continue;
-        uint32_t cc = xf_reg[0x0E + k], ac = xf_reg[0x10 + k], mat = xf_reg[0x0C + k], amb = xf_reg[0x0A + k];
-        float mc[4] = {(float)(mat >> 24) / 255.f, (float)((mat >> 16) & 255) / 255.f, (float)((mat >> 8) & 255) / 255.f, (float)(mat & 255) / 255.f};
-        float am[4] = {(float)(amb >> 24) / 255.f, (float)((amb >> 16) & 255) / 255.f, (float)((amb >> 8) & 255) / 255.f, (float)(amb & 255) / 255.f};
+        uint32_t cc = xf_reg[0x0E + k], ac = xf_reg[0x10 + k];
+        const float *mc = gx_lt.mat[k], *am = gx_lt.amb[k];
         float lit[4];
         for (int i = 0; i < 4; i++) lit[i] = (((i < 3 ? cc : ac) >> 6) & 1) ? vc[k][i] : am[i];
-        gx_lights(cc, vpos, vn, lit, 0);
-        gx_lights(ac, vpos, vn, lit, 1);
+        gx_lights_f(cc, vpos, vn, lit, 0);
+        gx_lights_f(ac, vpos, vn, lit, 1);
         for (int i = 0; i < 3; i++) {
             float base = (cc & 1) ? vc[k][i] : mc[i];
             if (cc & 2) base *= gx_clamp1(lit[i]);
@@ -3443,6 +6881,11 @@ static void gx_decode(const uint8_t *p, GxVert *v)
             s = s2; u = u2; q = (g >> 1) & 1 ? q2 : 1;
         }
         v->t[t][0] = s; v->t[t][1] = u; v->t[t][2] = q;
+        if (gx_mix_at >= 0 && t < 4 && !gx_no_mix) {
+            float *r = gx_mixr_cur[gx_mix_at][t];
+            gx_mixr_put(r, in[0], in[1]);
+            gx_mixr_put(r + 4, q != 0 ? s / q : s, q != 0 ? u / q : u);
+        }
     }
 }
 
@@ -3775,6 +7218,8 @@ static void gx_texinfo(int m, GxTex *t)
     t->palfmt = (int)(tl >> 10) & 3;
     gx_tex_fmts |= 1ull << t->fmt;
     t->px = NULL; t->done = NULL;
+    t->raw = NULL;                                        /* (or a picture not kept - from a texture pack, copied, with a colour table - would
+                                                             still point to the last one's copy, given back long ago: a crash now and then) */
     if (!copied) { gx_pack_find(t, size); gx_tc_find(t, size); }   /* a copied picture changes all the time: not kept */
 }
 static void gx_pal(const GxTex *t, unsigned i, int *c)
@@ -3855,6 +7300,9 @@ typedef struct {
 } GxStage;
 typedef struct {
     int nst, coord_used[8], need_ras[2], swap[4][4], k[4][4], reg[4][4];
+    /* indirect textures: a texture whose values move where the stages read their own textures (videos
+       use it to read pictures that are stored row by row; water and heat haze to ripple) */
+    int ind, nind, ind_map[4], ind_coord[4], ind_ss[4], ind_ts[4], icmd[16], imtx[3][7], su[8][2];
     GxStage st[16];
     GxTex tex[8];
     int aref0, aref1, acomp0, acomp1, alogic, zon, zfunc, zupd;
@@ -3863,6 +7311,8 @@ typedef struct {
     float wd, ht, zr, xo, yo, fz, offx, offy;
     int eight, blade;                                     /* blade: a lightsaber is drawn (see saber_tint); 8 pixels at once: yes/no (not for the compare modes) */
     int fast, sf0, sf1, df0, df1;                         /* fast lane: yes/no; blend factors as f0 + f1 * source alpha */
+    int persp, farcut;                                    /* a 3D (perspective) draw; the farthest distance cuts too (see gx_tri) */
+    struct { int on, ta, tb, ctl[4], ras; float mat[2][4], amb[2][4], col[8][4], a[8][4], k[8][4], kn[8][4], pos[8][4], dir[8][4]; } lc;   /* lit_pick */
 } GxState;
 static _Thread_local GxState G;
 
@@ -3873,6 +7323,7 @@ static void gx_setup(void)
     int tex_done[8] = {0};
     G.nst = (int)((gen >> 10) & 15) + 1;
     G.cull = (int)(gen >> 14) & 3;                        /* 1 = leave out backs, 2 = fronts, 3 = all */
+    G.persp = xf_reg[0x26] == 0; G.farcut = !(xf_reg[5] & 1);
     memset(G.coord_used, 0, sizeof G.coord_used);
     G.need_ras[0] = G.need_ras[1] = 0;
     for (int s = 0; s < G.nst; s++) {
@@ -3895,6 +7346,35 @@ static void gx_setup(void)
             if (!tex_done[st->map]) { gx_texinfo(st->map, &G.tex[st->map]); tex_done[st->map] = 1; }
             G.coord_used[st->coord] = 1;
         }
+    }
+    G.nind = (int)(gen >> 16) & 7;
+    G.ind = G.nind > 0;
+    for (int s = 0; s < 16; s++) { G.icmd[s] = s < G.nst ? (int)(bp_reg[0x10 + s] & 0x1FFFFFu) : 0; if (G.icmd[s]) G.ind = 1; }
+    if (G.ind) {
+        uint32_t iref = bp_reg[0x27];
+        for (int i = 0; i < 4; i++) {
+            uint32_t ss = bp_reg[0x25 + i / 2] >> (i & 1 ? 8 : 0);
+            G.ind_map[i] = (int)(iref >> (6 * i)) & 7; G.ind_coord[i] = (int)(iref >> (6 * i + 3)) & 7;
+            G.ind_ss[i] = (int)ss & 15; G.ind_ts[i] = (int)(ss >> 4) & 15;
+            if (i < G.nind) {
+                if (!tex_done[G.ind_map[i]]) { gx_texinfo(G.ind_map[i], &G.tex[G.ind_map[i]]); tex_done[G.ind_map[i]] = 1; }
+                G.coord_used[G.ind_coord[i]] = 1;
+            }
+        }
+        for (int m = 0; m < 3; m++) {                     /* three 2 x 3 matrices, 1.10 fixed point, and a power of two */
+            uint32_t a = bp_reg[0x06 + 3 * m], b = bp_reg[0x07 + 3 * m], c = bp_reg[0x08 + 3 * m];
+            #define GX_S11(v) ((int)(((v) & 0x7FFu) ^ 0x400u) - 0x400)
+            G.imtx[m][0] = GX_S11(a); G.imtx[m][1] = GX_S11(a >> 11);     /* ma, mb */
+            G.imtx[m][2] = GX_S11(b); G.imtx[m][3] = GX_S11(b >> 11);     /* mc, md */
+            G.imtx[m][4] = GX_S11(c); G.imtx[m][5] = GX_S11(c >> 11);     /* me, mf */
+            #undef GX_S11
+            G.imtx[m][6] = (int)((a >> 22) & 3) | (int)((b >> 22) & 3) << 2 | (int)((c >> 22) & 3) << 4;
+        }
+        for (int t = 0; t < 8; t++) { G.su[t][0] = (int)(bp_reg[0x30 + 2 * t] & 0xFFFF) + 1; G.su[t][1] = (int)(bp_reg[0x31 + 2 * t] & 0xFFFF) + 1; }
+        for (int s = 0; s < G.nst; s++) G.coord_used[G.st[s].coord] = 1;
+    } else {
+        memset(G.ind_map, 0, sizeof G.ind_map); memset(G.ind_coord, 0, sizeof G.ind_coord); memset(G.ind_ss, 0, sizeof G.ind_ss);
+        memset(G.ind_ts, 0, sizeof G.ind_ts); memset(G.imtx, 0, sizeof G.imtx); memset(G.su, 0, sizeof G.su);
     }
     memcpy(gx_need_ras, G.need_ras, sizeof gx_need_ras); memcpy(gx_need_tc, G.coord_used, sizeof gx_need_tc);
     for (int n = 0; n < 4; n++) {
@@ -3966,6 +7446,7 @@ static void gx_setup(void)
         && !one->cbias && !one->csub && one->cscale < 3 && one->cclamp && !one->cdest && !one->abias && !one->asub && one->ascale < 3 && one->aclamp && !one->adest
         && G.cupd && (!G.blend || (!G.bsub && G.sfac != 2 && G.sfac != 3 && G.sfac < 6 && G.dfac != 2 && G.dfac != 3 && G.dfac < 6));
     for (int i = 0; i < 4; i++) if (G.swap[one->rswap][i] != i || G.swap[one->tswap][i] != i) G.fast = 0;
+    if (G.ind) G.fast = G.eight = 0;                      /* indirect textures: only the full lane does them */
 }
 
 static int gx_konst(int sel, int comp, int s)
@@ -4107,18 +7588,82 @@ static void saber_tint(int *r, int *g, int *b)
                  case 3: rr = p_; gg = q; bb = v; break; case 4: rr = t; gg = p_; bb = v; break; default: rr = v; gg = p_; bb = q; break; }
     *r = (int)(rr + 0.5f); *g = (int)(gg + 0.5f); *b = (int)(bb + 0.5f);
 }
+/* Indirect textures, as the chip does them: coordinates in texels with 7 bits after the point (the
+   size the game gave each coordinate, not the texture's own), each indirect stage reads its texture
+   there, and each colour stage moves (or replaces) its own coordinate by what it read. */
+static inline int gx_ind_wrap(int c, int m) { return m == 0 || m == 7 ? c : m == 6 ? 0 : c % ((256 >> (m - 1)) << 7); }
+static void gx_ind_read(const GxTex *t, int x, int y, int *c)
+{
+    x = gx_wrap(x, t->w, t->ws); y = gx_wrap(y, t->h, t->wt);
+    if (t->px) { uint32_t p = gx_tc_get(t, x, y); c[0] = (int)(p >> 16) & 255; c[1] = (int)(p >> 8) & 255; c[2] = (int)p & 255; c[3] = (int)(p >> 24); }
+    else gx_texel(t, x, y, c);
+}
+static void gx_ind_texel(const GxTex *t, int s, int u, int *c)
+{
+    if (!(t->mode & 0x10)) { gx_ind_read(t, s >> 7, u >> 7, c); return; }
+    s -= 64; u -= 64;                                     /* smoothed, when the game asks for it (see lds in the shaders) */
+    const int x = s >> 7, y = u >> 7, fx = s & 127, fy = u & 127;
+    int p[4], q[4], r[4], e[4];
+    gx_ind_read(t, x, y, p); gx_ind_read(t, x + 1, y, q); gx_ind_read(t, x, y + 1, r); gx_ind_read(t, x + 1, y + 1, e);
+    for (int i = 0; i < 4; i++) c[i] = ((p[i] * (128 - fx) + q[i] * fx) * (128 - fy) + (r[i] * (128 - fx) + e[i] * fx) * fy + 8192) >> 14;
+}
+static inline int gx_uv(float a, float q, int size)       /* a coordinate in texels, 7 bits after the point */
+{
+    float f = a / q * (float)size * 128.f;
+    return f > 1e9f ? 1000000000 : f < -1e9f ? -1000000000 : (int)floorf(f);
+}
 static void gx_shade(int x, int y, uint32_t z, const int ras[2][4], float tc[8][3])
 {
     int V[10][4];                                         /* the pixel's value table (see gx_setup) */
     memcpy(V, G.reg, sizeof G.reg);
     for (int i = 0; i < 4; i++) { V[7][i] = 255; V[8][i] = 128; V[9][i] = 0; }
     const int *Vf = &V[0][0];
+    int uv[8][2], itex[4][4], ts = 0, tt = 0, bump = 0;
+    if (G.ind) {
+        for (int t = 0; t < 8; t++) if (G.coord_used[t]) {
+            float q = tc[t][2] == 0 ? 1 : tc[t][2];
+            uv[t][0] = gx_uv(tc[t][0], q, G.su[t][0]); uv[t][1] = gx_uv(tc[t][1], q, G.su[t][1]);
+        } else uv[t][0] = uv[t][1] = 0;
+        for (int i = 0; i < G.nind; i++)
+            gx_ind_texel(&G.tex[G.ind_map[i]], uv[G.ind_coord[i]][0] >> G.ind_ss[i], uv[G.ind_coord[i]][1] >> G.ind_ts[i], itex[i]);
+    }
     for (int s = 0; s < G.nst; s++) {
         const GxStage *st = &G.st[s];
         int *tex = V[4], *rc = V[5], raw[4];
         tex[0] = tex[1] = tex[2] = tex[3] = 255; rc[0] = rc[1] = rc[2] = rc[3] = 0;
         memcpy(V[6], st->kv, sizeof st->kv);
-        if (st->tex_on) {
+        if (G.ind) {                                      /* this stage's coordinate, moved by its indirect stage */
+            const int cmd = G.icmd[s], *im = itex[cmd & 3], fmt = (cmd >> 2) & 3, mid = (cmd >> 9) & 15;
+            static const int keep[4] = {255, 31, 15, 7}, bkeep[4] = {0xF8, 0xE0, 0xF0, 0xF8};
+            const int bias = fmt == 0 ? -128 : 1, cs = uv[st->coord][0], ct = uv[st->coord][1];
+            int ic[3] = {(im[3] & keep[fmt]) + ((cmd >> 4) & 1 ? bias : 0), (im[2] & keep[fmt]) + ((cmd >> 5) & 1 ? bias : 0),
+                         (im[1] & keep[fmt]) + ((cmd >> 6) & 1 ? bias : 0)};   /* s from alpha, t from blue, u from green */
+            int bs = (cmd >> 7) & 3;
+            bump = bs == 0 ? 0 : (bs == 1 ? im[3] : bs == 2 ? im[2] : im[1]) & bkeep[fmt];
+            long long d0 = 0, d1 = 0;
+            if (mid & 3) {
+                const int *m = G.imtx[(mid & 3) - 1];
+                int sh;
+                if ((mid & 12) == 0) { d0 = (long long)m[0] * ic[0] + (long long)m[2] * ic[1] + (long long)m[4] * ic[2];
+                                       d1 = (long long)m[1] * ic[0] + (long long)m[3] * ic[1] + (long long)m[5] * ic[2]; sh = 3 - (m[6] - 17); }
+                else if ((mid & 12) == 4) { d0 = (long long)cs * ic[0]; d1 = (long long)ct * ic[0]; sh = 8 - (m[6] - 17); }
+                else if ((mid & 12) == 8) { d0 = (long long)cs * ic[1]; d1 = (long long)ct * ic[1]; sh = 8 - (m[6] - 17); }
+                else sh = 0;
+                if (sh >= 0) { d0 >>= sh; d1 >>= sh; } else { d0 *= 1LL << (-sh > 40 ? 40 : -sh); d1 *= 1LL << (-sh > 40 ? 40 : -sh); }
+            }
+            int ws = gx_ind_wrap(cs, (cmd >> 13) & 7), wt = gx_ind_wrap(ct, (cmd >> 16) & 7);
+            if ((cmd >> 20) & 1) { ts += ws; tt += wt; } else { ts = ws; tt = wt; }
+            ts += (int)d0; tt += (int)d1;
+        }
+        if (st->tex_on && G.ind) {                        /* read where the indirect stage says */
+            const GxTex *t = &G.tex[st->map];
+            float u = (float)ts / 128.f, v = (float)tt / 128.f;
+            int tx = gx_wrap(ts >> 7, t->w, t->ws), ty = gx_wrap(tt >> 7, t->h, t->wt);
+            if (t->px) { uint32_t p = gx_tc_get(t, tx, ty); raw[0] = (int)(p >> 16) & 255; raw[1] = (int)(p >> 8) & 255; raw[2] = (int)p & 255; raw[3] = (int)(p >> 24); }
+            else if (gx_soft_tex(t)) gx_texel_soft(t, u, v, raw);
+            else gx_texel(t, tx, ty, raw);
+            for (int i = 0; i < 4; i++) tex[i] = raw[G.swap[st->tswap][i]];
+        } else if (st->tex_on) {
             const GxTex *t = &G.tex[st->map];
             float q = tc[st->coord][2];
             if (q == 0) q = 1;
@@ -4132,6 +7677,10 @@ static void gx_shade(int x, int y, uint32_t z, const int ras[2][4], float tc[8][
             for (int i = 0; i < 4; i++) tex[i] = raw[G.swap[st->tswap][i]];
         }
         if (st->chan <= 1) for (int i = 0; i < 4; i++) rc[i] = ras[st->chan][G.swap[st->rswap][i]];
+        else if (st->chan == 5 || st->chan == 6) {          /* the indirect stage's "bump" value */
+            int b = st->chan == 6 ? bump | bump >> 5 : bump;
+            rc[0] = rc[1] = rc[2] = rc[3] = b;
+        }
         int ca[3], cb[3], out[4], cmp_c[3];
         for (int i = 0; i < 3; i++) {
             ca[i] = Vf[st->ci[0][i]]; cb[i] = Vf[st->ci[1][i]];
@@ -4573,8 +8122,10 @@ typedef struct {
     GxClear *clr; int nclr, cclr;
     GxTlut *tl; int ntl, ctl;
     GxCopy *cp; int ncp, ccp;
+    struct GxMove *mv; int nmv, cmv;                      /* its 3D draws (only while motion is wanted, see gx_moves) */
     uint8_t *pool; size_t npool, cpool;
     int sx, sy, sw, sh;
+    int raw;                                              /* triangles left for the card to cut and turn away (gx_tri_card): the processor can't draw it */
 } GxFrame;
 static GxFrame gx_fr[3];                                  /* one is being recorded, one may wait, one is being drawn */
 static int gx_rec, gx_busy, gx_left, gx_ren;
@@ -4621,6 +8172,31 @@ static void gx_rec_state(void)
     f->st = gx_grow(f->st, &f->cst, f->nst + 1, sizeof *f->st);
     f->st[f->nst] = G;
     gx_job(1, f->nst++);
+}
+/* ---- motion: where was each point in the last picture? ----
+   (Only when something wants it: gx_moving.) The points of a picture are worked out by the processor,
+   so the places of the last picture are simply kept - what has to be found is which point is which. While recording, each
+   3D draw leaves a note: a key (its kind, size, layout and a few of its bytes - the point lists of a mesh are the same in
+   every picture, only the matrices and the places they point to change) and which of the picture's points are its own. When
+   the picture is drawn, each draw looks for the one with the same key in the picture drawn before (gx_moves), and its
+   points are the same in the same order. That holds for the camera, scenery, things and bodies alike. */
+typedef struct GxMove { uint64_t key; int v0, n; float vp[4]; uint16_t pts; uint8_t type; uint32_t vcd, tex; } GxMove;
+static int gx_moving;                                     /* 1: wanted (TAA, or gpu_show_motion with Vulkan) */
+static unsigned long long mvs_pics, mvs_draws, mvs_found, mvs_pts, mvs_pts_found, mvs_count, mvs_more, mvs_us;   /* (for the report) */
+static double mvs_far;                                    /* the points' way added up, Wii pixels */
+typedef struct { uint64_t key; uint32_t vcd, tex, n; int pts, type, why; } MvMiss;   /* why: 1 no such draw before, 2 its points differ in number, 3 fewer of them before */
+static MvMiss mvs_miss[256]; static int mvs_nmiss;
+static uint64_t gx_move_key(const uint8_t *p, unsigned n, unsigned vs, int type)
+{
+    const size_t all = (size_t)n * vs;
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ ((uint64_t)n << 32 | (uint64_t)vs << 8 | (uint64_t)type), w;
+    h = (h ^ cp_reg[0x50]) * 0xBF58476D1CE4E5B9ull; h = (h ^ cp_reg[0x60]) * 0x94D049BB133111EBull;
+    if (cp_reg[0x50] & 0x600u ? (cp_reg[0x50] >> 9 & 3) == 1 : 0) return h;   /* (the places themselves are in the list: they change as it moves) */
+    for (int i = 0; i < 16 && all >= 8; i++) {
+        memcpy(&w, p + (all - 8) * (size_t)i / 15, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 31;
+    }
+    return h;
 }
 #define GX_VB 4096
 static GxVert *gx_vnew(GxFrame *f)                        /* room for one more point */
@@ -4686,7 +8262,7 @@ static void gx_frame_reset(GxFrame *f, int keep_tables)  /* a dropped picture st
 {
     int k = 0;
     if (keep_tables) for (int j = 0; j < f->nj; j++) if (f->job[j].kind == 4) f->job[k++] = f->job[j];
-    f->nj = k; f->nst = 0; f->ntri = 0; f->nv = 0; f->nclr = 0; f->ncp = 0;
+    f->nj = k; f->nst = 0; f->ntri = 0; f->nv = 0; f->nclr = 0; f->ncp = 0; f->nmv = 0; f->raw = 0;
     gx_dirty = 1;                                         /* the new picture needs its first set-up */
     if (!keep_tables) { f->ntl = 0; f->npool = 0; }
 }
@@ -4891,6 +8467,13 @@ static int gx_next[GX_PARTS];                             /* the next free slice
 static int gx_equal;                                      /* (for tests) 1: equal shares, as before */
 static void gx_run_frame(const GxFrame *f)
 {
+    if (f->raw) {                                         /* (made for the card, which just stopped: only its colour tables) */
+        for (int j = 0; j < f->nj; j++) if (f->job[j].kind == 4) {
+            const GxTlut *t = &f->tl[f->job[j].idx];
+            if (t->dst + t->n <= sizeof tmem) memcpy(tmem_cur + t->dst, f->pool + t->off, t->n);
+        }
+        return;
+    }
     gx_have = NULL;                                       /* (the list of set-ups is used again for every picture) */
     if (gx_band_n <= 1 || f->ntl || f->ncp >= GX_PARTS || gx_equal) {   /* colour tables must be loaded in order: equal shares */
         gx_run_jobs(f, 0, f->nj, NULL);
@@ -4919,20 +8502,35 @@ static void gx_run_frame(const GxFrame *f)
 static volatile int gpu_left_out;                         /* 1: native_gpu.txt says off; F8 starts the card all the same */
 static int gpu_have, gpu_want = 1;                        /* gpu_have: 1 = the card is ready */
 static int gpu_fine = 4;                                  /* inner pixels per Wii pixel, each way */
+static int res_w, res_h;                                  /* the launcher's Render Resolution (0: none chosen) */
 static char gpu_note[400] = "not started";
 static unsigned long long gpu_pics, gpu_us, gpu_wait_us, gpu_odd[5];   /* odd: copy not known, other size, other format, colour table on a copy, no room */
 static uint32_t *gpu_px;                                  /* room to unpack one texture */
 static size_t gpu_px_n;
 static uint32_t *pic_big(int *w, int *h);                 /* where the window-sized picture goes */
+static void pic_from(uint32_t *px);                       /* the window-sized picture is here instead (Vulkan: not copied) */
+static int pic_place(void);
 static int pic_fresh;                                     /* ... and it is the newest one */
+static char disc_dir[1024];
+/* A settings file the launcher window writes: in the game's folder (where the window puts it), or else beside the
+   report (testing from the repository, the report is in the repository folder). */
+static void cfg_path(char *path, size_t n, const char *name)
+{
+    if (disc_dir[0]) {
+        snprintf(path, n, "%s/%s", disc_dir, name);
+        FILE *f = fopen(path, "r");
+        if (f) { fclose(f); return; }
+    }
+    snprintf(path, n, "%s", g_report_path);
+    char *a = strrchr(path, '/'), *b = strrchr(path, '\\');
+    if (!a || (b && b > a)) a = b;
+    const size_t at = a ? (size_t)(a + 1 - path) : 0;
+    snprintf(path + at, n - at, "%s", name);
+}
 static void gpu_switch_file(int write, const char *text, char *got, size_t n)
 {
     char path[1100];
-    snprintf(path, sizeof path, "%s", g_report_path);
-    char *a = strrchr(path, '/'), *b = strrchr(path, '\\');
-    if (!a || (b && b > a)) a = b;
-    size_t at = a ? (size_t)(a + 1 - path) : 0;
-    snprintf(path + at, sizeof path - at, "native_gpu.txt");
+    cfg_path(path, sizeof path, "native_gpu.txt");
     FILE *f = fopen(path, write ? "w" : "r");
     if (!write) got[0] = 0;
     if (!f) return;
@@ -4969,6 +8567,29 @@ static unsigned long __stdcall gpu_init_thread(void *arg)
     gpu_after = intel ? 2 : !strncmp(got, "on", 2);
     gpu_chip = gpu_after != 1;                            /* F8 on its own only ever starts the Intel chip */
     gpu_fine = gpu_chip ? 2 : 4;
+    if (res_h) {                                          /* Render Resolution: steps of the Wii's 480 lines, at least that tall */
+        int k = (res_h + 479) / 480;
+        if (k < 1) k = 1;
+        if (k > 8) k = 8;
+        if (gpu_chip && k > 2) k = 2;                     /* (the Intel chip: twice at most) */
+        gpu_fine = k;
+    }
+    {                                                     /* the launcher's Anti-Aliasing and Anisotropic filtering */
+        char path[1100], w[400] = {0};
+        cfg_path(path, sizeof path, "native_graphics.txt");
+        FILE *f = fopen(path, "r");
+        if (f) { size_t n = fread(w, 1, sizeof w - 1, f); w[n] = 0; fclose(f); }
+        const char *a = strstr(w, "aa=");
+        gpu_aa = !a ? 0 : !strncmp(a + 3, "fxaa", 4) ? 1 : !strncmp(a + 3, "smaa", 4) ? 2 : !strncmp(a + 3, "msaa2", 5) ? 3 :
+                 !strncmp(a + 3, "msaa4", 5) ? 4 : !strncmp(a + 3, "msaa8", 5) ? 5 : !strncmp(a + 3, "taa", 3) ? 6 : 0;
+        const char *r = strstr(w, "api=");
+        cfg_path(gpu_vk_file, sizeof gpu_vk_file, "native_vulkan.bin");
+        gpu_show_motion = getenv("TFU2_SHOW_MOTION") != NULL;   /* (the launcher's Debug page) */
+        gpu_api = r && !strncmp(r + 4, "vulkan", 6);      /* (the launcher's Renderer: Vulkan, an experiment) */
+        const char *b = strstr(w, "aniso=");
+        gpu_aniso = b ? atoi(b + 6) : 16;
+        if (gpu_aniso != 4 && gpu_aniso != 8) gpu_aniso = 16;
+    }
     gpu_switch_file(1, "drawing", NULL, 0);               /* stays in the file if this run ends badly */
     int ok = gpu_start(gpu_fine, gpu_note, sizeof gpu_note);
     if (!ok) gpu_ended_well();
@@ -5029,6 +8650,17 @@ static void *gpu_texture(const GxTex *t, float *part)     /* the card's copy of 
     }
     return gpu_tex_make(key, w, h, px);
 }
+static void gpu_bind(const GxState *g, int m, GpuTex *tx, GpuDraw *d, int *tex_done)   /* map m's texture for the card */
+{
+    if (tex_done[m]) return;
+    const GxTex *t = &g->tex[m];
+    GpuTex *o = &tx[m];
+    tex_done[m] = 1;
+    o->view = gpu_texture(t, d->ts[m]);
+    o->wrap_s = t->ws; o->wrap_t = t->wt;
+    o->smooth = pic_nice && (t->mode & 0x10);             /* as the game asks: soft or hard when seen large ... */
+    o->mips = pic_nice && (t->mode & 0x60) && !t->copied; /* ... and smaller versions for far away */
+}
 static void gpu_apply(const GxState *g)                   /* a recorded set-up, in the card's words */
 {
     static GpuDraw d;
@@ -5052,16 +8684,40 @@ static void gpu_apply(const GxState *g)                   /* a recorded set-up, 
         a[2] = q->cbias | q->csub << 2 | q->cclamp << 3 | q->cscale << 4 | q->cdest << 6 | (q->abias | q->asub << 2 | q->aclamp << 3 | q->ascale << 4 | q->adest << 6) << 8;
         a[3] = q->tex_on | q->map << 1 | q->coord << 4 | (q->chan <= 1 ? q->chan : 2) << 7 | rs << 9 | ts << 17;
         memcpy(k, q->kv, 16);
-        if (q->tex_on && !tex_done[q->map]) {
-            const GxTex *t = &g->tex[q->map];
-            GpuTex *o = &tx[q->map];
-            tex_done[q->map] = 1;
-            o->view = gpu_texture(t, d.ts[q->map]);
-            o->wrap_s = t->ws; o->wrap_t = t->wt;
-            o->smooth = pic_nice && (t->mode & 0x10);     /* as the game asks: soft or hard when seen large ... */
-            o->mips = pic_nice && (t->mode & 0x60) && !t->copied;   /* ... and smaller versions for far away */
+        if (q->tex_on) gpu_bind(g, q->map, tx, &d, tex_done);
+    }
+    memset(d.ind, 0, sizeof d.ind);
+    if (g->ind) {                                         /* indirect textures: their state, and their maps bound too */
+        d.ind[0] = 1; d.ind[1] = g->nind;
+        for (int i = 0; i < 4; i++) {
+            d.iref[i][0] = g->ind_map[i] | (g->tex[g->ind_map[i]].mode & 0x10 ? 8 : 0); d.iref[i][1] = g->ind_coord[i]; d.iref[i][2] = g->ind_ss[i]; d.iref[i][3] = g->ind_ts[i];
+            if (i < g->nind) gpu_bind(g, g->ind_map[i], tx, &d, tex_done);
+        }
+        for (int s = 0; s < 16; s++) d.icmd[s >> 2][s & 3] = g->icmd[s];
+        for (int m = 0; m < 3; m++) {
+            for (int j = 0; j < 4; j++) d.imtx[2 * m][j] = g->imtx[m][j];
+            d.imtx[2 * m + 1][0] = g->imtx[m][4]; d.imtx[2 * m + 1][1] = g->imtx[m][5]; d.imtx[2 * m + 1][2] = g->imtx[m][6]; d.imtx[2 * m + 1][3] = 0;
+        }
+        for (int t = 0; t < 8; t++) {
+            d.su[t][0] = g->su[t][0]; d.su[t][1] = g->su[t][1]; d.su[t][2] = d.su[t][3] = 0;
+            d.tsz[t][0] = g->tex[t].w > 0 ? g->tex[t].w : 1; d.tsz[t][1] = g->tex[t].h > 0 ? g->tex[t].h : 1;
+            d.tsz[t][2] = g->tex[t].ws; d.tsz[t][3] = g->tex[t].wt;
         }
     }
+    /* a pixel that blending leaves as it was (alpha 0 with source-alpha blending, or nothing at all when adding) is not
+       drawn: the same picture, much less for the card where sparks and smoke pile up (no depth written, no fixed alpha) */
+    d.ind[3] = (g->cull & 3) | (g->persp ? 4 : 0) | (g->farcut ? 8 : 0);   /* the card turns away (cull) and cuts 3D (see gx_tri_card) */
+    d.lsel[0] = g->lc.on; d.lsel[1] = g->lc.ta; d.lsel[2] = g->lc.tb; d.lsel[3] = g->lc.ras;   /* lit on the card (lit_pick) */
+    if (g->lc.on) {
+        memcpy(d.lctl, g->lc.ctl, sizeof d.lctl);
+        memcpy(d.lmat, g->lc.mat, sizeof d.lmat); memcpy(d.lamb, g->lc.amb, sizeof d.lamb); memcpy(d.lcol, g->lc.col, sizeof d.lcol);
+        memcpy(d.la, g->lc.a, sizeof d.la); memcpy(d.lk, g->lc.k, sizeof d.lk); memcpy(d.lkn, g->lc.kn, sizeof d.lkn);
+        memcpy(d.lpos, g->lc.pos, sizeof d.lpos); memcpy(d.ldir, g->lc.dir, sizeof d.ldir);
+    }
+    static int skip_off = -1;
+    if (skip_off < 0) skip_off = getenv("TFU2_NO_FASTPS") != NULL;   /* (TFU2_NO_FASTPS=1: every pixel drawn, to compare) */
+    if (!skip_off && g->blend == 1 && !g->bsub && g->const_alpha < 0 && !(g->zon && g->zupd))
+        d.ind[2] = g->sfac == 4 && (g->dfac == 1 || g->dfac == 5) ? 1 : g->sfac == 1 && g->dfac == 1 ? 2 : 0;
     int box[4] = {g->x0, g->y0, g->x1, g->y1};
     gpu_state(&d, tx, g->blend | (g->blend && g->bsub) << 1 | g->cupd << 2 | g->aupd << 3 | g->dst_alpha << 4 | (g->const_alpha >= 0) << 5 | g->sfac << 6 | g->dfac << 9,
               g->zon | g->zfunc << 1 | g->zupd << 4, box);
@@ -5081,8 +8737,182 @@ static void gpu_do_copy(const GxCopy *k)
     memcpy(c.filt, k->filt, sizeof c.filt);
     gpu_copy(&c);
 }
+/* New textures, unpacked on other cores first. The card's drawing thread used to unpack each new texture itself, one
+   after another, the moment a set-up needed it - a cut to a new shot brings dozens at once (the close-up of Vader's
+   face: ~40), and that one picture came late. Now, before a picture is drawn, its new textures (not yet on the card)
+   are unpacked in parallel by a few helper threads (with this thread helping); the drawing then only hands them to
+   the card. The pieces are the texture cache's own 8 x 8 ones (gx_tc_piece), which several threads may already share.
+   Textures with a colour table (they depend on the table as it is at that point) and copied pictures are left as they were. */
+__declspec(dllimport) void *__stdcall CreateSemaphoreA(void *sa, long initial, long max, const char *name);
+__declspec(dllimport) int __stdcall ReleaseSemaphore(void *h, long n, long *prev);
+__declspec(dllimport) unsigned long __stdcall GetActiveProcessorCount(unsigned short group);
+__declspec(dllimport) int __stdcall SwitchToThread(void);
+__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *h, unsigned long ms);
+#define PD_MAX 1024
+static const GxTex *pd_tex[PD_MAX];
+static int pd_from[PD_MAX + 1], pd_n;                     /* texture i's rows of pieces are units pd_from[i] .. pd_from[i + 1] - 1 */
+static volatile int pd_next, pd_done, pd_total;
+static void *pd_bell;
+static int pd_helpers = -1;
+static unsigned long long pd_made;                        /* (for the report) textures unpacked this way */
+static int pd_unit(void)                                  /* one row of 8 x 8 pieces; 0: none left */
+{
+    const int u = __atomic_fetch_add(&pd_next, 1, __ATOMIC_ACQ_REL);
+    if (u >= __atomic_load_n(&pd_total, __ATOMIC_ACQUIRE)) return 0;
+    int lo = 0, hi = pd_n - 1;                            /* which texture */
+    while (lo < hi) { const int mid = (lo + hi + 1) / 2; if (pd_from[mid] <= u) lo = mid; else hi = mid - 1; }
+    const GxTex *t = pd_tex[lo];
+    const int y = (u - pd_from[lo]) * 8, per = (t->w + 7) >> 3;
+    for (int x = 0; x < t->w; x += 8)
+        if (!__atomic_load_n(&t->done[(size_t)(y >> 3) * (size_t)per + (size_t)(x >> 3)], __ATOMIC_ACQUIRE)) gx_tc_piece(t, x, y);
+    __atomic_fetch_add(&pd_done, 1, __ATOMIC_ACQ_REL);
+    return 1;
+}
+static unsigned long __stdcall pd_thread(void *arg)
+{
+    (void)arg;
+    thr_name = "texture unpacking"; thr_sign_in(THR_UNPACK);
+    for (;;) { WaitForSingleObject(pd_bell, 0xFFFFFFFFu); while (pd_unit()) {} }
+    return 0;
+}
+static void gpu_predecode(const GxFrame *f)
+{
+    if (pd_helpers < 0) {                                 /* the first time: the helpers (the game, the sound and the drawing keep theirs) */
+        const unsigned long cores = GetActiveProcessorCount(0xFFFF);
+        pd_helpers = (int)cores - 3;
+        if (pd_helpers > 6) pd_helpers = 6;
+        if (pd_helpers < 1 || !(pd_bell = CreateSemaphoreA(NULL, 0, 1 << 20, NULL))) pd_helpers = 0;
+        for (int i = 0; i < pd_helpers; i++) if (!CreateThread(NULL, 0, pd_thread, NULL, 0, NULL)) { pd_helpers = i; break; }
+    }
+    if (!pd_helpers) return;
+    int n = 0, units = 0;
+    for (int i = 0; i < f->nst && n < PD_MAX; i++) {
+        const GxState *g = &f->st[i];
+        for (int q = 0; q < g->nst && n < PD_MAX; q++) {
+            if (!g->st[q].tex_on) continue;
+            const GxTex *t = &g->tex[g->st[q].map & 7];
+            if (!t->px || !t->done || t->copied || t->rep || !t->data || t->w <= 0 || t->h <= 0) continue;
+            if (__atomic_load_n(&t->done[0], __ATOMIC_ACQUIRE) && __atomic_load_n(&t->done[(size_t)((t->h - 1) >> 3) * (size_t)((t->w + 7) >> 3) + (size_t)((t->w - 1) >> 3)], __ATOMIC_ACQUIRE)) continue;   /* (already unpacked) */
+            int seen = 0;
+            for (int k = 0; k < n; k++) if (pd_tex[k]->px == t->px) { seen = 1; break; }
+            if (seen || gpu_tex_find(1ull << 63 | t->id)) continue;   /* already on the card */
+            pd_tex[n] = t; pd_from[n] = units; units += (t->h + 7) >> 3; n++;
+        }
+    }
+    if (n < 2) return;                                    /* one new texture: not worth waking anyone */
+    pd_from[n] = units; pd_n = n;
+    __atomic_store_n(&pd_done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&pd_total, units, __ATOMIC_RELEASE);
+    __atomic_store_n(&pd_next, 0, __ATOMIC_RELEASE);
+    ReleaseSemaphore(pd_bell, pd_helpers, NULL);
+    while (pd_unit()) {}
+    for (int i = 0; __atomic_load_n(&pd_done, __ATOMIC_ACQUIRE) < units; i++) if (i > 200) SwitchToThread(); else __builtin_ia32_pause();
+    __atomic_store_n(&pd_total, 0, __ATOMIC_RELEASE);     /* (a helper that wakes late finds nothing) */
+    pd_made += (unsigned long long)n;
+}
+static void gx_move_miss(const GxMove *m, int why)
+{
+    int k = 0;
+    while (k < mvs_nmiss && !(mvs_miss[k].key == m->key && mvs_miss[k].why == why)) k++;
+    if (k == mvs_nmiss) { if (k == 256) return; mvs_nmiss++; mvs_miss[k] = (MvMiss){m->key, m->vcd, m->tex, 0, m->pts, m->type, why}; }
+    mvs_miss[k].n++;
+}
+static void gx_moves(const GxFrame *f, float *to)         /* to: every point's place in the last picture (see gx_move_key) */
+{
+    static float *place[2]; static int cplace[2];         /* the points of this picture and the last one: x, y (times w), depth, w */
+    static GxMove *old; static int nold, cold, *link, clink, now;
+    static struct { uint64_t key; int first, n; uint32_t when; } map[8192];
+    static uint32_t when;
+    const uint64_t t0 = host_us();
+    int all = 0, known = 0;
+    gpu_cut = 1;
+    float *cur = place[now], *was = place[now ^ 1];
+    if (f->nv > cplace[now]) { free(cur); cplace[now] = f->nv + f->nv / 2; cur = place[now] = malloc((size_t)cplace[now] * 16); if (!cur) { cplace[now] = 0; nold = 0; memset(to, 0, (size_t)f->nv * 16); return; } }
+    memset(to, 0, (size_t)f->nv * 16);
+    for (int i = 0; i < f->nmv; i++) {
+        const GxMove *m = &f->mv[i];
+        for (int v = m->v0; v < m->v0 + m->n; v++) {
+            const float *p = f->vb[v / GX_VB][v % GX_VB].p; float *o = &cur[4 * (size_t)v];
+            o[0] = p[0] * m->vp[0] + m->vp[2] * p[3]; o[1] = p[1] * m->vp[1] + m->vp[3] * p[3]; o[2] = p[2]; o[3] = p[3];
+        }
+    }
+    /* the last picture's draws by key: a chain of equal ones, in the order drawn */
+    if (++when == 0) { memset(map, 0, sizeof map); when = 1; }
+    link = gx_grow(link, &clink, nold + 1, sizeof *link);
+    #define MV_AT(k_) ({ unsigned h_ = (unsigned)((k_) >> 40) & 8191; int t_ = 0; while (t_ < 64 && map[h_].when == when && map[h_].key != (k_)) { h_ = (h_ + 1) & 8191; t_++; } t_ < 64 ? (int)h_ : -1; })
+    for (int i = nold - 1; i >= 0; i--) {
+        const int h = MV_AT(old[i].key);
+        if (h < 0) continue;
+        if (map[h].when != when) { map[h].when = when; map[h].key = old[i].key; map[h].first = -1; map[h].n = 0; }
+        link[i] = map[h].first; map[h].first = i; map[h].n++;
+    }
+    /* this picture's draws, each beside its key too */
+    static int *pair, *next, cpair, cnext; pair = gx_grow(pair, &cpair, f->nmv + 1, sizeof *pair); next = gx_grow(next, &cnext, f->nmv + 1, sizeof *next);
+    static struct { uint32_t when; int first, n; } mine[8192];
+    for (int i = f->nmv - 1; i >= 0; i--) {
+        const int h = MV_AT(f->mv[i].key);
+        pair[i] = -1;
+        if (h < 0 || map[h].when != when) continue;       /* (nothing like it before) */
+        if (mine[h].when != when) { mine[h].when = when; mine[h].first = -1; mine[h].n = 0; }
+        next[i] = mine[h].first; mine[h].first = i; mine[h].n++; pair[i] = -2;
+    }
+    for (int i = 0; i < f->nmv; i++) {                    /* one key after another: who is who */
+        if (pair[i] != -2) continue;
+        const int h = MV_AT(f->mv[i].key), nn = mine[h].n, no = map[h].n;
+        if (nn > 64 || no > 64) {                         /* (very many of the same: by their order) */
+            for (int c = mine[h].first, o = map[h].first; c >= 0; c = next[c]) { pair[c] = o >= 0 ? o : -3; if (o >= 0) o = link[o]; }
+            continue;
+        }
+        int cs[64], os[64], k = 0;
+        for (int c = mine[h].first; c >= 0; c = next[c]) cs[k++] = c;
+        k = 0;
+        for (int o = map[h].first; o >= 0; o = link[o]) os[k++] = o;
+        if (nn == 1 && no == 1) { pair[i] = os[0]; continue; }
+        /* several of the same thing (soldiers, crates): the closest pairs first, by their first point's place on the screen
+           and distance. As many as before and nearly as close in the order drawn: that order */
+        static float d[64][64];
+        float by_order = 0, by_near = 0;
+        for (int c = 0; c < nn; c++) for (int o = 0; o < no; o++) {
+            const float *x = &cur[4 * (size_t)f->mv[cs[c]].v0], *y = &was[4 * (size_t)old[os[o]].v0];
+            const float xw = fabsf(x[3]) > 1e-3f ? x[3] : 1e-3f, yw = fabsf(y[3]) > 1e-3f ? y[3] : 1e-3f;
+            const float dx = x[0] / xw - y[0] / yw, dy = x[1] / xw - y[1] / yw, dw = (x[3] - y[3]) / xw * 640.f;
+            d[c][o] = sqrtf(dx * dx + dy * dy + dw * dw);
+            if (!(d[c][o] < 1e6f)) d[c][o] = 1e6f;
+            if (c == o) by_order += d[c][o];
+        }
+        int got[64]; uint64_t taken = 0;
+        for (int c = 0; c < nn; c++) got[c] = -1;
+        for (int r = 0; r < nn && r < no; r++) {
+            int bc = -1, bo = -1; float bd = nn == no ? 2e6f : 250.f;   /* (one came or went: a far one is another one) */
+            for (int c = 0; c < nn; c++) if (got[c] < 0) for (int o = 0; o < no; o++) if (!(taken >> o & 1) && d[c][o] < bd) { bd = d[c][o]; bc = c; bo = o; }
+            if (bc < 0) break;
+            got[bc] = bo; taken |= 1ull << bo; by_near += bd;
+        }
+        const int order = nn == no && by_order <= by_near * 2 + 4.f * (float)nn;
+        for (int c = 0; c < nn; c++) pair[cs[c]] = order ? os[c] : got[c] >= 0 ? os[got[c]] : -3;
+    }
+    #undef MV_AT
+    for (int i = 0; i < f->nmv; i++) {
+        const GxMove *m = &f->mv[i];
+        const int best = pair[i];
+        mvs_draws++; mvs_pts += (unsigned)m->n; all += m->n;
+        if (best < 0) { if (nold) gx_move_miss(m, best == -3 ? 3 : 1); continue; }
+        if (old[best].n != m->n) { gx_move_miss(m, 2); continue; }
+        const float *b = &was[4 * (size_t)old[best].v0]; float *o = &to[4 * (size_t)m->v0];
+        for (int v = 0; v < m->n; v++) { o[4 * v] = b[4 * v]; o[4 * v + 1] = b[4 * v + 1]; o[4 * v + 2] = 1; o[4 * v + 3] = b[4 * v + 3]; }
+        mvs_found++; mvs_pts_found += (unsigned)m->n; known += m->n;
+        const float *a = &cur[4 * (size_t)m->v0];
+        if (a[3] > 1e-3f && b[3] > 1e-3f) { const double dx = a[0] / a[3] - b[0] / b[3], dy = a[1] / a[3] - b[1] / b[3], d = sqrt(dx * dx + dy * dy); if (d < 2000) { mvs_far += d; mvs_count++; } }
+    }
+    old = gx_grow(old, &cold, f->nmv + 1, sizeof *old);
+    if (f->nmv) memcpy(old, f->mv, (size_t)f->nmv * sizeof *old);
+    nold = f->nmv; now ^= 1;
+    gpu_cut = all < 1 || known * 4 < all;                 /* (three quarters of it new: another shot, another place) */
+    mvs_pics++; mvs_us += host_us() - t0;
+}
 static int gpu_jobs(const GxFrame *f)                     /* 0: the card is gone */
 {
+    gpu_predecode(f);
     _Static_assert(sizeof(GxVert) == 148, "recomp_gpu.c counts on this size");
     void *v;
     uint32_t *ix;
@@ -5090,10 +8920,17 @@ static int gpu_jobs(const GxFrame *f)                     /* 0: the card is gone
     for (int b = 0, left = f->nv; left > 0; b++, left -= GX_VB)
         memcpy((uint8_t *)v + (size_t)b * GX_VB * sizeof(GxVert), f->vb[b], (size_t)(left < GX_VB ? left : GX_VB) * sizeof(GxVert));
     for (int i = 0; i < f->ntri; i++) for (int j = 0; j < 3; j++) *ix++ = (uint32_t)(f->tri[i][j]->kept - 1);
+    gx_moving = (gpu_vk && gpu_show_motion) || gpu_aa == 6;   /* (from the next recorded picture on) */
+    if (gx_moving) { float *mv = gpu_motion(f->nv); if (mv) gx_moves(f, mv); }
     gpu_ready();
     const GxState *st = NULL;
-    int fresh = 1;
+    int fresh = 1, last3d = -1;
+    if (gx_moving) {                                      /* where the picture's 3D ends (small views - a shadow being made - don't count) */
+        const GxState *q = NULL;
+        for (int j = 0; j < f->nj; j++) if (f->job[j].kind == 1) q = &f->st[f->job[j].idx]; else if (f->job[j].kind == 2 && q && q->persp && fabsf(q->wd) >= 250) last3d = j;
+    }
     for (int j = 0; j < f->nj; j++) {
+        if (last3d >= 0 && j > last3d) { gpu_scene_end(); last3d = -1; fresh = 1; }
         const GxJob *jb = &f->job[j];
         switch (jb->kind) {
         case 1: st = &f->st[jb->idx]; fresh = 1; break;
@@ -5110,6 +8947,7 @@ static int gpu_jobs(const GxFrame *f)                     /* 0: the card is gone
         case 5: gpu_do_copy(&f->cp[jb->idx]); fresh = 1; break;
         }
     }
+    if (last3d >= 0) gpu_scene_end();
     return 1;
 }
 static void gpu_frame(const GxFrame *f)                   /* one whole picture, into gx_shown and the window's buffer */
@@ -5118,7 +8956,9 @@ static void gpu_frame(const GxFrame *f)                   /* one whole picture, 
     int bw = 0, bh = 0, ok = gpu_jobs(f);
     uint64_t t1 = host_us();
     uint32_t *big = gx_show && gx_hwnd ? pic_big(&bw, &bh) : NULL;
+    if (gpu_vk) { vkr_place = pic_place(); vkr_lent = NULL; }
     if (ok) ok = gpu_show(f->sx, f->sy, f->sw, f->sh, gx_shown, bw, bh, big);
+    if (ok && big && gpu_vk && vkr_lent) pic_from(vkr_lent);
     if (!ok) {
         snprintf(gpu_note + strlen(gpu_note), sizeof gpu_note - strlen(gpu_note), " - stopped working after %llu pictures, the processor draws again", gpu_pics);
         __atomic_store_n(&gpu_have, 0, __ATOMIC_RELEASE);
@@ -5127,7 +8967,7 @@ static void gpu_frame(const GxFrame *f)                   /* one whole picture, 
     pic_fresh = big != NULL;
     gx_shown_w = f->sw; gx_shown_h = f->sh;
     gx_make_sig();
-    gx_presents++;
+    gx_presents++; stats_note_picture();
     gpu_pics++;
     gpu_us += t1 - t0; gpu_wait_us += host_us() - t1;
 }
@@ -5143,7 +8983,7 @@ static void gx_present(int x0, int y0, int w, int h)      /* the finished pictur
     for (int y = 0; y < h; y++) memcpy(&gx_shown[(size_t)y * (size_t)w], &efb_c[(size_t)(y0 + y) * EFB_W + (size_t)x0], (size_t)w * 4);
     gx_shown_w = w; gx_shown_h = h;
     gx_make_sig();
-    gx_presents++;
+    gx_presents++; stats_note_picture();
 }
 __declspec(dllimport) void *__stdcall CreateThread(void *sa, size_t stack, unsigned long (__stdcall *fn)(void *), void *arg, unsigned long flags, unsigned long *id);
 __declspec(dllimport) void __stdcall Sleep(unsigned long ms);
@@ -5168,7 +9008,7 @@ static void gx_start(int i)                               /* all helpers: draw t
 }
 static unsigned long __stdcall gx_worker(void *arg)
 {
-    thr_name = "a drawing helper";
+    thr_name = "a drawing helper"; thr_sign_in(THR_DRAW);
     SetThreadPriority(GetCurrentThread(), -1);            /* the game and its sound come first */
     gx_band_id = (int)(intptr_t)arg;
     gx_band_n = gx_nw;
@@ -5246,6 +9086,7 @@ static void gx_dispatch(int x0, int y0, int w, int h)    /* a finished picture: 
 #define GX_GUARD 4000.0f                                  /* pixels: farther out, the sums along the edges lose their exactness */
 static unsigned long long gx_cut_near, gx_cut_wide;       /* (for the report) triangles cut at the nearest / farthest distance, and very wide ones */
 static int gx_clip(GxVert *poly, int np, int plane);
+static int gx_fine_now;                                   /* this draw's thin triangles are drawn finer than the Wii does (see below) */
 static void gx_tri_front(const GxVert *a, const GxVert *b, const GxVert *c)
 {
     const GxVert *in[3] = {a, b, c};
@@ -5274,7 +9115,12 @@ static void gx_tri_front(const GxVert *a, const GxVert *b, const GxVert *c)
     float fx0 = fminf(x[0], fminf(x[1], x[2])), fx1 = fmaxf(x[0], fmaxf(x[1], x[2]));
     float fy0 = fminf(y[0], fminf(y[1], y[2])), fy1 = fmaxf(y[0], fmaxf(y[1], y[2]));
     if (!(fx1 >= (float)G.x0 && fy1 >= (float)G.y0 && fx0 <= (float)G.x1 + 1 && fy0 <= (float)G.y1 + 1)) return;
-    if (fx1 - fx0 < 1 || fy1 - fy0 < 1) {                 /* small: between two pixel middles? (a little room for rounding) */
+    if ((fx1 - fx0 < 1 || fy1 - fy0 < 1) && !(gpu_want && __atomic_load_n(&gpu_have, __ATOMIC_ACQUIRE) && gx_fine_now)) {
+                                                          /* (only 3D is drawn finer: flat pictures like the health bar stay exactly as the
+                                                             Wii draws them - their thin edges are left out there too) */
+                                                          /* small: between two pixel middles? (a little room for rounding). Not for the card:
+                                                             it draws finer than the Wii's 640 x 480, so a thin triangle that covers no Wii pixel
+                                                             still covers some of its pixels (faces had see-through lines where they were left out) */
         if (floorf(fx1 - 0.499f) < ceilf(fx0 - 0.501f) || floorf(fy1 - 0.499f) < ceilf(fy0 - 0.501f)) return;
     }
     if (!gx_nw) { gx_raster(a, b, c); return; }
@@ -5320,7 +9166,12 @@ static void gx_tri(const GxVert *a, const GxVert *b, const GxVert *c)
     if (G.cull == 3) return;
     gx_tris++;
     shape_tris[shape_now]++;
-    const int planes = xf_reg[5] & 1 ? 1 : 3;             /* the game can switch the two distance limits off */
+    /* the nearest distance always cuts: XF register 1005's bit 0 only turns off the chip's counting of what it cut (as the
+       Dolphin emulator has it), not the cutting itself. Left uncut, a point just behind the camera went to the far edge of
+       the picture (cut at w = 0.00001): TFU2's lightsaber glow, drawn with that bit set, became a white wedge across the
+       screen whenever the glow reached past the camera (native_flashframes: 42 triangles near the blade, one picture
+       1 494 x 2 695 pixels). The farthest distance stays off with the bit, as before. */
+    const int planes = xf_reg[5] & 1 ? 2 : 3;
     const GxVert *in[3] = {a, b, c};
     int all = 7, any = 0;
     for (int i = 0; i < 3; i++) {
@@ -5338,6 +9189,38 @@ static void gx_tri(const GxVert *a, const GxVert *b, const GxVert *c)
     for (int k = 1; k + 1 < np; k++) gx_tri_front(&poly[0], &poly[k], &poly[k + 1]);
 }
 
+/* A 3D triangle for the card: it cuts at the nearest and farthest distance itself (its clip distances, the same limits as
+   gx_side) and turns away backs and fronts itself (by the set-up's cull) - the processor's part of each triangle (cutting,
+   its corners on the screen, turning away, the box it covers) was two fifths of the chip thread's drawing time. Thin ones
+   are still left out as before where the processor would (3D scenery that isn't a character, see gx_fine_now). */
+static void gx_tri_card(const GxVert *a, const GxVert *b, const GxVert *c)
+{
+    if (G.cull == 3) return;
+    if (!gx_fine_now) {
+        const GxVert *in[3] = {a, b, c};
+        float x[3], y[3];
+        for (int i = 0; i < 3; i++) {
+            if (!(in[i]->p[3] > 1e-5f)) { gx_tri(a, b, c); return; }   /* (behind the camera: cut as before) */
+            const float iw = 1.0f / in[i]->p[3];
+            x[i] = in[i]->p[0] * iw * G.wd + G.xo - G.offx;
+            y[i] = in[i]->p[1] * iw * G.ht + G.yo - G.offy;
+        }
+        const float fx0 = fminf(x[0], fminf(x[1], x[2])), fx1 = fmaxf(x[0], fmaxf(x[1], x[2]));
+        const float fy0 = fminf(y[0], fminf(y[1], y[2])), fy1 = fmaxf(y[0], fmaxf(y[1], y[2]));
+        if ((fx1 - fx0 < 1 || fy1 - fy0 < 1) && (floorf(fx1 - 0.499f) < ceilf(fx0 - 0.501f) || floorf(fy1 - 0.499f) < ceilf(fy0 - 0.501f))) { gx_tris++; shape_tris[shape_now]++; return; }
+    }
+    gx_tris++;
+    shape_tris[shape_now]++;
+    GxFrame *f = &gx_fr[gx_rec];
+    f->raw = 1;
+    if (a->kept && b->kept && c->kept && f->ntri < f->ctri && f->nj < f->cj) {   /* (room made for the whole draw: gx_draw) */
+        f->tri[f->ntri][0] = a; f->tri[f->ntri][1] = b; f->tri[f->ntri][2] = c;
+        GxJob *j = &f->job[f->nj++];
+        j->kind = 2; j->idx = f->ntri++; j->y0 = (short)G.y0; j->y1 = (short)G.y1;
+        return;
+    }
+    gx_rec_tri(a, b, c, G.y0, G.y1);
+}
 /* Lines and points: the chip draws them as thin rectangles, a set number of pixels wide.
    A line that is more across than up gets its width up and down, otherwise left and right. */
 static void gx_quad_px(const GxVert *a, const GxVert *b, float ax, float ay, float bx, float by)
@@ -5379,12 +9262,12 @@ static void gx_point(const GxVert *a)
 
 /* For the report: how the last shown picture was mixed - each different set-up of the
    colour stages, blending and light channels, with how many draws used it. */
-typedef struct { uint32_t k[18]; unsigned draws, verts; uint32_t tex[4][2]; } GxMix;   /* tex: size/format and address of maps 0-3 */
-#define GX_MIX_MAX 12
+typedef struct { uint32_t k[18]; unsigned draws, verts; uint32_t tex[4][2];   /* tex: size/format and address of maps 0-3 */
+                 uint32_t vtx[5], mode[4], su[4][2], gen[4], tm[4], bp[256]; } GxMix;    /* vertex format (VCD lo/hi, VAT A/B/C); per map: wrap mode;
+                                                                                    per coordinate: scale registers, texgen, matrix */
 static GxMix gx_mix_cur[GX_MIX_MAX], gx_mix_last[GX_MIX_MAX];
 static int gx_mix_ncur, gx_mix_nlast;
-static int gx_mix_at;                                     /* where the last draw was counted; -1: nowhere */
-static void gx_mix_note(unsigned n)
+static void gx_mix_note(unsigned n, int f)
 {
     if (!gx_dirty) { if (gx_mix_at >= 0) { gx_mix_cur[gx_mix_at].draws++; gx_mix_cur[gx_mix_at].verts += n; } return; }
     uint32_t k[18];
@@ -5402,12 +9285,24 @@ static void gx_mix_note(unsigned n)
     gx_mix_at = gx_mix_ncur;
     memcpy(gx_mix_cur[gx_mix_ncur].k, k, sizeof k);
     for (int m = 0; m < 4; m++) { gx_mix_cur[gx_mix_ncur].tex[m][0] = bp_reg[0x88 + m]; gx_mix_cur[gx_mix_ncur].tex[m][1] = bp_reg[0x94 + m]; }
+    GxMix *x = &gx_mix_cur[gx_mix_ncur];
+    memcpy(x->bp, bp_reg, sizeof x->bp);
+    x->vtx[0] = cp_reg[0x50]; x->vtx[1] = cp_reg[0x60]; x->vtx[2] = cp_reg[0x70 + f]; x->vtx[3] = cp_reg[0x80 + f]; x->vtx[4] = cp_reg[0x90 + f];
+    uint32_t ma = cp_reg[0x30];
+    for (int m = 0; m < 4; m++) {
+        x->mode[m] = bp_reg[0x80 + m];
+        x->su[m][0] = bp_reg[0x30 + 2 * m]; x->su[m][1] = bp_reg[0x31 + 2 * m];
+        x->gen[m] = xf_reg[0x40 + m];
+        x->tm[m] = (ma >> (6 + 6 * m)) & 63;
+        for (int i = 0; i < 8; i++) gx_mixr_cur[gx_mix_ncur][m][i] = i & 1 ? -1e30f : 1e30f;
+    }
     gx_mix_cur[gx_mix_ncur].draws = 1; gx_mix_cur[gx_mix_ncur].verts = n;
     gx_mix_ncur++;
 }
 static void gx_mix_frame(void)                            /* a picture was shown: keep its list */
 {
     memcpy(gx_mix_last, gx_mix_cur, sizeof gx_mix_cur);
+    memcpy(gx_mixr_last, gx_mixr_cur, sizeof gx_mixr_cur);
     gx_mix_nlast = gx_mix_ncur;
     gx_mix_ncur = 0;
     gx_dirty = 1;
@@ -5479,19 +9374,419 @@ static void scr_vert(const GxVert *v, int first, int last)   /* a picture's corn
     if (last) { if (!front) scr_box = (ScrBox){9, 9, -9, -9}; scr_add(h); }
 }
 typedef struct { uint64_t key[2]; uint32_t when; const GxVert *v; } GxSeen;
-static GxSeen gx_vc[256];
+/* 4096 places (was 256): a big model's points come back far apart within one draw (its strips share them), and with too
+   few places they had been pushed out by then - a third of the points of big draws were worked out again */
+#define GX_VC_BITS 12
+static GxSeen gx_vc[1 << GX_VC_BITS];
+/* a point's bytes (up to 16) as the key: two 8-byte reads where 16 bytes are left in the draw, the rest cleared - the same
+   numbers memcpy gave (it was called for every point: its length isn't fixed) */
+static inline void gx_vkey(const uint8_t *p, unsigned vs, size_t left, uint64_t k[2])
+{
+    if (left >= 16) {
+        uint64_t a, b; memcpy(&a, p, 8); memcpy(&b, p + 8, 8);
+        if (vs >= 16) { k[0] = a; k[1] = b; }
+        else if (vs > 8) { k[0] = a; k[1] = b & ((1ull << (8 * (vs - 8))) - 1); }
+        else { k[0] = vs == 8 ? a : a & ((1ull << (8 * vs)) - 1); k[1] = 0; }
+    } else { k[0] = k[1] = 0; memcpy(k, p, vs); }
+}
+#define GX_VC_AT(k) (&gx_vc[((k)[0] * 0x9E3779B97F4A7C15ull ^ (k)[1] * 0xC2B2AE3D27D4EB4Full) >> (64 - GX_VC_BITS)])
 static unsigned long long gx_vc_hits;
+#define TFU2_PAD 0                                        /* TFU2's own plain controller layout (no motion); 0 = the Lightsaber Duels one */
+/* Characters on the screen, for aiming (Mind Trick at the nearest enemy): every skinned draw (its points carry a
+   matrix index: animated bodies) in a perspective view, as a box in the picture's pixels and its middle in the
+   view (x, y and w: sideways, up, distance). Draws that follow each other and overlap are one character. The
+   list of the last whole picture is kept for the controller code. */
+typedef struct { float x0, y0, x1, y1, vx, vy, vz; int n; float mx, my; } ScrBlob;   /* mx, my: the middle of its points on the screen */
+static ScrBlob blob_cur[48], blob_last[48];
+static int blob_cur_n, blob_last_n;
+static volatile unsigned blob_seq;
+static void blob_add(float x0, float y0, float x1, float y1, float vx, float vy, float vz, int n, float mx, float my)
+{
+    if (blob_cur_n) {
+        ScrBlob *b = &blob_cur[blob_cur_n - 1];
+        if (x0 <= b->x1 && x1 >= b->x0 && y0 <= b->y1 && y1 >= b->y0 && fabsf(vz - b->vz) < 0.25f * (vz > b->vz ? vz : b->vz) + 1.f) {
+            const float t = (float)b->n + (float)n;
+            b->vx = (b->vx * (float)b->n + vx * (float)n) / t; b->vy = (b->vy * (float)b->n + vy * (float)n) / t; b->vz = (b->vz * (float)b->n + vz * (float)n) / t;
+            b->mx = (b->mx * (float)b->n + mx * (float)n) / t; b->my = (b->my * (float)b->n + my * (float)n) / t;
+            if (x0 < b->x0) b->x0 = x0; if (y0 < b->y0) b->y0 = y0; if (x1 > b->x1) b->x1 = x1; if (y1 > b->y1) b->y1 = y1;
+            b->n += n;
+            return;
+        }
+    }
+    if (blob_cur_n == 48) return;
+    ScrBlob *b = &blob_cur[blob_cur_n++];
+    b->x0 = x0; b->y0 = y0; b->x1 = x1; b->y1 = y1; b->vx = vx; b->vy = vy; b->vz = vz; b->n = n; b->mx = mx; b->my = my;
+}
+typedef struct { uint32_t vcd0, vcd1, mtx, tex; int n; short box[4]; float w; } DrawLook;
+static DrawLook dl_cur[160], dl_last[160];
+static int dl_cur_n, dl_last_n;
+static void blob_frame(void)                              /* the picture is complete */
+{
+    memcpy(dl_last, dl_cur, sizeof dl_cur); dl_last_n = dl_cur_n; dl_cur_n = 0;
+    memcpy(blob_last, blob_cur, sizeof blob_cur);
+    __atomic_store_n(&blob_last_n, blob_cur_n, __ATOMIC_RELEASE);
+    blob_seq++;
+    blob_cur_n = 0;
+}
+/* The health / Force bar check (TFU2): the HUD's chrome strips over the two bars (flat, blended, no depth; starting at
+   x ~76 of the Wii's 640, about 16 high) are drawn the same way all game. The first ones seen are kept as "good"; if one
+   is later drawn differently (now and then they came out as a solid block of the bar's colour), that draw's settings and
+   then all of the next picture's draws go into native_bar_broken1.txt (and .bmp) - at most 3 times a run. */
+static struct { int key; uint64_t sig; unsigned same, seen, miss; float box[4]; int tw, th, tfmt; uint32_t taddr; } bar_good[32];
+static unsigned bar_pic;                                  /* pictures finished (for "seen in this picture") */   /* (same: how many times in a row it looked the same) */   /* each HUD piece's settings as first seen (key: where it starts, its texture's size) */
+static int bar_good_n;
+static int bar_shots;
+static volatile int bar_state;                            /* 0 watching, 1 next picture to be written, 2 writing it */
+static FILE *bar_f;
+static unsigned bar_n;
+static void gx_save_screen_as(const char *name);
+static uint64_t bar_sig(void)
+{
+    const GxTex *t0 = &G.tex[0];
+    const uint8_t *td = t0->raw ? t0->raw : t0->data;
+    const uint32_t tsz = t0->fmt == 6 ? (uint32_t)((t0->w + 3) / 4) * (uint32_t)((t0->h + 3) / 4) * 64u : 0;
+    const uint64_t tsum = td && tsz && tsz <= 65536 ? gx_tc_sum(td, tsz) : 0;   /* the picture's bytes (not where they are: a new level moves them) */
+    uint64_t v = (uint64_t)G.tex[0].w | (uint64_t)G.tex[0].h << 11 | (uint64_t)G.tex[0].fmt << 22 | (uint64_t)G.nst << 26 | (uint64_t)G.tex[0].copied << 62 |
+                 (tsum << 30) ^
+                 (uint64_t)(G.sfac | G.dfac << 3 | G.cupd << 6 | G.aupd << 7 | G.acomp0 << 8) << 30;
+    for (int s = 0; s < G.nst && s < 4; s++) {
+        const GxStage *st = &G.st[s];
+        uint64_t k = (uint64_t)(st->tex_on | st->map << 1 | st->chan << 4 | st->ca << 8 | st->cb << 12 | st->cc << 16 | st->cd << 20) ^
+                     (uint64_t)(st->aa | st->ab << 3 | st->ac << 6 | st->ad << 9 | st->tswap << 22 | st->rswap << 24) << 28;   /* (not the konst choice:
+                     it changes as the HUD flashes, and these strips don't use it) */
+        v = (v ^ k) * 0x100000001B3ull + (uint64_t)s;
+    }
+    return v;
+}
+static void bar_draw_line(FILE *f, unsigned i, int type, unsigned n, float bx0, float by0, float bx1, float by1)
+{
+    fprintf(f, "%4u: type %d n %4u box %5.0f %5.0f %5.0f %5.0f proj %u vcd %05X/%08X | tex0 id %llX fmt %X %dx%d at %06X mode %06X copied %d | stages %d | "
+            "z %d %d %d | blend %d %d %d sub %d | cupd %d aupd %d dstA %d constA %d | atest %d %d %d %d %d | scissor %d %d %d %d | cull %d\n",
+            i, type, n, bx0, by0, bx1, by1, xf_reg[0x26], cp_reg[0x50] & 0x1FFFFu, cp_reg[0x60], (unsigned long long)G.tex[0].id, G.tex[0].fmt,
+            G.tex[0].w, G.tex[0].h, (bp_reg[0x94] & 0xFFFFFFu) << 5, bp_reg[0x80], G.tex[0].copied, G.nst, G.zon, G.zfunc, G.zupd, G.blend, G.sfac, G.dfac,
+            G.bsub, G.cupd, G.aupd, G.dst_alpha, G.const_alpha, G.acomp0, G.aref0, G.alogic, G.acomp1, G.aref1, G.x0, G.y0, G.x1, G.y1, G.cull);
+    for (int s = 0; s < G.nst && s < 8; s++) {
+        const GxStage *st = &G.st[s];
+        const GxTex *t = &G.tex[st->map & 7];
+        fprintf(f, "        stage %d: tex %d map %d (%dx%d fmt %X id %llX) coord %d chan %d | C %d %d %d %d b%d s%d sc%d d%d | A %d %d %d %d b%d s%d sc%d d%d | "
+                "kc %d ka %d tswap %d rswap %d\n", s, st->tex_on, st->map, t->w, t->h, t->fmt, (unsigned long long)t->id, st->coord, st->chan,
+                st->ca, st->cb, st->cc, st->cd, st->cbias, st->csub, st->cscale, st->cdest, st->aa, st->ab, st->ac, st->ad, st->abias, st->asub,
+                st->ascale, st->adest, st->kc, st->ka, st->tswap, st->rswap);
+    }
+}
+static void bar_check(const uint8_t *p, unsigned n, unsigned vs, int type)
+{
+    const uint8_t *const p0 = p;
+    if (bar_shots >= 3 || bar_state || !TFU2_PAD || xf_reg[0x26] != 1 || !G.blend || G.zon || n > 16 || type > 4 || !gx_pl.ok || !vs) return;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (unsigned i = 0; i < n; i++, p += vs) {
+        GxVert v;
+        gx_decode(p, &v);
+        if (!(v.p[3] > 0.05f)) return;
+        const float iw = 1.0f / v.p[3], sx = v.p[0] * iw * G.wd + G.xo - G.offx, sy = v.p[1] * iw * G.ht + G.yo - G.offy;
+        if (sx < x0) x0 = sx; if (sx > x1) x1 = sx; if (sy < y0) y0 = sy; if (sy > y1) y1 = sy;
+    }
+    /* any piece of the HUD's corner (not the bars themselves: 8 x 8 textures) */
+    if (!(x0 >= 10 && y0 >= 15 && x1 <= 300 && y1 <= 110) || (G.tex[0].w == 8 && G.tex[0].h == 8)) return;
+    const int key = (int)(x0 + 0.5f) | (int)(y0 + 0.5f) << 10 | G.tex[0].w << 20 | (G.tex[0].h & 0x3F) << 26;
+    const uint64_t sig = bar_sig();
+    int k = 0;
+    while (k < bar_good_n && bar_good[k].key != key) k++;
+    if (k == bar_good_n) {                                /* new: kept (when full, in place of the oldest: a sliding HUD passes many places) */
+        if (bar_good_n < 32) k = bar_good_n++;
+        else { k = 0; for (int j = 1; j < 32; j++) if (bar_good[j].same < bar_good[k].same) k = j; }   /* (in place of the least steady one) */
+        bar_good[k].key = key; bar_good[k].sig = sig; bar_good[k].same = 0; bar_good[k].miss = 0;
+    }
+    bar_good[k].seen = bar_pic;
+    bar_good[k].box[0] = x0; bar_good[k].box[1] = y0; bar_good[k].box[2] = x1; bar_good[k].box[3] = y1;
+    bar_good[k].tw = G.tex[0].w; bar_good[k].th = G.tex[0].h; bar_good[k].tfmt = G.tex[0].fmt; bar_good[k].taddr = (bp_reg[0x94] & 0xFFFFFFu) << 5;
+    if (sig == bar_good[k].sig) { if (bar_good[k].same < 0xFFFFFFFFu) bar_good[k].same++; return; }   /* (a new piece: its first sighting
+                                                             counts here as the same) */
+    const unsigned settled = bar_good[k].same;
+    bar_good[k].sig = sig;                                /* (the next shot only for yet another difference) */
+    bar_good[k].same = 0;
+    if (settled < 600) return;                            /* only a piece that had looked the same for 10 s (600 pictures): the HUD's
+                                                             opening animation changes its pieces every picture, and used up all three
+                                                             shots at the start of a level */
+    const int lower = (y0 + y1) * 0.5f > 62.f;
+    char path[1200], name[64];
+    snprintf(path, sizeof path, "%s", g_report_path);
+    char *sl = strrchr(path, '/'), *s2 = strrchr(path, '\\');
+    if (!sl || (s2 && s2 > sl)) sl = s2;
+    snprintf(name, sizeof name, "native_bar_broken%d.txt", ++bar_shots);
+    snprintf(sl ? sl + 1 : path, sizeof path - (size_t)(sl ? sl + 1 - path : 0), "%s", name);
+    bar_f = fopen(path, "w");
+    if (!bar_f) return;
+    fprintf(bar_f, "At %.1f s: a piece of the HUD's corner (%s half) was drawn differently from before. That draw:\n",
+            (double)tb_now() / 60750000.0, lower ? "lower" : "upper");
+    bar_draw_line(bar_f, 0, type, n, x0, y0, x1, y1);
+    {
+        const GxTex *t0 = &G.tex[0];
+        const uint8_t *td = t0->raw ? t0->raw : t0->data;
+        fprintf(bar_f, "its texture's first 64 bytes:");
+        for (int i = 0; td && i < 64; i++) fprintf(bar_f, "%s%02X", i % 16 ? " " : "\n  ", td[i]);
+        fprintf(bar_f, "\nits points' colours (r g b a, 0-255):");
+        p = p0;
+        for (unsigned i = 0; i < n; i++, p += vs) {
+            GxVert v;
+            gx_decode(p, &v);
+            fprintf(bar_f, " [%.0f %.0f %.0f %.0f]", v.c[0][0], v.c[0][1], v.c[0][2], v.c[0][3]);
+        }
+        fprintf(bar_f, "\n");
+    }
+    fprintf(bar_f, "\ntexture maps (BP 80-9B / A0-BB): mode0 / image0 / image3 / tlut:\n");
+    for (int m = 0; m < 8; m++) fprintf(bar_f, "  map %d: %06X %06X %06X %06X\n", m, bp_reg[m < 4 ? 0x80 + m : 0xA0 + m - 4], bp_reg[m < 4 ? 0x88 + m : 0xA8 + m - 4],
+                                        bp_reg[m < 4 ? 0x94 + m : 0xB4 + m - 4], bp_reg[m < 4 ? 0x98 + m : 0xB8 + m - 4]);
+    fprintf(bar_f, "konst: %d %d %d %d | %d %d %d %d | %d %d %d %d | %d %d %d %d\nregs:  %d %d %d %d | %d %d %d %d | %d %d %d %d | %d %d %d %d\n",
+            G.k[0][0], G.k[0][1], G.k[0][2], G.k[0][3], G.k[1][0], G.k[1][1], G.k[1][2], G.k[1][3], G.k[2][0], G.k[2][1], G.k[2][2], G.k[2][3],
+            G.k[3][0], G.k[3][1], G.k[3][2], G.k[3][3], G.reg[0][0], G.reg[0][1], G.reg[0][2], G.reg[0][3], G.reg[1][0], G.reg[1][1], G.reg[1][2],
+            G.reg[1][3], G.reg[2][0], G.reg[2][1], G.reg[2][2], G.reg[2][3], G.reg[3][0], G.reg[3][1], G.reg[3][2], G.reg[3][3]);
+    fprintf(bar_f, "\nThe whole next picture, in the order drawn (box in the Wii's 640 x 480; proj 1 = flat):\n");
+    bar_state = 1;
+}
+/* F2: write down the next picture - every draw, in order, with its settings and texture - and save it as a picture
+   (native_bar_broken1.txt / .bmp, then 2, 3 ... up to 9 a run). For the HUD's bars: once while they look right, once
+   when they have broken, to compare. */
+static void bar_key(void)
+{
+    if (bar_state || bar_shots >= 9) return;
+    char path[1200], name[64];
+    snprintf(path, sizeof path, "%s", g_report_path);
+    char *sl = strrchr(path, '/'), *s2 = strrchr(path, '\\');
+    if (!sl || (s2 && s2 > sl)) sl = s2;
+    snprintf(name, sizeof name, "native_bar_broken%d.txt", bar_shots + 1);
+    snprintf(sl ? sl + 1 : path, sizeof path - (size_t)(sl ? sl + 1 - path : 0), "%s", name);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    bar_shots++;
+    fprintf(f, "At %.1f s: F2 pressed. The whole next picture, in the order drawn (box in the Wii's 640 x 480; proj 1 = flat):\n",
+            (double)tb_now() / 60750000.0);
+    bar_f = f;
+    bar_state = 1;
+}
+static void bar_frame(void)                               /* at each finished picture */
+{
+    if (bar_state == 1) { bar_state = 2; bar_n = 0; bar_pic++; return; }
+    if (0 && bar_state == 0 && TFU2_PAD && bar_shots < 3) {   /* (off: too eager - F2 instead, bar_key) */
+        /* A steady piece of the HUD's corner (the same for 10 s) not drawn for 20 pictures while other steady pieces still
+           are (the whole HUD gone - a menu, a video - doesn't count): written down, with the next picture's draws. */
+        int drawn = 0, gone = -1;
+        for (int k = 0; k < bar_good_n; k++) {
+            if (bar_good[k].same < 600) continue;
+            if (bar_good[k].seen == bar_pic) { bar_good[k].miss = 0; drawn++; }
+            else if (++bar_good[k].miss >= 20 && gone < 0) gone = k;
+        }
+        if (gone >= 0 && drawn > 0) {
+            char path[1200], name[64];
+            snprintf(path, sizeof path, "%s", g_report_path);
+            char *sl = strrchr(path, '/'), *s2 = strrchr(path, '\\');
+            if (!sl || (s2 && s2 > sl)) sl = s2;
+            snprintf(name, sizeof name, "native_bar_broken%d.txt", ++bar_shots);
+            snprintf(sl ? sl + 1 : path, sizeof path - (size_t)(sl ? sl + 1 - path : 0), "%s", name);
+            bar_f = fopen(path, "w");
+            if (bar_f) {
+                fprintf(bar_f, "At %.1f s: a steady piece of the HUD's corner stopped being drawn (20 pictures now). The steady pieces"
+                               " (box in the Wii's 640 x 480; texture size, format, address; pictures it looked the same; now):\n",
+                        (double)tb_now() / 60750000.0);
+                for (int k = 0; k < bar_good_n; k++) {
+                    if (bar_good[k].same < 600) continue;
+                    fprintf(bar_f, "  box %5.0f %5.0f %5.0f %5.0f | tex %dx%d fmt %X at %06X | same %u | %s\n", bar_good[k].box[0], bar_good[k].box[1],
+                            bar_good[k].box[2], bar_good[k].box[3], bar_good[k].tw, bar_good[k].th, bar_good[k].tfmt, bar_good[k].taddr, bar_good[k].same,
+                            bar_good[k].seen == bar_pic ? "drawn" : "NOT DRAWN");
+                }
+                fprintf(bar_f, "\nThe whole next picture, in the order drawn (box in the Wii's 640 x 480; proj 1 = flat):\n");
+                bar_state = 1;
+            }
+            for (int k = 0; k < bar_good_n; k++) if (bar_good[k].seen != bar_pic) bar_good[k].same = 0;   /* (not again for the same ones) */
+        }
+    }
+    bar_pic++;
+    if (bar_state == 2) {
+        char bmp[64];
+        if (bar_f) { fprintf(bar_f, "(%u draws)\n", bar_n); fclose(bar_f); bar_f = NULL; }
+        snprintf(bmp, sizeof bmp, "native_bar_broken%d.bmp", bar_shots);
+        gx_save_screen_as(bmp);
+        bar_state = 0;
+    }
+}
+static unsigned long long hud_caps_fixed;                  /* bar caps drawn at full size again (gx_draw) */
+static volatile int ptr_ring_hide;                         /* the launcher's pointer "Hide", in play, not gripping or aiming: the game's
+                                                              pointer ring (a flat 64 x 64 picture drawn with depth, the blue ring it puts
+                                                              where the Remote points) is left out */
+static unsigned long long ptr_rings_hidden;
+/* Helpers for the points of a big draw: each point is worked out from the same settings, alone, so the new points of a
+   draw (those not already seen) are shared out between the chip's thread and these, 64 at a time; the triangles are then
+   put together in order as before. The same points, worked out by more cores. (TFU2_ONE_DECODE=1: the chip's thread alone.) */
+typedef struct { const uint8_t *src; GxVert *dst; } DecJob;
+static DecJob *dec_job; static unsigned dec_cap;
+static volatile uint64_t dec_tk;                          /* the next 64 to take: how many there are this round (high half), where (low half) */
+static volatile unsigned dec_done, dec_gen;              /* done this round; the round's number */
+static int dec_helpers;                                   /* 0: none (few cores, or switched off) */
+static volatile int dec_sleep[4];
+static void *dec_bell[4];
+static void dec_work(void)
+{
+    for (;;) {
+        /* (a ticket brings its round's count along: a helper held up right after taking one can't mix it with a later round's) */
+        const uint64_t t = __atomic_fetch_add(&dec_tk, 64u, __ATOMIC_ACQ_REL);
+        const unsigned a = (unsigned)t, n = (unsigned)(t >> 32);
+        if (a >= n) return;
+        const unsigned b = a + 64u < n ? a + 64u : n;
+        for (unsigned i = a; i < b; i++) gx_decode(dec_job[i].src, dec_job[i].dst);
+        __atomic_fetch_add(&dec_done, b - a, __ATOMIC_ACQ_REL);
+    }
+}
+static unsigned long __stdcall dec_thread(void *arg)
+{
+    const int me = (int)(intptr_t)arg;
+    thr_name = "a point helper"; thr_sign_in(THR_UNPACK);
+    gx_no_mix = 1;
+    unsigned seen = 0;
+    for (;;) {
+        int i = 0;
+        while (__atomic_load_n(&dec_gen, __ATOMIC_ACQUIRE) == seen) {
+            if (++i < 4000) { __builtin_ia32_pause(); continue; }
+            __atomic_store_n(&dec_sleep[me], 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&dec_gen, __ATOMIC_SEQ_CST) == seen) WaitForSingleObject(dec_bell[me], 2);
+            __atomic_store_n(&dec_sleep[me], 0, __ATOMIC_SEQ_CST);
+            i = 0;
+        }
+        seen = __atomic_load_n(&dec_gen, __ATOMIC_ACQUIRE);
+        dec_work();
+    }
+    return 0;
+}
+static void dec_init(void)
+{
+    if (getenv("TFU2_ONE_DECODE")) return;
+    const unsigned long cores = GetActiveProcessorCount(0xFFFF);
+    int k = cores >= 8 ? 3 : cores >= 6 ? 2 : cores >= 4 ? 1 : 0;
+    for (int i = 0; i < k; i++) {
+        if (!(dec_bell[i] = CreateEventA(NULL, 0, 0, NULL))) break;
+        if (!CreateThread(NULL, 0, dec_thread, (void *)(intptr_t)i, 0, NULL)) break;
+        dec_helpers = i + 1;
+    }
+}
+static void dec_run(unsigned n)                           /* dec_job[0..n): worked out by everyone, back when all are done */
+{
+    const unsigned g = dec_gen + 1u;
+    __atomic_store_n(&dec_done, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&dec_tk, (uint64_t)n << 32, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dec_gen, g, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < dec_helpers; i++) if (__atomic_load_n(&dec_sleep[i], __ATOMIC_SEQ_CST)) SetEvent(dec_bell[i]);
+    dec_work();
+    while (__atomic_load_n(&dec_done, __ATOMIC_ACQUIRE) < n) __builtin_ia32_pause();
+}
+/* Lighting on the card: a draw lit by the game's lights (most of the points worked out: 3 lights each) has its colours
+   worked out on the card instead - each point brings its raw colours, and its place and normal in view space in two texture
+   places the draw doesn't use. Only with the card drawing (the processor still lights for itself), and not for what is
+   looked at on the way (the screen notes, the picture written for F2). The settings go with the set-up (G.lc), so a
+   change of lights makes a new one. 1: G.lc changed. (TFU2_CPU_LIGHT=1: the processor lights everything, to compare.) */
+static int lit_pick(void)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("TFU2_CPU_LIGHT") != NULL;
+    static unsigned was_ver; static int was_card = -1;
+    const int card = !off && gx_nw && gpu_want && __atomic_load_n(&gpu_have, __ATOMIC_ACQUIRE) && !(scr_on && scr_used < SCR_N / 2) && bar_state != 2;
+    if (!gx_dirty && was_ver == lt_ver && was_card == card) return 0;   /* (nothing it depends on changed) */
+    was_ver = lt_ver; was_card = card;
+    __typeof__(G.lc) n;
+    memset(&n, 0, sizeof n);
+    if (card) {
+        int used = 0, ras = 0;
+        for (int k = 0; k < 2; k++) {
+            if (!gx_need_ras[k]) continue;
+            ras |= 1 << k;
+            for (int j = 0; j < 2; j++) {
+                const uint32_t c = xf_reg[0x0E + k + 2 * j];
+                if ((c & 2) && (((c >> 2) & 15) | ((c >> 7) & 0xF0))) used = 1;
+            }
+        }
+        int ta = -1, tb = -1;
+        for (int t = 0; t < 8; t++) if (!gx_need_tc[t]) { if (ta < 0) ta = t; else if (tb < 0) tb = t; }
+        if (used && tb >= 0) {
+            gx_lt_get();
+            n.on = 1; n.ta = ta; n.tb = tb; n.ras = ras;
+            for (int k = 0; k < 2; k++) { n.ctl[2 * k] = (int)xf_reg[0x0E + k]; n.ctl[2 * k + 1] = (int)xf_reg[0x10 + k]; }
+            memcpy(n.mat, gx_lt.mat, sizeof n.mat); memcpy(n.amb, gx_lt.amb, sizeof n.amb);
+            for (int i = 0; i < 8; i++) {
+                const GxLightF *L = &gx_lt.l[i];
+                memcpy(n.col[i], L->col, sizeof n.col[i]);
+                for (int j = 0; j < 3; j++) { n.a[i][j] = L->a[j]; n.k[i][j] = L->k[j]; n.kn[i][j] = L->kn[j]; n.pos[i][j] = L->pos[j]; n.dir[i][j] = L->dir[j]; }
+            }
+        }
+    }
+    gx_lit_on = n.on; gx_lit_ta = n.ta; gx_lit_tb = n.tb;
+    if (!memcmp(&n, &G.lc, sizeof n)) return 0;
+    G.lc = n;
+    return 1;
+}
 static void gx_draw(uint8_t op, const uint8_t *p, unsigned n)
 {
     int f = op & 7, type = (op >> 3) & 7;               /* quads, quads, triangles, strip, fan, lines, line strip, points */
-    gx_mix_note(n);
+    gx_mix_note(n, f);
     if ((gx_skip && !gx_nw) || gx_drop) return;
     uint64_t t0 = gx_nw ? 0 : host_us();
     if (gx_dirty) {
         gx_setup();
+        lit_pick();
         if (gx_nw) gx_rec_state();
         gx_dirty = 0;
+    } else if (lit_pick() && gx_nw) gx_rec_state();      /* (the lights changed: lit on the card, a new set-up) */
+    if (G.lc.on) gx_fr[gx_rec].raw = 1;                   /* (the processor can't draw this picture: its colours aren't lit) */
+    if (gx_nw && type >= 5 && G.cull && G.cull != 3) {
+        /* lines and points are never turned away (gx_quad_px) - and the card now turns away by the set-up's cull: their
+           rectangles get a set-up without it (the next draw makes its own again) */
+        G.cull = 0; gx_rec_state(); gx_dirty = 1;
     }
+    if (ptr_ring_hide && TFU2_PAD && xf_reg[0x26] == 1 && G.blend && G.tex[0].fmt == 6 && G.tex[0].w == 64 && G.tex[0].h == 64 && !G.tex[0].copied) {
+        /* anything of this kind - the pointer's ring (a quad drawn with depth), the ring and cursor a grip shows (two triangles
+           or a quad, without depth) - except the HUD's own two 64 x 64 pieces, known by where they start: (19, 21) and (218, 30)
+           in the Wii's 640 x 480 (the ring also came by the HUD's corner, so the place alone wasn't enough) */
+        int ring = 0;
+        /* a ring or a star? (the grip's bright star - kept - is drawn as a flat quad without depth too, as is the ring a grip
+           shows for a moment at first): by the picture - a ring is clear in the middle and solid out at its rim, the star solid
+           in the middle */
+        int ringpic = 0;
+        {
+            const GxTex *t0 = &G.tex[0];
+            const uint8_t *td = t0->raw ? t0->raw : t0->data;
+            if (td) {
+                #define A64(x, y) td[(((y) >> 2) * 16 + ((x) >> 2)) * 64 + (((y) & 3) * 4 + ((x) & 3)) * 2]   /* RGBA8: alpha of texel x, y */
+                const int ac = (A64(31, 31) + A64(32, 32) + A64(31, 32) + A64(32, 31)) / 4;
+                int ar = 0;
+                for (int r = 20; r <= 29; r++) {
+                    const int v[4] = {A64(32 - r, 32), A64(32 + r - 1, 32), A64(32, 32 - r), A64(32, 32 + r - 1)};
+                    for (int i = 0; i < 4; i++) if (v[i] > ar) ar = v[i];
+                }
+                #undef A64
+                ringpic = ar >= 64 && ac * 2 < ar;
+            }
+        }
+        if ((type == 0 && n == 4 && (G.zon || ringpic)) || (type == 2 && n == 6)) {
+            gx_plan_make(op & 7);
+            const unsigned vsz = gx_pl.bytes;
+            float x0 = 1e9f, y0 = 1e9f;
+            int ok = 1;
+            for (unsigned i = 0; i < n; i++) {
+                GxVert v0;
+                gx_decode(p + (size_t)i * vsz, &v0);
+                if (!(v0.p[3] > 0.05f)) { ok = 0; break; }
+                const float sx = v0.p[0] / v0.p[3] * G.wd + G.xo - G.offx, sy = v0.p[1] / v0.p[3] * G.ht + G.yo - G.offy;
+                if (sx < x0) x0 = sx; if (sy < y0) y0 = sy;
+            }
+            const int hud = (fabsf(x0 - 19.f) < 4.f && fabsf(y0 - 21.f) < 4.f) || (fabsf(x0 - 218.f) < 4.f && fabsf(y0 - 30.f) < 4.f);
+            ring = ok && !hud;
+        }
+        if (ring) { ptr_rings_hidden++; return; }
+    }   /* (see ptr_ring_hide; after the set-up: this draw's own
+                                                             settings - before it, the last draw's were looked at and HUD pieces went) */
+    if (0 && TFU2_PAD && !bar_state && bar_shots < 3 && xf_reg[0x26] == 1 && G.blend && !G.zon && n <= 16) {   /* (off: F2 instead) */
+        gx_plan_make(op & 7);
+        bar_check(p, n, gx_pl.bytes, (op >> 3) & 7);
+    }
+    const int bar_all = bar_state == 2;                   /* this picture is being written: every draw's box too */
+
     const int scr_look = scr_on && scr_used < SCR_N / 2;  /* (full: a big scene, no need to look further) */
     if (scr_look) scr_draw();
     GxFrame *fr = &gx_fr[gx_rec];
@@ -5499,36 +9794,172 @@ static void gx_draw(uint8_t op, const uint8_t *p, unsigned n)
     gx_plan_make(f);
     const unsigned vs = gx_pl.bytes;
     const GxVert *v, *q[4] = {0};
+    /* TFU2 animates bodies on the processor: what sets them apart is their points: position and normal only, no
+       colours (they're lit as they move; scenery has its lighting in colours). The report's list of a fight: you and
+       the Stormtroopers were all VCD 1400 or 1E00, the room 5400 / 7E00 / 1FE00. */
+    const uint32_t vlo = cp_reg[0x50] & 0x1FFFEu;
+    const int skinned = TFU2_PAD && (vlo == 0x1400u || vlo == 0x1E00u) && xf_reg[0x26] == 0 && type <= 4 && n >= 12;
+    /* Thin triangles drawn finer (faces had see-through lines): TFU2 only for characters (their point format, in 3D),
+       so nothing flat - the health bar and the rest of the HUD, even when drawn with a 3D projection - is touched. */
+    /* And for the scenery - 3D that writes depth (nothing of the HUD does): a triangle too thin for any of the Wii's 640 x 480
+       pixels still covers some of the card's. Left out, what lies behind showed through as a bright strip that came and went
+       with the camera's height: the crowd's hologram through the ledge of a pillar in the Gorog's arena, the foot of its walls. */
+    gx_fine_now = xf_reg[0x26] == 0 && (!TFU2_PAD || vlo == 0x1400u || vlo == 0x1E00u || (G.zon && G.zupd && vlo != 0x2200u && type <= 4));
+    const int dlook = 0;   /* (was: every 3D draw noted for the report, to learn which are characters: done) */
+    float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f, bvx = 0, bvy = 0, bvz = 0, bsx = 0, bsy = 0;
+    int bn = 0;
+    /* TFU2's HUD: the chrome pieces around the Force and health bars. Now and then the game draws one shrunk - to a point
+       (a bar's end cap, native_bar_broken2: "box 206 62 206 62") or to no height (the strip over the health bar,
+       native_bar_broken1 at 59 s: "box 76 62 206 62") - and the bar under it shows through as a solid block. Such a piece
+       is drawn at its usual size again (as the good captures had it), from where it starts, corners by their texture
+       coordinates. The pieces: known by their pictures' checksums. */
+    int cap_fix = 0;
+    float cap_x = 0, cap_y = 0, cap_w = 0, cap_h = 0, cap_s0 = 0, cap_s1 = 1, cap_t0 = 0, cap_t1 = 1;
+    if (TFU2_PAD && type == 0 && n == 4 && xf_reg[0x26] == 1 && G.tex[0].fmt == 6 && G.tex[0].w <= 64 && G.tex[0].h <= 64) {
+        static const struct { uint32_t sum; float w, h; } hud[] = {
+            {0x92329FE3u, 32, 32}, {0x9F968995u, 130, 16}, {0xFA1FB3A4u, 130, 16}, {0xB989D054u, 32, 16}, {0xF3B3C8C6u, 32, 16},
+            {0x45AD18FCu, 32, 32}, {0x10EF3EFAu, 64, 64}, {0x4177D70Eu, 64, 32}, {0x08592F65u, 82, 82}};
+        const GxTex *t0 = &G.tex[0];
+        const uint8_t *td = t0->raw ? t0->raw : t0->data;
+        const uint32_t tsz = (uint32_t)((t0->w + 3) / 4) * (uint32_t)((t0->h + 3) / 4) * 64u;
+        const uint64_t sum = td ? gx_tc_sum(td, tsz) : 0;
+        int k = -1;
+        for (int j = 0; j < (int)(sizeof hud / sizeof hud[0]); j++) if (sum == hud[j].sum) { k = j; break; }
+        if (k >= 0) {
+            GxVert tv[4];
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, s0 = 1e9f, s1 = -1e9f, u0 = 1e9f, u1 = -1e9f;
+            int ok = 1;
+            for (int i = 0; i < 4 && ok; i++) {
+                gx_decode(p + (size_t)i * vs, &tv[i]);
+                if (!(tv[i].p[3] > 0.05f)) { ok = 0; break; }
+                const float sx = tv[i].p[0] / tv[i].p[3] * G.wd + G.xo - G.offx, sy = tv[i].p[1] / tv[i].p[3] * G.ht + G.yo - G.offy;
+                if (sx < x0) x0 = sx; if (sx > x1) x1 = sx; if (sy < y0) y0 = sy; if (sy > y1) y1 = sy;
+                if (tv[i].t[0][0] < s0) s0 = tv[i].t[0][0]; if (tv[i].t[0][0] > s1) s1 = tv[i].t[0][0];
+                if (tv[i].t[0][1] < u0) u0 = tv[i].t[0][1]; if (tv[i].t[0][1] > u1) u1 = tv[i].t[0][1];
+            }
+            if (ok && s1 - s0 > 1e-4f && u1 - u0 > 1e-4f && (x1 - x0 < hud[k].w * 0.5f || y1 - y0 < hud[k].h * 0.5f)) {
+                cap_fix = 1; cap_x = x0; cap_y = y0; cap_w = hud[k].w; cap_h = hud[k].h; cap_s0 = s0; cap_s1 = s1; cap_t0 = u0; cap_t1 = u1;
+                hud_caps_fixed++;
+            }
+        }
+    }
+    /* 3D triangles for the card: it cuts and turns them away itself (gx_tri_card). Not for what is changed or looked at on
+       the way (the HUD's bar caps, the picture being written for F2, the screen notes), nor with the card switched off
+       (TFU2_CPU_CUT=1: the old way, to compare). */
+    static int card_cut_off = -1;
+    if (card_cut_off < 0) card_cut_off = getenv("TFU2_CPU_CUT") != NULL;
+    const int card_cuts = !card_cut_off && gx_nw && gpu_want && __atomic_load_n(&gpu_have, __ATOMIC_ACQUIRE) && G.persp && type <= 4 && !cap_fix && !scr_look && !bar_all && !dlook;
+    if (card_cuts) {                                      /* room for all of this draw's triangles at once (gx_tri_card) */
+        fr->tri = gx_grow(fr->tri, &fr->ctri, fr->ntri + (int)n, sizeof *fr->tri);
+        fr->job = gx_grow(fr->job, &fr->cj, fr->nj + (int)n, sizeof *fr->job);
+    }
+    /* a big draw with helpers: first every point found (seen already) or given its place (new), then the new ones worked out
+       together (dec_run), then the loop below as before, with every point at hand */
+    static __thread const GxVert **pre; static __thread unsigned pre_cap;
+    int pre_on = 0;
+    const int mv_v0 = fr->nv; int mv_n = 0;               /* (motion: this draw's own points are mv_v0 .. mv_v0 + mv_n) */
+    const uint8_t *const mv_p = p;
+    if (dec_helpers && gx_nw && ct_on && n >= 256 && !cap_fix) {
+        if (pre_cap < n) { free(pre); pre_cap = n + 1024; pre = malloc(pre_cap * sizeof *pre); if (!pre) pre_cap = 0; }
+        if (dec_cap < n) { free(dec_job); dec_cap = n + 1024; dec_job = malloc(dec_cap * sizeof *dec_job); if (!dec_job) dec_cap = 0; }
+        if (pre && dec_job && pre_cap >= n && dec_cap >= n) {
+            unsigned nd = 0;
+            const uint8_t *pp = p;
+            for (unsigned i = 0; i < n; i++, pp += vs) {
+                GxSeen *c = NULL;
+                if (vs <= 16) {
+                    uint64_t k[2];
+                    gx_vkey(pp, vs, (size_t)(n - i) * vs, k);
+                    c = GX_VC_AT(k);
+                    if (c->when == gx_vc_new && c->key[0] == k[0] && c->key[1] == k[1]) { pre[i] = c->v; gx_vc_hits++; continue; }
+                    c->key[0] = k[0]; c->key[1] = k[1]; c->when = gx_vc_new;
+                }
+                GxVert *w = gx_vnew(fr);
+                w->kept = fr->nv;
+                dec_job[nd].src = pp; dec_job[nd].dst = w; nd++;
+                pre[i] = w;
+                if (c) c->v = w;
+            }
+            gx_lt_get();                                  /* (worked out before the helpers read it) */
+            if (nd >= 128) dec_run(nd);
+            else for (unsigned i = 0; i < nd; i++) gx_decode(dec_job[i].src, dec_job[i].dst);
+            pre_on = 1; mv_n = (int)nd;
+        }
+    }
     for (unsigned i = 0; i < n; i++, p += vs) {
+        if (pre_on) { v = pre[i]; goto have; }
         /* neighbouring strips share many points: the same bytes (with nothing else changed in
            between) give the same point */
         GxSeen *c = NULL;
         if (vs <= 16) {
-            uint64_t k[2] = {0, 0};
-            memcpy(k, p, vs);
-            c = &gx_vc[(k[0] * 0x9E3779B97F4A7C15ull ^ k[1] * 0xC2B2AE3D27D4EB4Full) >> 56];
+            uint64_t k[2];
+            gx_vkey(p, vs, (size_t)(n - i) * vs, k);
+            c = GX_VC_AT(k);
             if (c->when == gx_vc_new && c->key[0] == k[0] && c->key[1] == k[1]) { v = c->v; gx_vc_hits++; goto have; }
             c->key[0] = k[0]; c->key[1] = k[1]; c->when = gx_vc_new;
         }
         {
             GxVert *w = gx_vnew(fr);
-            gx_decode(p, w);
+            gx_decode(p, w); mv_n++;
+            if (cap_fix) {                                /* (see above: the shrunk bar cap at its full size) */
+                const float sx = cap_x + cap_w * (w->t[0][0] - cap_s0) / (cap_s1 - cap_s0), sy = cap_y + cap_h * (w->t[0][1] - cap_t0) / (cap_t1 - cap_t0);
+                w->p[0] = (sx - G.xo + G.offx) / G.wd * w->p[3];
+                w->p[1] = (sy - G.yo + G.offy) / G.ht * w->p[3];
+            }
             w->kept = gx_nw ? fr->nv : 0;
             v = w;
             if (c) c->v = w;
         }
     have:
+        if ((skinned || dlook || bar_all) && v->p[3] > 0.05f) {
+            const float iw = 1.0f / v->p[3], sx = v->p[0] * iw * G.wd + G.xo - G.offx, sy = v->p[1] * iw * G.ht + G.yo - G.offy;
+            if (sx < bx0) bx0 = sx; if (sx > bx1) bx1 = sx; if (sy < by0) by0 = sy; if (sy > by1) by1 = sy;
+            bvx += v->p[0]; bvy += v->p[1]; bvz += v->p[3]; bsx += sx; bsy += sy; bn++;
+        }
         if (scr_look) { if (type < 2) scr_vert(v, (i & 3) == 0, (i & 3) == 3); else scr_vert(v, i == 0, i == n - 1); }
+        #define TRI(a_, b_, c_) (card_cuts ? gx_tri_card(a_, b_, c_) : gx_tri(a_, b_, c_))
         switch (type) {
-        case 0: case 1: q[i & 3] = v; if ((i & 3) == 3) { gx_tri(q[0], q[1], q[2]); gx_tri(q[0], q[2], q[3]); } break;
-        case 2: q[i % 3] = v; if (i % 3 == 2) gx_tri(q[0], q[1], q[2]); break;
+        case 0: case 1: q[i & 3] = v; if ((i & 3) == 3) { TRI(q[0], q[1], q[2]); TRI(q[0], q[2], q[3]); } break;
+        case 2: q[i % 3] = v; if (i % 3 == 2) TRI(q[0], q[1], q[2]); break;
         case 3:                                           /* every second one runs the other way round */
-            if (i >= 2) { if (i & 1) gx_tri(q[1], q[0], v); else gx_tri(q[0], q[1], v); q[0] = q[1]; q[1] = v; } else q[i] = v;
+            if (i >= 2) { if (i & 1) TRI(q[1], q[0], v); else TRI(q[0], q[1], v); q[0] = q[1]; q[1] = v; } else q[i] = v;
             break;
-        case 4: if (i >= 2) gx_tri(q[0], q[1], v); if (i == 0) q[0] = v; else q[1] = v; break;
+        case 4: if (i >= 2) TRI(q[0], q[1], v); if (i == 0) q[0] = v; else q[1] = v; break;
+        #undef TRI
         case 5: if (i & 1) gx_line(q[0], v); else q[0] = v; break;
         case 6: if (i) gx_line(q[0], v); q[0] = v; break;
         default: gx_point(v); break;
+        }
+    }
+    if (gx_moving && gx_nw && G.persp && type <= 4 && mv_n > 0 && fr->nv - mv_v0 == mv_n) {   /* (points added by cutting a triangle: not in this order) */
+        fr->mv = gx_grow(fr->mv, &fr->cmv, fr->nmv + 1, sizeof *fr->mv);
+        GxMove *m = &fr->mv[fr->nmv++];
+        m->key = gx_move_key(mv_p, n, vs, type); m->v0 = mv_v0; m->n = mv_n; m->pts = (uint16_t)(n > 65535 ? 65535 : n); m->type = (uint8_t)type;
+        m->vp[0] = G.wd; m->vp[1] = G.ht; m->vp[2] = G.xo - G.offx; m->vp[3] = G.yo - G.offy;
+        m->vcd = cp_reg[0x50]; m->tex = (uint32_t)G.tex[0].id;
+    }
+    if (skinned && bn > 8 && bx0 > -200 && by0 > -200 && bx1 < EFB_W + 200 && by1 < EFB_H + 200 && bx1 - bx0 < 400 && by1 - by0 < 400 &&
+        bx1 > 0 && by1 > 0 && bx0 < EFB_W && by0 < EFB_H) blob_add(bx0, by0, bx1, by1, bvx / (float)bn, bvy / (float)bn, bvz / (float)bn, bn, bsx / (float)bn, bsy / (float)bn);
+    if (dlook && bn > 8 && bx1 > 0 && by1 > 0 && bx0 < EFB_W && by0 < EFB_H && dl_cur_n < 160) {
+        DrawLook *d = &dl_cur[dl_cur_n++];
+        d->vcd0 = cp_reg[0x50]; d->vcd1 = cp_reg[0x60]; d->mtx = xf_reg[0x18]; d->n = (int)n;
+        d->box[0] = (short)bx0; d->box[1] = (short)by0; d->box[2] = (short)bx1; d->box[3] = (short)by1; d->w = bvz / (float)bn;
+        d->tex = (uint32_t)G.tex[0].id;
+    }
+    if (bar_all && bar_f) {
+        bar_draw_line(bar_f, bar_n++, type, n, bx0, by0, bx1, by1);
+        if (xf_reg[0x26] == 1 && by1 <= 130 && bx1 <= 330 && G.tex[0].fmt == 6) {   /* a flat piece in the HUD's corner: its texture's content */
+            const GxTex *t0 = &G.tex[0];
+            const uint8_t *td = t0->raw ? t0->raw : t0->data;
+            const uint32_t tsz = (uint32_t)((t0->w + 3) / 4) * (uint32_t)((t0->h + 3) / 4) * 64u;
+            if (td && tsz <= 262144) {
+                unsigned clear = 0, solid = 0;
+                for (uint32_t o = 0; o < tsz; o += 64) for (int i = 0; i < 16; i++) { const uint8_t al = td[o + 2 * i]; clear += al == 0; solid += al == 255; }
+                fprintf(bar_f, "        texture: checksum %016llX, %u texels: %u clear, %u solid; first 32 bytes:", (unsigned long long)gx_tc_sum(td, tsz),
+                        tsz / 4, clear, solid);
+                for (int i = 0; i < 32; i++) fprintf(bar_f, " %02X", td[i]);
+                fprintf(bar_f, "\n");
+            }
         }
     }
     if (gx_nw) return;                                    /* the helper threads draw it later */
@@ -5542,7 +9973,7 @@ static void gx_draw(uint8_t op, const uint8_t *p, unsigned n)
 /* The game copies the picture: to the screen (shown in the window), or into a texture. */
 static void gx_copy(uint32_t val)
 {
-    if ((val >> 14) & 1) { gx_mix_frame(); if (chip_on) scr_picture(); else if (scr_on && !gx_drop) scr_pics++; }
+    if ((val >> 14) & 1) { bar_frame(); blob_frame(); gx_mix_frame(); if (chip_on) scr_picture(); else if (scr_on && !gx_drop) scr_pics++; }
     int *const ph = chip_on ? &chip_phase : &g_phase;
     uint32_t r0 = bp_reg[0x49], r1 = bp_reg[0x4A];
     int x0 = (int)(r0 & 0x3FF), y0 = (int)((r0 >> 10) & 0x3FF), w = (int)(r1 & 0x3FF) + 1, h = (int)((r1 >> 10) & 0x3FF) + 1;
@@ -5566,7 +9997,7 @@ static void gx_copy(uint32_t val)
         for (int y = 0; y < h; y++) memcpy(&gx_shown[(size_t)y * (size_t)w], &efb_c[(size_t)(y0 + y) * EFB_W + (size_t)x0], (size_t)w * 4);
         gx_shown_w = w; gx_shown_h = h;
         gx_make_sig();
-        gx_presents++;
+        gx_presents++; stats_note_picture();
         if (gx_show) gx_window_show();
         if (gx_presents % 600 == 1) gx_save_screen();
     } else {                                              /* into a texture in memory */
@@ -5683,6 +10114,20 @@ static size_t gx_cmd(const uint8_t *p, size_t n, int in_dl)
     return 1;
 }
 
+/* For the search for a fault (NATIVE_GX_CHECK=1): the first 8 MB of commands as the game sent them and as
+   the chip read them, and the first bytes that made no sense. The two must be the same. */
+#define GXK_N (8u << 20)
+static uint8_t *gxk_cpu, *gxk_chip;
+static size_t gxk_cpu_n, gxk_chip_n;
+static struct { int cmd; size_t at, pos, len; uint32_t rptr; double t; uint8_t b[96]; } gxk_bad[4];
+static int gxk_bad_n;
+static int gxk_late, gxk_nofix;                          /* NATIVE_GX_CHECK=2: the chip is late at the start; 3: and nothing is done about it */
+static void gxk_put(uint8_t *to, size_t *n, const uint8_t *b, size_t k)
+{
+    if (!to || *n + k > GXK_N) return;
+    memcpy(to + *n, b, k);
+    *n += k;
+}
 static void gx_dlist(uint32_t addr, uint32_t size)
 {
     uint32_t a = addr | 0x80000000u, ph = a & 0x3FFFFFFFu;
@@ -5707,8 +10152,22 @@ static void gx_feed(const uint8_t *b, size_t k)
     }
     memcpy(gx_buf + gx_len, b, k);
     gx_len += k;
+    gxk_put(gxk_chip, &gxk_chip_n, b, k);
     size_t pos = 0, c;
-    while (pos < gx_len && (c = gx_cmd(gx_buf + pos, gx_len - pos, 0)) != 0) pos += c;
+    const unsigned long long unk = gx_unknown;
+    size_t last = 0;
+    while (pos < gx_len && (c = gx_cmd(gx_buf + pos, gx_len - pos, 0)) != 0) {
+        if (gx_unknown != unk && gxk_chip && gxk_bad_n < 4) {   /* note it, with the command before it */
+            gxk_bad[gxk_bad_n].cmd = gx_buf[pos]; gxk_bad[gxk_bad_n].at = gxk_chip_n; gxk_bad[gxk_bad_n].pos = pos; gxk_bad[gxk_bad_n].len = gx_len;
+            gxk_bad[gxk_bad_n].t = (double)host_us() / 1e6;
+            const size_t left = gx_len - last;
+            memcpy(gxk_bad[gxk_bad_n].b, gx_buf + last, left < 96 ? left : 96);
+            gxk_bad_n++;
+            while (pos < gx_len && (c = gx_cmd(gx_buf + pos, gx_len - pos, 0)) != 0) pos += c;
+            break;
+        }
+        last = pos; pos += c;
+    }
     if (pos) { memmove(gx_buf, gx_buf + pos, gx_len - pos); gx_len -= pos; }
     *ph = was;
 }
@@ -5720,8 +10179,11 @@ static void gx_feed(const uint8_t *b, size_t k)
    Games watch how far it has read: a "breakpoint" interrupt says it reached
    a point, watermark interrupts say the ring is nearly full or nearly empty. */
 static uint32_t pi_fifo_base, pi_fifo_end, pi_fifo_wptr;
-static uint8_t wgp[32 + 8];                              /* (+8: a write may reach past the 32) */
-static unsigned wgp_n;
+uint8_t rt_wgp[32 + 8];                                   /* (+8: a write may reach past the 32) */
+unsigned rt_wgp_n;
+int rt_pipe_on;                                           /* the pipe has a ring (pi_fifo_end > pi_fifo_base): MEM_WRITE fills it itself */
+#define wgp rt_wgp
+#define wgp_n rt_wgp_n
 static uint16_t cp_ctrl;
 static uint32_t cp_base, cp_end, cp_himark, cp_lomark, cp_dist, cp_wptr, cp_rptr, cp_bp;
 static int cp_bp_hit;
@@ -5794,12 +10256,18 @@ static int chip_step(void)                                /* the chip's thread: 
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *h, unsigned long ms);
 __declspec(dllimport) int __stdcall SetThreadPriority(void *t, int p);
 __declspec(dllimport) void *__stdcall GetCurrentThread(void);
+static void *frz_chip; static uint64_t frz_chip_hi;      /* the graphics chip's thread, for the freeze finder (it draws and shows the pictures) */
+__declspec(dllimport) void *__stdcall OpenThread(unsigned long what, int inherit, unsigned long id);
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
 static unsigned long __stdcall chip_thread(void *arg)
 {
-    thr_name = "the graphics chip";
+    thr_name = "the graphics chip"; thr_sign_in(THR_CHIP);
+    { uint64_t hi; __asm__ volatile("movq %%gs:8, %0" : "=r"(hi)); frz_chip_hi = hi; frz_chip = OpenThread(0x4A, 0, GetCurrentThreadId()); }
     (void)arg;
     SetThreadPriority(GetCurrentThread(), 1);             /* before the drawing helpers: they wait for its work */
+    ct_on = 1;                                            /* (gx_draw: the big draws' points shared with helpers) */
     for (;;) {
+        if (gxk_late && cp_blocks < 200 && cp_ready()) Sleep(60);   /* test: the chip wakes up late at the start */
         __atomic_store_n(&chip_busy, 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&chip_hold, __ATOMIC_SEQ_CST)) {
             __atomic_store_n(&chip_busy, 0, __ATOMIC_SEQ_CST);
@@ -5824,6 +10292,7 @@ static void chip_init(void)
     if (!gx_nw || !(chip_bell = CreateEventA(NULL, 0, 0, NULL))) return;   /* only together with the drawing helpers */
     chip_on = 1;
     if (!CreateThread(NULL, 0, chip_thread, NULL, 0, NULL)) chip_on = 0;
+    if (chip_on) dec_init();
 }
 
 /* The graphics chip reads what is waiting, 32 bytes at a time (without a thread of its own). */
@@ -5855,6 +10324,7 @@ static void pipe_block(void)                              /* 32 bytes are full: 
 {
     uint32_t w = pi_fifo_wptr & 0x1FFFFFE0u;
     if (gx_mem_ok(w)) memcpy(mem_ptr(w | 0x80000000u), wgp, 32);
+    if (cp_ctrl & 0x10) gxk_put(gxk_cpu, &gxk_cpu_n, wgp, 32);
     wgp_n -= 32;
     memcpy(wgp, wgp + 32, 8);
     /* Back to the start only exactly AT the end, like the chip. Games also point the pipe at a
@@ -5882,6 +10352,13 @@ static inline void pipe_put(uint32_t v, int bits)
     if (!pipe_reg) pipe_reg = hw_reg(0xCC008000u);
     pipe_reg->writes++;
     if (wgp_n >= 32) pipe_block();
+}
+void rt_pipe_full(void)                                   /* MEM_WRITE filled the pipe's 32 bytes */
+{
+    gx_fifo_bytes += 32;
+    if (!pipe_reg) pipe_reg = hw_reg(0xCC008000u);
+    pipe_reg->writes += 8;                                /* (counted by blocks now: about) */
+    pipe_block();
 }
 static void gx_push(uint32_t v, int bits)
 {
@@ -6070,6 +10547,23 @@ static void ios_note(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(b, sizeof b, fmt, ap);
     va_end(ap);
+    /* every save-file step, in order, into native_saves.txt (kept across runs: a save made in one run and
+       missing in the next shows up there in full; the list below only keeps the first of each kind) */
+    if ((strstr(b, "save files:") || strstr(b, "/title/") || (strstr(b, "/tmp/") && !strstr(b, "not found")))
+        && !strstr(b, "SYSCONF") && g_report_path[0]) {
+        char sp[1100], *cut;
+        snprintf(sp, sizeof sp, "%s", g_report_path);
+        if ((cut = strrchr(sp, '/')) != NULL || (cut = strrchr(sp, '\\')) != NULL) snprintf(cut + 1, sizeof sp - (size_t)(cut + 1 - sp), "native_saves.txt");
+        else snprintf(sp, sizeof sp, "native_saves.txt");
+        static int run_told;
+        FILE *f = fopen(sp, "a");
+        if (f && !run_told && fseek(f, 0, SEEK_END) == 0 && ftell(f) > 256 * 1024) { fclose(f); f = fopen(sp, "w"); }   /* never bigger than a few hundred KB */
+        if (f) {
+            if (!run_told++) { time_t t = time(NULL); fprintf(f, "\n=== run started %s", ctime(&t)); }
+            fprintf(f, "%8.2f s  %s\n", (double)(time(NULL) - g_started), b);
+            fclose(f);
+        }
+    }
     for (unsigned i = 0; i < ios_log_n; i++)
         if (!strcmp(ios_log[i].what, b)) { ios_log[i].count++; return; }
     if (ios_log_n < IOS_KINDS) { snprintf(ios_log[ios_log_n].what, 100, "%s", b); ios_log[ios_log_n++].count = 1; }
@@ -7010,6 +11504,25 @@ static void txt_fix(uint8_t *m, size_t n)
         }
 }
 /* Copy len bytes from disc position off to the game's memory at dst. */
+/* The disc's files stay open between reads (opening a file each time costs Windows time, more with a virus scanner
+   looking at every open): the last 16 used. Only the game's thread reads through here. */
+static struct { int i; FILE *f; uint64_t used; } disc_open[16];
+static uint64_t disc_use;
+static FILE *disc_file(int i)
+{
+    int old = 0;
+    for (int k = 0; k < 16; k++) {
+        if (disc_open[k].f && disc_open[k].i == i) { disc_open[k].used = ++disc_use; return disc_open[k].f; }
+        if (!disc_open[k].f || disc_open[k].used < disc_open[old].used) old = k;
+        if (!disc_open[k].f) { old = k; break; }
+    }
+    FILE *f = fopen(disc[i].path, "rb");
+    if (!f) return NULL;
+    if (disc_open[old].f) fclose(disc_open[old].f);
+    setvbuf(f, NULL, _IONBF, 0);                          /* (reads are big; no second copy) */
+    disc_open[old].f = f; disc_open[old].i = i; disc_open[old].used = ++disc_use;
+    return f;
+}
 static void disc_read(uint32_t dst, uint32_t len, uint64_t off)
 {
     for (uint64_t b = off >> 15; len && b <= (off + len - 1) >> 15 && b < (1u << 18); b++)
@@ -7028,11 +11541,10 @@ static void disc_read(uint32_t dst, uint32_t len, uint64_t off)
         uint64_t from = d->off > off ? d->off : off;
         uint64_t to = d->off + d->size < off + len ? d->off + d->size : off + len;
         un_seen(i, from, to);
-        FILE *f = fopen(d->path, "rb");
+        FILE *f = disc_file(i);
         if (!f) { ios_note("disc file missing: %s", d->path); continue; }
         _fseeki64(f, (long long)(from - d->off), SEEK_SET);
         got += (uint32_t)fread(m + (from - off), 1, (size_t)(to - from), f);
-        fclose(f);
         ins_seen(i, from - d->off, to - d->off, m + (from - off));
     }
     if (got) txt_fix(m, len);
@@ -8513,7 +13025,9 @@ static void gx_toggle_full(void *h)
 static intptr_t __stdcall gx_wndproc(void *h, unsigned m, uintptr_t w, intptr_t l)
 {
     if (m == 0x0010) { gx_closed = 1; return 0; }        /* WM_CLOSE: stop at the next safe moment */
-    if (m == 0x0100 && w == 0x70) { if (!(l >> 30 & 1)) hint_mode = (hint_mode + 1) % 3; return 0; }   /* F1 */
+    if (m == 0x0100 && w == 0x70) { if (!(l >> 30 & 1) && hint_off != 1) hint_mode = (hint_mode + 1) % 3; return 0; }   /* F1 (not when hidden in the launcher) */
+    if (m == 0x0100 && w == 0x72) { if (!(l >> 30 & 1)) stats_key(); return 0; }
+    if (m == 0x0100 && w == 0x71) { if (!(l >> 30 & 1)) bar_key(); return 0; }
     if (m == 0x0100 && w == 0x75) { if (!(l >> 30 & 1)) ins_key(); return 0; }   /* F6 */
     if (m == 0x0100 && w == 0x76) { if (!(l >> 30 & 1)) { shape_mode = (shape_mode + 1) % 3; gx_dirty = 1; } return 0; }   /* F7 */
     if (m == 0x0100 && w == 0x78) { if (!(l >> 30 & 1)) pic_nice = !pic_nice; return 0; }   /* F9 */
@@ -8556,6 +13070,10 @@ static void gx_window_open(void)
     int hh = metric ? metric(1) * 4 / 5 : 720;            /* four fifths of the screen's height */
     if (hh < 480) hh = 480;
     if (hh > 1600) hh = 1600;
+    if (res_h) {                                          /* Render Resolution: the window at that size, if the screen has room */
+        const int room = metric ? metric(1) * 9 / 10 : 0;
+        hh = room && res_h > room ? room : res_h;
+    }
     RtRect r = {0, 0, hh * 4 / 3, hh};
     shape_cw = hh * 4 / 3; shape_ch = hh;
     w_AdjustWindowRect(&r, 0x00CF0000u, 0);              /* a normal window */
@@ -8710,7 +13228,7 @@ static void pic_enlarge(const uint32_t *in, int w, int h, uint32_t *to, int dw, 
     }
 }
 /* The picture's own thread: takes the newest finished picture (three places, so nobody waits for anybody). */
-static struct { uint32_t px[EFB_W * EFB_H]; int w, h; uint32_t *big; int bw, bh; size_t room; } pic_buf[3];   /* big: already in the window's size (from the card) */
+static struct { uint32_t px[EFB_W * EFB_H]; int w, h; uint32_t *big, *at; int bw, bh; size_t room; } pic_buf[3];   /* big: already in the window's size (from the card) */
 static int pic_in, pic_out = 1, pic_ready = 2, pic_state;   /* pic_ready: +4 = not shown yet; pic_state: 1 = the thread runs */
 static void *pic_bell;
 static void pic_show(const uint32_t *px, int w, int h, int ready);
@@ -8724,8 +13242,10 @@ static uint32_t *pic_big(int *w, int *h)                  /* called by the helpe
     if (n > pic_buf[i].room) { free(pic_buf[i].big); pic_buf[i].big = malloc(n); pic_buf[i].room = pic_buf[i].big ? n : 0; }
     if (!pic_buf[i].big) return NULL;
     *w = pic_buf[i].bw = bw; *h = pic_buf[i].bh = bh;
-    return pic_buf[i].big;
+    return pic_buf[i].at = pic_buf[i].big;
 }
+static void pic_from(uint32_t *px) { pic_buf[pic_in].at = px; }
+static int pic_place(void) { return pic_state < 0 ? -1 : pic_in; }
 static unsigned long __stdcall pic_thread(void *arg)
 {
     (void)arg;
@@ -8735,7 +13255,7 @@ static unsigned long __stdcall pic_thread(void *arg)
         while (__atomic_load_n(&pic_ready, __ATOMIC_ACQUIRE) & 4) {
             pic_out = __atomic_exchange_n(&pic_ready, pic_out, __ATOMIC_ACQ_REL) & 3;
             uint64_t t = host_us();
-            if (pic_buf[pic_out].bw) pic_show(pic_buf[pic_out].big, pic_buf[pic_out].bw, pic_buf[pic_out].bh, 1);
+            if (pic_buf[pic_out].bw) pic_show(pic_buf[pic_out].at, pic_buf[pic_out].bw, pic_buf[pic_out].bh, 1);
             else pic_show(pic_buf[pic_out].px, pic_buf[pic_out].w, pic_buf[pic_out].h, 0);
             pic_buf[pic_out].bw = 0;
             pic_us += host_us() - t; pic_n++;
@@ -8801,8 +13321,18 @@ static void hint_say(int which, int press)                /* from the game's thr
         if (t + 5000000u > hint_until) hint_until = t + 5000000u;
     }
 }
+static int help_hidden(void)                              /* native_help.txt (next to the report): "hide" = no help bar */
+{
+    char path[1100], w[16] = {0};
+    cfg_path(path, sizeof path, "native_help.txt");
+    FILE *f = fopen(path, "r");
+    if (f) { if (!fgets(w, sizeof w, f)) w[0] = 0; fclose(f); }
+    return !strncmp(w, "hide", 4);
+}
 static int hint_alpha(uint64_t t)                         /* 0..256: how clearly it shows right now */
 {
+    if (hint_off < 0) hint_off = help_hidden();           /* the launcher's "Help bar in the game: Hide" (native_help.txt) */
+    if (hint_off) return 0;                               /* hidden there: never shows, and F1 can't bring it back */
     if (hint_mode == 2 && hint_now != HINT_CLICK && hint_now < HINT_F6_OFF) return 0;
     if (!hint_now) return 0;
     if (hint_mode == 1) return 256;
@@ -8944,6 +13474,303 @@ static void hint_draw(uint32_t *px, int w, int h)         /* into the finished p
         }
     }
 }
+/* F3: the frame rate, the CPU's and the graphics card's use, in the picture's top left corner. The launcher's Debug tab
+   says which of the three (native_overlay.txt: fps= / cpu= / gpu= show or hide; all three if it is missing). With all
+   three hidden there, F3 does nothing. A thread measures once a second; the window's thread only draws the text. */
+static volatile int stats_shown;
+static int stats_want = -1;                               /* 1 the frame rate, 2 the CPU, 4 the GPU */
+static volatile int stats_fps10 = -1, stats_cpu = -1, stats_cpu_game = -1, stats_gpu = -1, stats_gpu_game = -1;
+static volatile int stats_ft100 = -1, stats_ft_worst100 = -1;   /* the time between pictures, ms x 100: on average, the longest */
+static volatile int stats_core = -1, stats_cores = 0;     /* the busiest CPU core's use, %, and how many cores */
+static volatile unsigned char stats_core_pct[256];       /* each core's use, %, in Windows' order (group, then number) */
+static volatile int stats_thr_pct[THR_MAX];              /* each signed-in thread's use over the last second: % of one core (-1: none yet) */
+static volatile int stats_ram_mb = -1, stats_sys_mb = -1, stats_sys_all_mb = -1;   /* the game's memory, the PC's in use and in all */
+static volatile int stats_vram_mb = -1, stats_vram_game_mb = -1;   /* graphics memory in use: all, the game's */
+static uint64_t stats_ft_last, stats_ft_max;              /* (gx_note_picture) */
+static void stats_note_picture(void)                      /* every picture shown: the longest gap since the last reading */
+{
+    const uint64_t t = host_us();
+    if (stats_ft_last && t - stats_ft_last > stats_ft_max) stats_ft_max = t - stats_ft_last;
+    stats_ft_last = t;
+}
+static int stats_which(void)
+{
+    if (stats_want >= 0) return stats_want;
+    char path[1100], line[64];
+    int v = 7;
+    cfg_path(path, sizeof path, "native_overlay.txt");
+    FILE *f = fopen(path, "r");
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            const int bit = !strncmp(line, "fps=", 4) ? 1 : !strncmp(line, "cpu=", 4) ? 2 : !strncmp(line, "gpu=", 4) ? 4 : 0;
+            if (bit && !strncmp(line + 4, "hide", 4)) v &= ~bit;
+        }
+        fclose(f);
+    }
+    return stats_want = v;
+}
+typedef struct { char *name; unsigned long status; double v; } StatsPdhItem;   /* PDH_FMT_COUNTERVALUE_ITEM_A (double) */
+static unsigned long __stdcall stats_thread(void *arg)
+{
+    (void)arg;
+    void *k = LoadLibraryA("kernel32.dll"), *p = LoadLibraryA("pdh.dll");
+    void (__stdcall *sleep_)(unsigned long) = (void (__stdcall *)(unsigned long))GetProcAddress(k, "Sleep");
+    int (__stdcall *systimes)(uint64_t *, uint64_t *, uint64_t *) = (int (__stdcall *)(uint64_t *, uint64_t *, uint64_t *))GetProcAddress(k, "GetSystemTimes");
+    int (__stdcall *proctimes)(void *, uint64_t *, uint64_t *, uint64_t *, uint64_t *) =
+        (int (__stdcall *)(void *, uint64_t *, uint64_t *, uint64_t *, uint64_t *))GetProcAddress(k, "GetProcessTimes");
+    void *(__stdcall *me)(void) = (void *(__stdcall *)(void))GetProcAddress(k, "GetCurrentProcess");
+    unsigned long (__stdcall *pid)(void) = (unsigned long (__stdcall *)(void))GetProcAddress(k, "GetCurrentProcessId");
+    long (__stdcall *q_open)(const char *, uintptr_t, void **) = p ? (long (__stdcall *)(const char *, uintptr_t, void **))GetProcAddress(p, "PdhOpenQueryA") : NULL;
+    long (__stdcall *q_add)(void *, const char *, uintptr_t, void **) = p ? (long (__stdcall *)(void *, const char *, uintptr_t, void **))GetProcAddress(p, "PdhAddEnglishCounterA") : NULL;
+    long (__stdcall *q_collect)(void *) = p ? (long (__stdcall *)(void *))GetProcAddress(p, "PdhCollectQueryData") : NULL;
+    long (__stdcall *q_array)(void *, unsigned long, unsigned long *, unsigned long *, void *) =
+        p ? (long (__stdcall *)(void *, unsigned long, unsigned long *, unsigned long *, void *))GetProcAddress(p, "PdhGetFormattedCounterArrayA") : NULL;
+    void *query = NULL, *gpu = NULL, *cores = NULL, *vram = NULL, *vram_proc = NULL;
+    if (q_open && q_add && q_collect && q_array && q_open(NULL, 0, &query) == 0) {
+        if (q_add(query, "\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &gpu) != 0) gpu = NULL;
+        if (q_add(query, "\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &vram) != 0) vram = NULL;
+        if (q_add(query, "\\GPU Process Memory(*)\\Dedicated Usage", 0, &vram_proc) != 0) vram_proc = NULL;
+        q_collect(query);
+    }
+    /* memory: the game's (its working set) and the PC's */
+    typedef struct { unsigned long cb, faults; size_t peak_ws, ws, a, b, c, d, pagefile, peak_pagefile; } StatsPmc;
+    typedef struct { unsigned long len, load; uint64_t total, avail, tp, ap, tv, av, ave; } StatsMem;
+    int (__stdcall *pmc)(void *, StatsPmc *, unsigned long) = (int (__stdcall *)(void *, StatsPmc *, unsigned long))GetProcAddress(k, "K32GetProcessMemoryInfo");
+    int (__stdcall *gmem)(StatsMem *) = (int (__stdcall *)(StatsMem *))GetProcAddress(k, "GlobalMemoryStatusEx");
+    int (__stdcall *thrtimes)(void *, uint64_t *, uint64_t *, uint64_t *, uint64_t *) =
+        (int (__stdcall *)(void *, uint64_t *, uint64_t *, uint64_t *, uint64_t *))GetProcAddress(k, "GetThreadTimes");
+    static uint64_t thr_last[THR_MAX];
+    static char thr_seen[THR_MAX];
+    for (int i = 0; i < THR_MAX; i++) stats_thr_pct[i] = -1;
+    char mine[32];
+    snprintf(mine, sizeof mine, "pid_%lu_", pid ? pid() : 0ul);
+    int ncpu = 1;
+    { char *e = getenv("NUMBER_OF_PROCESSORS"); if (e && atoi(e) > 0) ncpu = atoi(e); }
+    uint64_t idle0 = 0, kern0 = 0, user0 = 0, pk0 = 0, pu0 = 0, t0 = host_us();
+    unsigned long long pics0 = gx_presents;
+    { uint64_t a, b; if (systimes) systimes(&idle0, &kern0, &user0); if (proctimes && me) proctimes(me(), &a, &b, &pk0, &pu0); }
+    StatsPdhItem *items = NULL;
+    unsigned long cap = 0;
+    for (;;) {
+        if (sleep_) sleep_(1000);
+        const uint64_t t = host_us();
+        const unsigned long long pics = gx_presents;
+        if (t > t0) stats_fps10 = (int)((pics - pics0) * 10000000ull / (t - t0));
+        stats_ft100 = pics > pics0 ? (int)((t - t0) / 10ull / (pics - pics0)) : -1;   /* (us / 10: ms x 100) */
+        if (thrtimes && t > t0) {                           /* each thread: its time running (kernel + user, 100 ns) over the time gone by */
+            const int nt = thr_n < THR_MAX ? thr_n : THR_MAX;
+            for (int i = 0; i < nt; i++) {
+                void *h = __atomic_load_n(&thr_h[i], __ATOMIC_ACQUIRE);
+                uint64_t c, e, kt, ut;
+                if (!h || !thrtimes(h, &c, &e, &kt, &ut)) { stats_thr_pct[i] = -1; continue; }
+                const uint64_t run = kt + ut;
+                if (thr_seen[i]) { long long v = (long long)((run - thr_last[i]) * 10ull / (t - t0)); stats_thr_pct[i] = (int)(v > 100 ? 100 : v); }
+                else stats_thr_pct[i] = -1;
+                thr_last[i] = run; thr_seen[i] = 1;
+            }
+        }
+        stats_ft_worst100 = (int)(stats_ft_max / 10ull); stats_ft_max = 0;
+        if (pmc && me) { StatsPmc m; memset(&m, 0, sizeof m); m.cb = sizeof m; if (pmc(me(), &m, sizeof m)) stats_ram_mb = (int)(m.ws >> 20); }
+        if (gmem) { StatsMem m; memset(&m, 0, sizeof m); m.len = sizeof m; if (gmem(&m)) { stats_sys_all_mb = (int)(m.total >> 20); stats_sys_mb = (int)((m.total - m.avail) >> 20); } }
+        uint64_t idle, kern, user, a, b, pk, pu;
+        if (systimes && systimes(&idle, &kern, &user)) {
+            const uint64_t all = (kern - kern0) + (user - user0), busy = all - (idle - idle0);
+            if (all) stats_cpu = (int)(busy * 100 / all);
+            if (proctimes && me && proctimes(me(), &a, &b, &pk, &pu) && all) {
+                stats_cpu_game = (int)(((pk - pk0) + (pu - pu0)) * 100 / all);
+                pk0 = pk; pu0 = pu;
+            }
+            idle0 = idle; kern0 = kern; user0 = user;
+        }
+        if (gpu && q_collect(query) == 0) {
+            unsigned long size = cap, n = 0;
+            long r = q_array(gpu, 0x8200u, &size, &n, items);            /* PDH_FMT_DOUBLE | PDH_FMT_NOCAP100 */
+            if (r == (long)0x800007D2 && size) {                         /* PDH_MORE_DATA: a bigger list */
+                free(items); items = malloc(size); cap = items ? size : 0;
+                size = cap; n = 0;
+                r = items ? q_array(gpu, 0x8200u, &size, &n, items) : -1;
+            }
+            if (r == 0) {
+                double all = 0, ours = 0;
+                for (unsigned long i = 0; i < n; i++) if (items[i].status == 0) {
+                    all += items[i].v;
+                    if (items[i].name && strstr(items[i].name, mine)) ours += items[i].v;
+                }
+                stats_gpu = all > 100 ? 100 : (int)(all + 0.5);
+                stats_gpu_game = ours > 100 ? 100 : (int)(ours + 0.5);
+            }
+        }
+        if (query && (cores || vram || vram_proc) && !gpu) q_collect(query);   /* (collected above with the GPU's) */
+        for (int which = 0; which < 3; which++) {               /* the cores; graphics memory, all and the game's */
+            void *c = which == 0 ? cores : which == 1 ? vram : vram_proc;
+            if (!c) continue;
+            unsigned long size = cap, n = 0;
+            const unsigned long fmt = which ? 0x0400u : 0x8200u;     /* PDH_FMT_LARGE (bytes) / DOUBLE | NOCAP100 */
+            long r = q_array(c, fmt, &size, &n, items);
+            if (r == (long)0x800007D2 && size) {
+                free(items); items = malloc(size); cap = items ? size : 0;
+                size = cap; n = 0;
+                r = items ? q_array(c, fmt, &size, &n, items) : -1;
+            }
+            if (r != 0) continue;
+            if (which == 0) {                                   /* names: "3", or "0,3" with processor groups; "_Total" left out */
+                static int key[256], pct[256];
+                double top = 0; int cnt = 0;
+                for (unsigned long i = 0; i < n && cnt < 256; i++) if (items[i].status == 0 && items[i].name && !strstr(items[i].name, "_Total")) {
+                    const char *nm = items[i].name, *comma = strchr(nm, ',');
+                    const int k = comma ? atoi(nm) * 64 + atoi(comma + 1) : atoi(nm);
+                    const double v = items[i].v < 0 ? 0 : items[i].v > 100 ? 100 : items[i].v;
+                    int j = cnt++;                                /* (in order, by the number) */
+                    while (j > 0 && key[j - 1] > k) { key[j] = key[j - 1]; pct[j] = pct[j - 1]; j--; }
+                    key[j] = k; pct[j] = (int)(v + 0.5);
+                    if (v > top) top = v;
+                }
+                for (int i = 0; i < cnt; i++) stats_core_pct[i] = (unsigned char)pct[i];
+                if (cnt) { stats_core = (int)(top + 0.5); stats_cores = cnt; }
+            } else {
+                long long sum = 0;                              /* (PDH_FMT_LARGE: the value is a 64-bit number in the same place) */
+                for (unsigned long i = 0; i < n; i++) if (items[i].status == 0 && (which == 1 || (items[i].name && strstr(items[i].name, mine)))) {
+                    long long v; memcpy(&v, &items[i].v, 8); sum += v;
+                }
+                if (which == 1) stats_vram_mb = (int)(sum >> 20); else stats_vram_game_mb = (int)(sum >> 20);
+            }
+        }
+        t0 = t; pics0 = pics;
+    }
+    return 0;
+}
+static void stats_key(void)                               /* F3 */
+{
+    static int started;
+    if (!stats_which()) return;
+    stats_shown = !stats_shown;
+    if (stats_shown && !started) { started = 1; CreateThread(NULL, 0, stats_thread, NULL, 0, NULL); }
+}
+static void stats_draw(uint32_t *px, int w, int h)        /* into the finished picture, on the window's thread */
+{
+    static void *(__stdcall *cdc)(void *), *(__stdcall *dib)(void *, const void *, unsigned, void **, void *, unsigned), *(__stdcall *sel)(void *, void *);
+    static void *(__stdcall *font)(int, int, int, int, int, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, const char *);
+    static int (__stdcall *del)(void *), (__stdcall *mode)(void *, int), (__stdcall *text)(void *, int, int, const char *, int), (__stdcall *size)(void *, const char *, int, int *), (__stdcall *flush)(void);
+    static unsigned (__stdcall *colour)(void *, unsigned);
+    static int state;
+    static void *dc, *bmp, *bmp0;
+    static uint32_t *bits;
+    static int bw, bh, for_h;
+    static char was[2200];
+    if (!stats_shown || w < 160 || h < 120) return;
+    if (!state) {
+        void *g = LoadLibraryA("gdi32.dll");
+        state = -1;
+#define S_GET(v, name) (*(void **)&v = GetProcAddress(g, name)) != NULL
+        if (g && S_GET(cdc, "CreateCompatibleDC") && S_GET(dib, "CreateDIBSection") && S_GET(sel, "SelectObject") && S_GET(font, "CreateFontA") &&
+            S_GET(del, "DeleteObject") && S_GET(mode, "SetBkMode") && S_GET(text, "TextOutA") && S_GET(size, "GetTextExtentPoint32A") &&
+            S_GET(flush, "GdiFlush") && S_GET(colour, "SetTextColor") && (dc = cdc(NULL)) != NULL) state = 1;
+#undef S_GET
+    }
+    if (state < 0) return;
+    const int want = stats_which();
+    char lines[13][160], all[2200], part[64];
+    int nl = 0;
+    if (want & 1) {
+        if (stats_fps10 < 0) snprintf(lines[nl++], 160, "FPS  ...");
+        else {
+            snprintf(lines[nl], 160, "FPS  %d.%d", stats_fps10 / 10, stats_fps10 % 10);
+            if (stats_ft100 >= 0) {                       /* the frame time: on average, and the longest this second */
+                snprintf(part, sizeof part, "   %d.%02d ms  (worst %d.%d)", stats_ft100 / 100, stats_ft100 % 100, stats_ft_worst100 / 100, stats_ft_worst100 / 10 % 10);
+                strncat(lines[nl], part, 159 - strlen(lines[nl]));
+            }
+            nl++;
+        }
+    }
+    if (want & 2) {
+        if (stats_cpu < 0) snprintf(lines[nl++], 160, "CPU  ...");
+        else {
+            snprintf(lines[nl++], 160, "CPU  %d%%  (game %d%%)", stats_cpu, stats_cpu_game < 0 ? 0 : stats_cpu_game);
+            /* the game's own threads: each one's use of a core over the last second (100: that thread is all a core can
+               do - the bottleneck). Drawing and unpacking helpers: each group's average, its busiest, and how many. */
+            static const char *const kname[5] = {"game", "chip", "sound", "draw", "unpack"};
+            const int nt = thr_n < THR_MAX ? thr_n : THR_MAX;
+            int any = 0;
+            snprintf(lines[nl], 160, "Threads");
+            for (int k = 0; k < 5; k++) {
+                int v[THR_MAX], m = 0;
+                for (int i2 = 0; i2 < nt; i2++) if (thr_kind[i2] == k && thr_h[i2] && stats_thr_pct[i2] >= 0) v[m++] = stats_thr_pct[i2];
+                if (!m) continue;
+                for (int a2 = 0; a2 < m; a2++) for (int b2 = a2 + 1; b2 < m; b2++) if (v[b2] > v[a2]) { const int t2 = v[a2]; v[a2] = v[b2]; v[b2] = t2; }
+                if (k < THR_DRAW) snprintf(part, sizeof part, "  %s %d", kname[k], v[0]);   /* one each: its own figure */
+                else {                                    /* the helpers: their average, the busiest, how many */
+                    int sum = 0;
+                    for (int i2 = 0; i2 < m; i2++) sum += v[i2];
+                    snprintf(part, sizeof part, "  %s %d (max %d, %d)", kname[k], (sum + m / 2) / m, v[0], m);
+                }
+                strncat(lines[nl], part, 159 - strlen(lines[nl]));
+                any = 1;
+            }
+            if (any) nl++;
+        }
+        if (stats_ram_mb >= 0 || stats_sys_mb >= 0) {     /* memory: the game's, then the PC's in use / in all */
+            snprintf(lines[nl], 160, "RAM  %d.%d GB", stats_ram_mb < 0 ? 0 : stats_ram_mb / 1024, stats_ram_mb < 0 ? 0 : stats_ram_mb % 1024 * 10 / 1024);
+            if (stats_sys_mb >= 0) { snprintf(part, sizeof part, "  (PC %d.%d / %d.%d GB)", stats_sys_mb / 1024, stats_sys_mb % 1024 * 10 / 1024, stats_sys_all_mb / 1024, stats_sys_all_mb % 1024 * 10 / 1024); strncat(lines[nl], part, 159 - strlen(lines[nl])); }
+            nl++;
+        }
+    }
+    if (want & 4) {
+        if (stats_gpu < 0) snprintf(lines[nl++], 160, "GPU  ...");
+        else {
+            snprintf(lines[nl], 160, "GPU  %d%%  (game %d%%)%s", stats_gpu, stats_gpu_game < 0 ? 0 : stats_gpu_game, gpu_vk && gpu_have && gpu_want ? "  Vulkan" : "");
+            nl++;
+        }
+        if (stats_vram_mb >= 0)                           /* graphics memory: all in use, the game's */
+            snprintf(lines[nl++], 160, "VRAM %d.%d GB  (game %d.%d GB)", stats_vram_mb / 1024, stats_vram_mb % 1024 * 10 / 1024,
+                     stats_vram_game_mb < 0 ? 0 : stats_vram_game_mb / 1024, stats_vram_game_mb < 0 ? 0 : stats_vram_game_mb % 1024 * 10 / 1024);
+    }
+    if (!nl) return;
+    all[0] = 0;
+    for (int i = 0; i < nl; i++) { strncat(all, lines[i], sizeof all - 2 - strlen(all)); strncat(all, "|", sizeof all - 1 - strlen(all)); }
+    if (strcmp(all, was) || for_h != h || !bits) {         /* paint the text again: white on black, smoothed */
+        snprintf(was, sizeof was, "%s", all); for_h = h;
+        const int fs = h / 36 < 12 ? 12 : h / 36, pad = fs / 2, lh = fs * 5 / 4;
+        void *f = font(-fs, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 49, "Consolas"), *f0 = sel(dc, f);
+        int wide = 0, sz[2];
+        for (int i = 0; i < nl; i++) { size(dc, lines[i], (int)strlen(lines[i]), sz); if (sz[0] > wide) wide = sz[0]; }
+        if (bmp) { sel(dc, bmp0); del(bmp); bmp = NULL; bits = NULL; }
+        bw = wide + pad * 2; bh = lh * nl + pad * 2;
+        if (bw > w) bw = w;
+        if (bh > h) bh = h;
+        RtBmi bi = {40, bw, -bh, 1, 32, 0, 0, 0, 0, 0, 0};
+        void *b = NULL;
+        bmp = dib(dc, &bi, 0, &b, NULL, 0);
+        if (bmp && b) {
+            bits = b;
+            void *o = sel(dc, bmp);
+            if (!bmp0) bmp0 = o;
+            memset(bits, 0, (size_t)bw * (size_t)bh * 4);
+            mode(dc, 1); colour(dc, 0x00FFFFFFu);
+            for (int i = 0; i < nl; i++) text(dc, pad, pad + i * lh, lines[i], (int)strlen(lines[i]));
+            flush();
+        } else { if (bmp) del(bmp); bmp = NULL; bits = NULL; }
+        sel(dc, f0);
+        del(f);
+        if (!bits) return;
+    }
+    const int x0 = w / 60, y0 = h / 40;
+    for (int y = 0; y < bh && y0 + y < h; y++) {
+        uint32_t *o = px + (size_t)(y0 + y) * (size_t)w + x0;
+        const uint32_t *q = bits + (size_t)y * (size_t)bw;
+        for (int x = 0; x < bw && x0 + x < w; x++) {
+            uint32_t p = o[x];
+            p = ((p & 0xFEFEFEu) >> 1) & 0xFFFFFFu;                       /* the panel: the picture at half brightness */
+            p = ((p & 0xFEFEFEu) >> 1) + ((p & 0xFCFCFCu) >> 2);          /* (3/8 in all) */
+            const uint32_t a = q[x] & 0xFFu;                              /* the text's own smoothing */
+            if (a) {
+                const uint32_t rb = ((p & 0xFF00FFu) * (256u - a) + 0xFF00FFu * a) >> 8 & 0xFF00FFu;
+                const uint32_t g = ((p & 0xFF00u) * (256u - a) + 0xFF00u * a) >> 8 & 0xFF00u;
+                p = rb | g;
+            }
+            o[x] = 0xFF000000u | p;
+        }
+    }
+}
 static int shape_look(void)                               /* once a picture: 1 = show it as 16:9 */
 {
     static unsigned was[3];
@@ -9002,15 +13829,18 @@ static void pic_show(const uint32_t *px, int w, int h, int ready)   /* Windows a
         pic_enlarge(even, w, h, big, dw, dh);
         px = big; w = dw; h = dh;
     }
-    if (!ready && px != big && hint_alpha(host_us())) { memcpy(even, px, (size_t)w * (size_t)h * 4); px = even; }
+    if (!ready && px != big && (hint_alpha(host_us()) || stats_shown)) { memcpy(even, px, (size_t)w * (size_t)h * 4); px = even; }
     hint_draw((uint32_t *)px, w, h);                      /* (never into the game's own picture) */
+    stats_draw((uint32_t *)px, w, h);                     /* F3 */
     RtBmi bi = {40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0};
     w_SetStretchBltMode(dc, 3);
-    w_StretchDIBits(dc, dx, dy, dw, dh, 0, 0, w, h, px, &bi, 0, 0x00CC0020u);
+    const int done = w_StretchDIBits(dc, dx, dy, dw, dh, 0, 0, w, h, px, &bi, 0, 0x00CC0020u);
     w_ReleaseDC(gx_hwnd, dc);
+    (void)done;
 }
 static void gx_put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
-static void gx_save_screen(void)                          /* native_screen.bmp next to the report */
+static void gx_save_screen(void) { gx_save_screen_as("native_screen.bmp"); }
+static void gx_save_screen_as(const char *name)          /* native_screen.bmp next to the report */
 {
     if (!gx_shown_w || !gx_shown_h) return;
     char path[1100];
@@ -9018,7 +13848,7 @@ static void gx_save_screen(void)                          /* native_screen.bmp n
     char *s = strrchr(path, '/'), *s2 = strrchr(path, '\\');
     if (!s || (s2 && s2 > s)) s = s2;
     size_t at = s ? (size_t)(s + 1 - path) : 0;
-    snprintf(path + at, sizeof path - at, "native_screen.bmp");
+    snprintf(path + at, sizeof path - at, "%s", name);
     FILE *f = fopen(path, "wb");
     if (!f) return;
     int w = gx_shown_w, h = gx_shown_h, row = (w * 3 + 3) & ~3;
@@ -9212,7 +14042,25 @@ static unsigned long __stdcall in_thread(void *arg)
 }
 static int in_on(void) { return __atomic_load_n(&in_newest, __ATOMIC_ACQUIRE) >= 0; }
 static void in_take(void) { int n = __atomic_load_n(&in_newest, __ATOMIC_ACQUIRE); if (n >= 0) in_cur = in_snap[n]; }
-static int key(int vk) { return in_on() ? in_cur.key[vk & 255] : key_ask(vk); }
+static int key_raw(int vk) { return in_on() ? in_cur.key[vk & 255] : key_ask(vk); }
+static int kb_duel;                                        /* player 1 in a multiplayer duel (input_read): these keys are the duel layout's */
+static int kb_duel_key(int vk)
+{
+    switch (vk & 255) { case 'Q': case 'E': case 'G': case 'C': case 'X': case 'T': case 'R': case 'F': case 'V': case 'Z':
+                        case 0x10: case 0x11: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0x02: case 0x09: return 1; }
+    return 0;
+}
+static int kb_story;                                       /* player 1 on the keyboard in a story fight (input_read): the keyboard plays as a
+                                                             controller (kb_vpad), and these keys are that controller's */
+static int kb_story_key(int vk)
+{
+    switch (vk & 255) { case 'Q': case 'E': case 'G': case 'C': case 'X': case 'T': case 'R': case 'F': case 'V': case 'Z': case '1': case '2': case '3':
+                        case 0x25: case 0x26: case 0x27: case 0x28: case 'I': case 'J': case 'K': case 'L':
+                        case 0x10: case 0x11: case 0x12: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0x02: case 0x04: case 0x09: return 1; }
+    return 0;
+}
+static int key(int vk) { return (kb_duel && kb_duel_key(vk)) || (kb_story && kb_story_key(vk)) ? 0 : key_raw(vk); }
+
 static int held(int a) { return (bind[a].k1 && key(bind[a].k1)) || (bind[a].k2 && key(bind[a].k2)); }
 static int bound(int vk) { for (int a = 0; a < C_N; a++) if (bind[a].k1 == vk || bind[a].k2 == vk) return 1; return 0; }
 static int alias(int vk) { return !bound(vk) && key(vk); }   /* a second key that always worked, unless you gave it something else */
@@ -9936,8 +14784,8 @@ static void input_help(void)
            "  that isn't translated yet, it closes, the launcher translates and builds it, and starts the game again.\n"
            "  When a newer version is waiting and nobody has pressed anything for 15 minutes, the same happens.\n"
            "  So it is normal that the window closes and comes back. Just leave the launcher open.\n\n"
-           "For testing, everything the game lets you earn is switched on in your save. To get your old save back,\n"
-           "  write off in DATA/native_unlock.txt (the copy is in LightsaberDuelsPC_saves/before_unlock).\n\n");
+           "What is open without earning it: the launcher's Settings, Cheats (native_unlock.txt).\n"
+           "  A copy of your save from before is in LightsaberDuelsPC_saves/before_unlock.\n\n");
     fflush(stdout);
 }
 /* Your own presses, for the report: which button, and how much new game code ran afterwards
@@ -10145,7 +14993,7 @@ static uint16_t input_read(void)
         if (slot != pad_slot) { if (pad_slot >= 0) in_rumble[pad_slot] = 0; pad_slot = slot; pad_rumble_was = -1; }   /* (never leave the old one shaking) */
         if (slot >= 0) {
             int want = wm_rumble && wm_state == 2;                            /* the game shakes the remote: shake the controller */
-            if (p_XInputSetState && want != pad_rumble_was) {
+            if (slot >= 0 && p_XInputSetState && want != pad_rumble_was) {
                 uint16_t v[2] = {(uint16_t)(want ? 42000 : 0), (uint16_t)(want ? 30000 : 0)};
                 if (in_on()) in_rumble[slot] = want;                         /* its thread does it */
                 else p_XInputSetState((unsigned)slot, v);
@@ -11360,15 +16208,28 @@ static void sysconf_make(const char *path)
     sysconf_patched = 2;
 }
 
-/* ---- Everything unlocked, for play tests.
+/* ---- Unlocking without earning it (the launcher's Cheats page).
    The game keeps what the player has earned in its saves (Data0-Data2, 1120 bytes): length, version and a CRC-32 of
    the whole file (its own field counted as 0), the options, and from 0x28C a table of 130 pairs of bytes: "have it"
-   and a second one that is left alone. Before the game opens a save, every "have it" is switched on. The untouched
-   save goes to LightsaberDuelsPC_saves/before_unlock first. "off" in native_unlock.txt brings that one back. */
+   and a second one that is left alone. The game's own list (at 8048BF18) says what each one is; 107 to 129 aren't used.
+   Before the game opens a save, "have it" is switched on for the groups chosen in native_unlock.txt.
+   LightsaberDuelsPC_saves/before_unlock keeps the save from before, and what was earned since in a group that was off;
+   DataN.on there says which groups were on last time. A group switched off goes back to what that copy has. */
 #define SAVE_N 1120
 #define SAVE_TAB 0x28C
 #define SAVE_PAIRS 130
-static int unlock_on = -1;                                /* -1: native_unlock.txt not read yet */
+static int unlock_on = -1;                                /* a bit per group; -1: native_unlock.txt not read yet */
+#define UNLOCK_ALL 0x7F
+static const char *const unlock_name[7] = {"characters", "costumes", "arenas", "story", "challenges", "movies", "extras"};
+static int unlock_group(int i)                            /* which group a switch is in (7: none, not used by the game) */
+{
+    if (i < 9) return 3;                                  /* campaign chapters */
+    if (i < 22) return 2;                                 /* arenas to choose freely */
+    if (i < 72) return (i - 22) % 5 ? 1 : 0;              /* ten characters, each with four more costumes */
+    if (i < 92) return 4;                                 /* trials, challenges */
+    if (i < 97 || i == 106) return 6;                     /* concept art, credits, the display off */
+    return i < 106 ? 5 : 7;
+}
 static char unlock_log[3][120];
 static uint32_t save_crc(const uint8_t *d)
 {
@@ -11410,15 +16271,36 @@ static int save_write(const char *path, const uint8_t *d) /* a new file first: a
 }
 static void unlock_read_switch(void)
 {
-    char path[1200], word[16] = "";
+    char path[1200], line[200];
     snprintf(path, sizeof path, "%s/../native_unlock.txt", nand_root);
+    unlock_on = UNLOCK_ALL;                               /* no file, or "on" alone: everything */
     FILE *f = fopen(path, "r");
-    if (f) { if (fscanf(f, "%15s", word) != 1) word[0] = 0; fclose(f); }
-    else if ((f = fopen(path, "w"))) {
-        fputs("on\n\nThe first word switches it: on = everything is unlocked for testing, off = your save from before comes back.\n", f);
-        fclose(f);
+    if (!f) {
+        if ((f = fopen(path, "w"))) {
+            fputs("on\n\n", f);
+            for (int g = 0; g < 7; g++) fprintf(f, "%s=on\n", unlock_name[g]);
+            fputs("\nThis file belongs to Lightsaber Duels PC (the launcher's Settings, Cheats): on = open without earning it.\n"
+                  "The first word: off = none of them, whatever the lines say.\n", f);
+            fclose(f);
+        }
+        return;
     }
-    unlock_on = !(word[0] == 'o' && word[1] == 'f') && !(word[0] == 'O' && (word[1] == 'f' || word[1] == 'F'));
+    for (int n = 0; fgets(line, sizeof line, f); n++) {
+        if (!n && (line[0] | 32) == 'o' && (line[1] | 32) == 'f') { unlock_on = 0; break; }
+        for (int g = 0; g < 7; g++) {
+            const size_t l = strlen(unlock_name[g]);
+            if (!strncmp(line, unlock_name[g], l) && line[l] == '=') unlock_on = !strncmp(line + l + 1, "on", 2) ? unlock_on | 1 << g : unlock_on & ~(1 << g);
+        }
+    }
+    fclose(f);
+}
+static void save_sum(uint8_t *d) { const uint32_t c = save_crc(d); for (int i = 0; i < 4; i++) d[8 + i] = (uint8_t)(c >> (24 - 8 * i)); }
+static int unlock_mark(const char *path, int groups)      /* DataN.on */
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+    int ok = fprintf(f, "%d\n", groups) > 0;
+    return (fclose(f) == 0) & ok;
 }
 static void unlock_save(const char *wii, const char *pc)  /* before the game opens this file */
 {
@@ -11426,30 +16308,40 @@ static void unlock_save(const char *wii, const char *pc)  /* before the game ope
     if (strncmp(wii, "/title/00010000/", 16) || !nm || strncmp(nm, "/Data", 5) || nm[5] < '0' || nm[5] > '2' || nm[6]) return;
     for (int i = 0; i < 32; i++) if (nand_fp[i] && !strcmp(ios_dev[i], wii)) return;   /* the game is busy with it */
     if (unlock_on < 0) unlock_read_switch();
-    static uint8_t d[SAVE_N], b[SAVE_N];
-    char keep[1300];
+    static uint8_t d[SAVE_N], b[SAVE_N], o[SAVE_N];
+    char keep[1300], mark[1300], dir[1200];
     char *note = unlock_log[nm[5] - '0'];
-    snprintf(keep, sizeof keep, "%s/before_unlock/Data%c", nand_root, nm[5]);
+    snprintf(dir, sizeof dir, "%s/before_unlock", nand_root);
+    snprintf(keep, sizeof keep, "%s/Data%c", dir, nm[5]);
+    snprintf(mark, sizeof mark, "%s/Data%c.on", dir, nm[5]);
     if (!save_read(pc, d)) return;
     if (!save_good(d)) { snprintf(note, 120, "Data%c: not the kind of save I know, left alone", nm[5]); return; }
-    if (!unlock_on) {
-        if (save_read(keep, b) && save_good(b) && save_write(pc, b)) {
-            remove(keep);
-            snprintf(note, 120, "Data%c: your save from before is back", nm[5]);
-        }
-        return;
+    const int now = unlock_on, kept = save_read(keep, b) && save_good(b);
+    if (!kept && !now) return;                            /* nothing was ever switched on */
+    int was = 0;
+    if (kept) {                                           /* which groups were on when this save was last opened */
+        FILE *f = fopen(mark, "r");
+        if (!f || fscanf(f, "%d", &was) != 1) was = 0xFF; /* (a copy from before there were groups: everything was) */
+        if (f) fclose(f);
+    } else memcpy(b, d, SAVE_N);
+    memcpy(o, d, SAVE_N);
+    int more = !kept, on = 0;
+    for (int i = 0; i < SAVE_PAIRS; i++) {
+        const int g = unlock_group(i), at = SAVE_TAB + 2 * i;
+        if (!(was >> g & 1) && d[at] && !b[at]) b[at] = 1, more = 1;   /* earned, while its group was off */
+        d[at] = now >> g & 1 ? 1 : b[at];
+        on += d[at];
     }
-    int had = 0;
-    for (int i = 0; i < SAVE_PAIRS; i++) had += d[SAVE_TAB + 2 * i];
-    if (had == SAVE_PAIRS) { if (!note[0]) snprintf(note, 120, "Data%c: all %d switches are on", nm[5], had); return; }
-    char dir[1200];
-    snprintf(dir, sizeof dir, "%s/before_unlock", nand_root);
-    _mkdir(dir);
-    if (!save_read(keep, b) && !save_write(keep, d)) return;   /* no copy, no change */
-    for (int i = 0; i < SAVE_PAIRS; i++) d[SAVE_TAB + 2 * i] = 1;
-    uint32_t c = save_crc(d);
-    for (int i = 0; i < 4; i++) d[8 + i] = (uint8_t)(c >> (24 - 8 * i));
-    if (save_write(pc, d)) snprintf(note, 120, "Data%c: %d of %d switches were on, now all", nm[5], had, SAVE_PAIRS);
+    save_sum(d);
+    if (now) {
+        _mkdir(dir);
+        if (more) { save_sum(b); if (!save_write(keep, b)) return; }   /* no copy, no change */
+        if (was != now && !unlock_mark(mark, was | now)) return;       /* (stopped half way, nothing given counts as earned) */
+    }
+    if (memcmp(o, d, SAVE_N) && !save_write(pc, d)) return;
+    if (!now) { remove(mark); remove(keep); }
+    else if (was != now) unlock_mark(mark, now);
+    snprintf(note, 120, "Data%c: %d of 107 are open", nm[5], on);
 }
 
 static void nand_init(const char *dir)
@@ -11460,6 +16352,14 @@ static void nand_init(const char *dir)
     snprintf(p, sizeof p, "%s/shared2/sys/SYSCONF", nand_root);
     nand_mkdirs(p);
     sysconf_make(p);
+    /* The game's own save folder. On a Wii the system makes it the first time the disc starts, so the game
+       counts on it being there: it asks how much space it uses before saving, and gives the save up if it's
+       missing. Same name as ES gives the game (es_ioctlv 0x1D): 00010000 and the 4-letter game ID. */
+    uint32_t id = (uint32_t)mem1[0] << 24 | (uint32_t)mem1[1] << 16 | (uint32_t)mem1[2] << 8 | mem1[3];
+    if (id) {
+        snprintf(p, sizeof p, "%s/title/00010000/%08x/data/x", nand_root, id);
+        nand_mkdirs(p);                                   /* (every folder above "x": .../data included) */
+    }
 }
 
 /* Wii path at guest address g -> path on the PC; 0 if the path is unsafe. */
@@ -11622,7 +16522,7 @@ static int32_t fs_ioctlv(uint32_t n, uint32_t nin, uint32_t nio, uint32_t vec)
     }
     if (n == 0xC) {                                       /* space used under a folder */
         uint32_t clusters = 0, inodes = 0;
-        if (!nand_isdir(pc)) return FS_NOT_FOUND;
+        if (!nand_isdir(pc)) { ios_note("save files: space used in %s -> no such folder", wii); return FS_NOT_FOUND; }
         nand_usage(pc, &clusters, &inodes);
         if (nio >= 1) MEM_WRITE32(VEC(nin), clusters);
         if (nio >= 2) MEM_WRITE32(VEC(nin + 1), inodes);
@@ -11866,6 +16766,7 @@ void rt_hw_write(uint32_t addr, uint32_t value, int bits)
     if (is_cp(addr)) cp_write(addr, value, bits);
     if (addr == 0xCC00300Cu) pi_fifo_base = value & 0x1FFFFFE0u;
     if (addr == 0xCC003010u) pi_fifo_end = value & 0x1FFFFFE0u;
+    rt_pipe_on = pi_fifo_end > pi_fifo_base;
     if (addr == 0xCC003014u) { pi_fifo_wptr = value & 0x1FFFFFE0u; wgp_n = 0; }
     r->value = value;
 }
@@ -12235,6 +17136,11 @@ static void show_status(void)
     uint64_t idle_from = idle_start(since);
     g_snap = 1;
     if (snapped) {}
+    else if (idle_watch && tb_now() - idle_from >= idle_limit && still_playing(tb_now(), wm_user_presses, wm_last_user))
+        snapped = 1;                                      /* someone is playing: no snapshot. Writing it (the whole report, on the game's
+                                                             thread) froze the game for half a second every time 20 s went by without
+                                                             new game code, which in normal play is all the time. The report is still
+                                                             written when the game closes. */
     else if (idle_watch && tb_now() - idle_from >= idle_limit && gx_frames > idle_frames + 60 &&
              (wm_stuck_stop = auto_press() && wm_reporting && !wm_user_presses,
               (wm_stuck_stop && wm_auto_worked[0]) ? wm_dead_add_stuck() : (void)0, 1))   /* it ended where nothing worked */
@@ -12322,7 +17228,7 @@ static void aud_hand_out(void)
 }
 static unsigned long __stdcall aud_thread(void *arg)
 {
-    thr_name = "the sound";
+    thr_name = "the sound"; thr_sign_in(THR_SOUND);
     void *bell = CreateEventA(NULL, 0, 0, NULL);
     SetThreadPriority(GetCurrentThread(), 15);            /* it has next to nothing to do, but that at once */
     aud_bell = bell;
@@ -12399,6 +17305,7 @@ static unsigned spd_rows, spd_part[6], spd_slow_n;
 static struct { uint32_t fn; unsigned n; } spd_fn[SPD_FN], spd_slow[SPD_FN];
 __declspec(dllimport) void *__stdcall OpenThread(unsigned long what, int inherit, unsigned long id);
 __declspec(dllimport) unsigned long __stdcall SuspendThread(void *h);
+__declspec(dllimport) int __stdcall SetThreadContext(void *h, const void *c);
 __declspec(dllimport) int __stdcall GetThreadContext(void *h, void *c);
 __declspec(dllimport) void *__stdcall RtlLookupFunctionEntry(uint64_t at, uint64_t *base, void *hist);
 uint32_t rt_nearest_function(const void *at, uintptr_t *off);
@@ -12415,6 +17322,7 @@ static const char *spd_name(uint32_t f, char *o, size_t n)   /* a game function,
     else snprintf(o, n, "(%s)", f == 0x100 ? "Windows" : f >= 4 && f < 4 + 4 * SPD_OWN ? spd_own[f / 4 - 1].name : "runtime");
     return o;
 }
+static uint64_t frz_stack_hi;                             /* the game thread's stack top */
 static uint32_t spd_running(void)                         /* stops the game's thread for a moment and looks where it is; 0: not known */
 {
     static _Alignas(16) uint8_t c[1232 + 16];
@@ -12427,7 +17335,7 @@ static uint32_t spd_running(void)                         /* stops the game's th
     ResumeThread(spd_game);                               /* (nothing between the two may wait for anything) */
     if (!rip) return 0;
     const uint32_t *e = RtlLookupFunctionEntry(rip, &base, NULL);
-    if (base != (uint64_t)(uintptr_t)GetModuleHandleA(NULL)) return 0x100;
+    if (base != (uint64_t)(uintptr_t)GetModuleHandleA(NULL)) return 0x100;   /* in Windows */
     if (!e) return 0x200;
     uint64_t at = base + e[0];
     uint32_t h = (uint32_t)(at >> 4) * 2654435761u >> 20;
@@ -12440,6 +17348,128 @@ static uint32_t spd_running(void)                         /* stops the game's th
     }
     seen[h].at = at; seen[h].fn = fn;
     return fn;
+}
+/* ---- Freezes: where is the game's thread when it stops for a while? ----
+   The clock tick (timers_update) is timed. If one runs over 60 ms, this thread looks at the game's thread
+   every 5 ms: where it is and what called it (return addresses on its stack). Each freeze is written
+   to native_speed.txt with names (from the .pdb), and the most common places go into the report. */
+static volatile uint64_t frz_t0;                          /* when the clock tick now running began (0: none) */
+#define FRZ_DEPTH 10
+typedef struct { uint64_t at[FRZ_DEPTH]; int n; unsigned samples; unsigned ms; int tag; } FrzSig;
+static const char *const frz_tag[] = {"clock tick, game's thread", "no new picture, chip's thread", "no new picture, game's thread"};
+static FrzSig frz_sig[16]; static int frz_nsig;
+static FrzSig frz_now; static unsigned frz_now_ms;         /* the longest freeze of these 10 seconds */
+static int frz_called_from(uint64_t v)                    /* is v a return address (right after a call)? */
+{
+    uint64_t base = 0;
+    if (v < 0x10000 || !RtlLookupFunctionEntry(v, &base, NULL)) return 0;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)v;
+    return p[-5] == 0xE8 || (p[-6] == 0xFF && (p[-5] & 0x38) == 0x10) || (p[-2] == 0xFF && (p[-1] & 0xF8) == 0xD0)
+        || (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10) || (p[-7] == 0xFF && (p[-6] & 0x38) == 0x10);
+}
+static void frz_sample(void *th, uint64_t hi, unsigned ms, int tag)
+{
+    static _Alignas(16) uint8_t c[1232 + 16];
+    static uint8_t stk[24576];
+    uint32_t flags = 0x00100003u;                         /* control + integer registers */
+    uint64_t rip = 0, rsp = 0;
+    size_t got = 0;
+    static int (__stdcall *rpm)(void *, const void *, void *, size_t, size_t *);
+    if (!rpm) { void *k = GetModuleHandleA("kernel32.dll"); *(void **)&rpm = k ? GetProcAddress(k, "ReadProcessMemory") : NULL; if (!rpm) return; }
+    (void)hi;
+    if (!th || SuspendThread(th) == 0xFFFFFFFFu) return;
+    memcpy(c + 0x30, &flags, 4);
+    if (GetThreadContext(th, c)) {
+        memcpy(&rip, c + 0xF8, 8); memcpy(&rsp, c + 0x98, 8);
+        /* its stack, page by page, as far as it can be read: the game's thread runs on fibers (stacks of their own),
+           so where a stack ends isn't known here; a read that fails just stops (a plain copy crashed the game) */
+        for (uint64_t a = rsp; rsp && got < sizeof stk; ) {
+            size_t want = (size_t)(((a | 0xFFFu) + 1) - a), n = 0;
+            if (want > sizeof stk - got) want = sizeof stk - got;
+            if (!rpm(GetCurrentProcess(), (const void *)(uintptr_t)a, stk + got, want, &n) || n != want) break;
+            got += want; a += want;
+        }
+    }
+    ResumeThread(th);                                     /* (nothing between the two may wait for anything) */
+    if (!rip) return;
+    FrzSig s = {{rip}, 1, 1, ms, tag};
+    for (size_t o = 0; o + 8 <= got && s.n < FRZ_DEPTH; o += 8) {
+        uint64_t v; memcpy(&v, stk + o, 8);
+        if (frz_called_from(v)) s.at[s.n++] = v;
+    }
+    int k;                                                /* same place as before (top 4)? */
+    for (k = 0; k < frz_nsig; k++) if (frz_sig[k].tag == tag && !memcmp(frz_sig[k].at, s.at, sizeof(uint64_t) * (size_t)(s.n < 4 ? s.n : 4))) break;
+    if (k < frz_nsig) { frz_sig[k].samples++; if (ms > frz_sig[k].ms) frz_sig[k].ms = ms; }
+    else if (frz_nsig < 16) frz_sig[frz_nsig++] = s;
+    if (ms >= frz_now_ms) { frz_now = s; frz_now_ms = ms; }
+}
+static void frz_check(void)                               /* every 5 ms, on the speed thread */
+{
+    const uint64_t t0 = frz_t0, now = tb_now();
+    if (t0 && now > t0 && now - t0 > 60u * 60750u) frz_sample(spd_game, frz_stack_hi, (unsigned)((now - t0) / 60750u), 0);
+    /* the pictures: none shown for over 100 ms (the game shows 30 a second), and under 3 s (not a pause) */
+    static unsigned long long seen; static uint64_t since;
+    const unsigned long long p = __atomic_load_n(&gx_presents, __ATOMIC_RELAXED);
+    if (p != seen || !since) { seen = p; since = now; return; }
+    if (p > 100 && now - since > 100u * 60750u && now - since < 3u * 60750000u) {
+        const unsigned ms = (unsigned)((now - since) / 60750u);
+        frz_sample(frz_chip, frz_chip_hi, ms, 1);
+        frz_sample(spd_game, frz_stack_hi, ms, 2);
+    }
+}
+static void frz_name(uint64_t a, char *o, size_t n)       /* module!function+offset */
+{
+    static int ready;
+    static void *proc;
+    static int (__stdcall *init)(void *, const char *, int);
+    static unsigned (__stdcall *opts)(unsigned);
+    static int (__stdcall *from)(void *, uint64_t, uint64_t *, void *);
+    static int (__stdcall *modex)(unsigned long, const void *, void **);
+    if (!ready) {
+        ready = -1;
+        void *k = GetModuleHandleA("kernel32.dll"), *dh = LoadLibraryA("dbghelp.dll");
+        *(void **)&modex = k ? GetProcAddress(k, "GetModuleHandleExA") : NULL;
+        if (dh) {
+            *(void **)&init = GetProcAddress(dh, "SymInitialize"); *(void **)&opts = GetProcAddress(dh, "SymSetOptions");
+            *(void **)&from = GetProcAddress(dh, "SymFromAddr");
+            proc = GetCurrentProcess();
+            /* the search path: the game's own folder too (its .pdb lies next to it; not found from another working folder) */
+            char dir[1100] = ""; GetModuleFileNameA(NULL, dir, sizeof dir);
+            { char *b = strrchr(dir, '\\'); if (b) *b = 0; }
+            if (init && opts && from) { opts(0x2 | 0x4); if (init(proc, dir[0] ? dir : NULL, 1)) ready = 1; }   /* undecorated names, deferred loads */
+        }
+    }
+    char mod[260] = "?";
+    void *m = NULL;
+    if (modex && modex(0x4 | 0x2, (const void *)(uintptr_t)a, &m) && m) {   /* from an address, refcount unchanged */
+        char full[260];
+        if (GetModuleFileNameA(m, full, sizeof full)) { const char *b = strrchr(full, '\\'); snprintf(mod, sizeof mod, "%s", b ? b + 1 : full); char *dot = strrchr(mod, '.'); if (dot) *dot = 0; }
+    }
+    if (ready > 0) {
+        static _Alignas(8) uint8_t si[sizeof(uint32_t) * 20 + 2 * 8 + 300];
+        memset(si, 0, sizeof si);
+        *(uint32_t *)si = 88;                             /* SYMBOL_INFO: SizeOfStruct, MaxNameLen at 80 */
+        *(uint32_t *)(si + 80) = 256;
+        uint64_t disp = 0;
+        if (from(proc, a, &disp, si)) { snprintf(o, n, "%s!%s+%llX", mod, (const char *)(si + 84), (unsigned long long)disp); return; }
+    }
+    snprintf(o, n, "%s+%llX", mod, (unsigned long long)(a - (uint64_t)(uintptr_t)m));
+}
+static void frz_text(char *o, size_t n, const FrzSig *s)
+{
+    char nm[400];
+    size_t at = 0;
+    o[0] = 0;
+    for (int i = 0; i < s->n && at + 1 < n; i++) { frz_name(s->at[i], nm, sizeof nm); at += (size_t)snprintf(o + at, n - at, "%s%s", i ? " <- " : "", nm); }
+}
+static void frz_close(FILE *f)                            /* at each 10-second line: the longest freeze in it */
+{
+    if (!f || !frz_now_ms) return;
+    static char t[4400];
+    frz_text(t, sizeof t, &frz_now);
+    fprintf(f, "           freeze (%u ms and more, %s) at: %s\n", frz_now_ms, frz_tag[frz_now.tag], t);
+    fflush(f);
+    frz_now_ms = 0;
 }
 static unsigned spd_chip;                                 /* how often the chip's thread was found working */
 static void spd_sample(void)
@@ -12550,11 +17580,18 @@ static void spd_close(void)                               /* 10 seconds are over
     d.made = secs > 0 ? (unsigned)(d.made * 10 / secs + 0.5) : 0; d.shown = secs > 0 ? (unsigned)(d.shown * 10 / secs + 0.5) : 0;   /* tenths a second */
     spd_row[spd_rows++ % SPD_N] = d;
     spd_write(&d);
+    frz_close(spd_file);
     memset(spd_fn, 0, sizeof spd_fn);
     spd_chip = 0;
     spd_base = n;
 }
-static void spd_watch(void) { spd_game = OpenThread(0x4A, 0, GetCurrentThreadId()); }   /* called on the game's thread */
+static void spd_watch(void)                               /* called on the game's thread */
+{
+    spd_game = OpenThread(0x4A, 0, GetCurrentThreadId());
+    uint64_t hi; __asm__ volatile("movq %%gs:8, %0" : "=r"(hi));   /* its stack's top (TEB StackBase) */
+    frz_stack_hi = hi;
+}
+static char *g_exe_base;                                  /* (set by crash_init) */
 static unsigned long __stdcall spd_thread(void *arg)
 {
     (void)arg;
@@ -12563,6 +17600,7 @@ static unsigned long __stdcall spd_thread(void *arg)
     for (int n = 0;; n++) {
         Sleep(5);
         spd_sample();
+        frz_check();
         if (n % 32 == 0) side_jobs();
         if (n % 64 == 7) pad_look();                      /* (every controller: player 2 too) */
         if ((double)tb_now() / 60750000.0 - spd_base.at >= 10) spd_close();
@@ -12632,6 +17670,7 @@ static void timers_update(void)
 {
     int was = g_phase; g_phase = 4;
     uint64_t now = tb_now();
+    frz_t0 = now;
     static uint64_t before;
     if (before && now - before > 8u * 60750u) { hic_n++; if ((now - before) / 6075u > hic_max) hic_max = (unsigned)((now - before) / 6075u); }
     before = now;
@@ -12642,11 +17681,11 @@ static void timers_update(void)
         if (gx_show) { gx_window_open(); gx_pump(); }
         hic_note(3, tb_now() - w0); g_phase = 4;
     }
-    uint64_t frame = now / (60750000u / 60u);
+    uint64_t frame = now / (60750000u / vi_hz);
     if (frame != vi_frame) {
         vi_frame = frame;
         vi_frames++;
-        if (vi_frames % 30 == 0) show_status();
+        if (vi_frames % (vi_hz / 2) == 0) show_status();
         for (int i = 0; i < 4; i++) if (vi_di[i] & 0x10000000u) vi_di[i] |= 0x80000000u;
         irq_update();
     }
@@ -12678,6 +17717,7 @@ static void timers_update(void)
         }
     }
     hic_note(4, tb_now() - now);
+    frz_t0 = 0;
     g_phase = was;
 }
 
@@ -12722,6 +17762,13 @@ static void deliver(CPUContext *ctx, int exc)
     if (!handler || !c || !rt_has_function(handler)) return;
     if (!g_irqs++) out("  cpu: first interrupt goes to the game's handler %08X\n", handler);
     ctx_store(ctx, c);
+    /* The interrupted thread's floating-point registers are now kept in its state block, and that copy is the one that
+       counts: what the handler does with them afterwards is not that thread's. Left as their owner, they were stored
+       again over it when the handler switched to another thread (a picture finished wakes the drawing thread) - with
+       the handler's values in them. The interrupted thread then went on with wrong numbers in its saved registers
+       (f14-f31 of the functions below it): now and then a point of the saber glow far off (the white wedge), the
+       character or the level flickering. On the Wii the handler runs with the FPU off, so the thread's own stay. */
+    g_fpu_owner = 0;
     MEM_WRITE32(c + OSC_SRR0, vec);
     MEM_WRITE32(c + OSC_SRR1, ctx->msr);
     MEM_WRITE16(c + OSC_STATE, MEM_READ16(c + OSC_STATE) | 2);   /* saved by an interrupt */
@@ -12998,9 +18045,19 @@ static void rt_stop(const char *fmt, ...)
     out("Threads: %d, thread switches: %llu, interrupts: %llu (timer: %llu), video frames: %llu, slots of ended threads reused: %llu\n",
         g_fib_n, g_switches, g_irqs, dec_fires, vi_frames, g_fib_reused);
     out("Timer: came at most %.1f ms late; waits of over 20 s that ran to their very end: %llu\n", (double)dec_late_max / 60750.0, dec_long_n);
-    if (unlock_on >= 0) out("Unlock everything for testing: %s%s%s%s%s%s%s\n", unlock_on ? "on" : "off", unlock_log[0][0] ? "; " : "", unlock_log[0],
+    if (unlock_on >= 0) out("Cheats (native_unlock.txt): %s%s%s%s%s%s%s\n", unlock_on == UNLOCK_ALL ? "all" : unlock_on ? "some" : "none", unlock_log[0][0] ? "; " : "", unlock_log[0],
                             unlock_log[1][0] ? "; " : "", unlock_log[1], unlock_log[2][0] ? "; " : "", unlock_log[2]);
     out("Disc: %llu reads, %llu bytes, %u reads outside the game's files, %llu MB of the disc seen\n", disc_reads, disc_bytes, disc_misses, disc_new_bytes >> 20);
+    if (frz_nsig) {
+        static char t[4400];
+        out("Freezes (a clock tick over 60 ms, or no new picture for over 100 ms): where the thread was (samples, longest):\n");
+        for (int k = 0; k < frz_nsig; k++) { frz_text(t, sizeof t, &frz_sig[k]); out("  %4u x, %5u ms, %s: %s\n", frz_sig[k].samples, frz_sig[k].ms, frz_tag[frz_sig[k].tag], t); }
+    }
+    if (it_runs) {
+        out("New code run by the interpreter (built in as C at the next launch): %u address(es), %llu runs, %llu instructions:", it_n, it_runs, it_instr);
+        for (unsigned i = 0; i < it_n; i++) out(" %08X", it_addr[i]);
+        out("\n");
+    }
     { int files, never = un_write(&files); if (files) out("Cut content: %d of the %d files were never read in any run so far (list: native_unused.txt)\n", never, files); }
     out("Bluetooth: %llu commands answered, %llu events delivered, %llu data packets in, %llu out\n",
         bt_cmds, bt_events, bt_acl_in, bt_acl_out);
@@ -13223,7 +18280,7 @@ static void rt_stop(const char *fmt, ...)
             gx_tris, gx_pixels, gx_presents, gx_hwnd ? " in the window" : "", gx_skipped,
             gx_presents ? (double)gx_render_us / 1000.0 / (double)gx_presents : 0.0, gx_nw);
         out("         cut at the nearest or farthest distance: %llu triangles; very wide ones cut to size: %llu; distance limits %s\n",
-            gx_cut_near, gx_cut_wide, xf_reg[5] & 1 ? "switched off by the game" : "on");
+            gx_cut_near, gx_cut_wide, xf_reg[5] & 1 ? "the farthest switched off by the game" : "on");
         out("         last picture %dx%d: %.0f%% not black, %u different colours (saved as native_screen.bmp)\n",
             gx_shown_w, gx_shown_h, lit, ncol);
         out("         texture formats used:");
@@ -13232,6 +18289,13 @@ static void rt_stop(const char *fmt, ...)
         if (gx_pack_state == 2)
             out("         texture pack (LightsaberDuelsPC_textures): %llu of your pictures used, %llu game pictures saved to dump\n",
                 gx_pack_used, gx_pack_dumped);
+        for (int k = 0; k < 4; k++) {
+            const uint32_t a = xf_key[k].at;
+            out("         texture matrix %s: %g %g %g %g | %g %g %g %g; loaded %u times (at s: address, words, first):", xf_key[k].n,
+                xff(a), xff(a + 1), xff(a + 2), xff(a + 3), xff(a + 4), xff(a + 5), xff(a + 6), xff(a + 7), xf_ld_n[k]);
+            for (int i = 0; i < 6; i++) if (xf_ld[k][i].n) out(" %.2f: %X %u %08X%s;", xf_ld[k][i].t, xf_ld[k][i].a, xf_ld[k][i].n, xf_ld[k][i].v0, xf_ld[k][i].kind ? " (table)" : "");
+            out("\n");
+        }
         if (gx_mix_nlast) {
             out("         how the last picture was mixed (each set-up: draws, points; stages colour/alpha; order, blend, ksel;\n"
                 "         light channel colour/alpha, material, ambient; dst-alpha, pixel format):\n");
@@ -13262,6 +18326,34 @@ static void rt_stop(const char *fmt, ...)
                     }
                     out("\n");
                 }
+                if (used) {                               /* where the textures are read: what the video and the like need */
+                    out("             vertex format: VCD %08X %08X, VAT %08X %08X %08X\n", m->vtx[0], m->vtx[1], m->vtx[2], m->vtx[3], m->vtx[4]);
+                    for (int t2 = 0; t2 < 4; t2++) {
+                        const float *r = gx_mixr_last[i][t2];
+                        if (r[0] > r[1]) continue;        /* this coordinate wasn't worked out */
+                        out("             coord %d: raw s %.4g..%.4g t %.4g..%.4g, final s %.4g..%.4g t %.4g..%.4g; texgen %08X matrix %u; scale %06X/%06X; map %d wrap %06X\n",
+                            t2, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], m->gen[t2], m->tm[t2],
+                            m->su[t2][0] & 0xFFFFFFu, m->su[t2][1] & 0xFFFFFFu, t2, m->mode[t2] & 0xFFFFFFu);
+                    }
+                    const uint32_t *B = m->bp;
+                    int nind2 = (int)(B[0] >> 16) & 7;
+                    out("             indirect stages %d: cmd", nind2);
+                    for (int s2 = 0; s2 < nst && s2 < 16; s2++) out(" %06X", B[0x10 + s2] & 0xFFFFFFu);
+                    out("; iref %06X ss %06X %06X; order %06X %06X %06X %06X\n", B[0x27] & 0xFFFFFFu, B[0x25] & 0xFFFFFFu, B[0x26] & 0xFFFFFFu,
+                        B[0x28] & 0xFFFFFFu, B[0x29] & 0xFFFFFFu, B[0x2A] & 0xFFFFFFu, B[0x2B] & 0xFFFFFFu);
+                    out("             indirect matrices:");
+                    for (int r2 = 0; r2 < 9; r2++) out(" %06X", B[0x06 + r2] & 0xFFFFFFu);
+                    out("\n");
+                    for (int t2 = 0; t2 < 8; t2++) {     /* every map: size, format, address, mode, first bytes */
+                        uint32_t i0 = B[t2 < 4 ? 0x88 + t2 : 0xA8 + t2 - 4], i3 = B[t2 < 4 ? 0x94 + t2 : 0xB4 + t2 - 4], md = B[t2 < 4 ? 0x80 + t2 : 0xA0 + t2 - 4];
+                        if (!i3) continue;
+                        uint32_t tw = (i0 & 0x3FF) + 1, th = ((i0 >> 10) & 0x3FF) + 1, ta = (i3 & 0xFFFFFFu) << 5;
+                        out("             tex %d: %ux%u %s at %08X mode %06X:", t2, tw, th, tf[(i0 >> 20) & 15], ta, md & 0xFFFFFFu);
+                        int own; const uint8_t *q = gx_tex_mem(ta, 64, &own);
+                        if (q) for (int b2 = 0; b2 < 64; b2++) out("%s%02X", b2 % 32 ? " " : "\n               ", q[b2]);
+                        out("\n");
+                    }
+                }
             }
         }
         out("          breakpoints set (newest last):");
@@ -13276,6 +18368,21 @@ static void rt_stop(const char *fmt, ...)
     out("Graphics card: %s%s\n", gpu_note, gpu_have ? gpu_want ? " (it draws the game)" : " (ready, but switched off with F8)" : "");
     if (gpu_pics) out("  %llu pictures at %d x %d, %.1f ms each to hand them over + %.1f ms until they were back; %llu textures made, %llu MB on the card; copies used in an odd way: %llu not known, %llu other size, %llu other format, %llu with colour table, %llu without room\n",
                       gpu_pics, EFB_W * gpu_fine, EFB_H * gpu_fine, (double)gpu_us / 1000.0 / (double)gpu_pics, (double)gpu_wait_us / 1000.0 / (double)gpu_pics, gpu_made, gpu_bytes >> 20, gpu_odd[0], gpu_odd[1], gpu_odd[2], gpu_odd[3], gpu_odd[4]);
+    if (gpu_have) { char t[900]; gpu_times(t, sizeof t); out("%s", t); }
+    if (mvs_pics) {
+        out("  Motion: %llu pictures; of %.1f draws in 3D each %.2f %% were found in the picture before (%.2f %% of their points); %.2f ms a picture to find them; a draw's first point moved %.2f Wii pixels on average\n",
+            mvs_pics, (double)mvs_draws / (double)mvs_pics, 100.0 * (double)mvs_found / (double)(mvs_draws ? mvs_draws : 1), 100.0 * (double)mvs_pts_found / (double)(mvs_pts ? mvs_pts : 1),
+            (double)mvs_us / 1000.0 / (double)mvs_pics, mvs_far / (double)(mvs_count ? mvs_count : 1));
+        static const char *const w[4] = {"", "not there before", "another number of points", "more of them now"};
+        for (int r = 0; r < 24 && r < mvs_nmiss; r++) {
+            int k = -1;
+            for (int j = 0; j < mvs_nmiss; j++) if (mvs_miss[j].n && (k < 0 || mvs_miss[j].n > mvs_miss[k].n)) k = j;
+            if (k < 0) break;
+            const MvMiss *m = &mvs_miss[k];
+            out("    not found %u x: type %d, %d points, vcd %05X, texture %X, key %016llX: %s\n", m->n, m->type, m->pts, m->vcd, m->tex, (unsigned long long)m->key, w[m->why]);
+            mvs_miss[k].n = 0;
+        }
+    }
     out("MagnaGuard test (F6): %s; chosen %d;", ins_can ? "possible" : "not possible with this disc", ins_mode);
     for (int k = 0; k < ins_cosn; k++) out(" %s: %s, last loaded with %d%s", ins_cos[k].name, ins_cos[k].can == 2 ? "body and moves" : "body only", ins_cos[k].now, k + 1 < ins_cosn ? "," : "");
     out("\n");
@@ -13413,19 +18520,365 @@ static const char *module_save(uint32_t addr)
     return msg;
 }
 
+/* ---- New code, run at once: the PowerPC interpreter ----
+   When the game reaches code that wasn't translated yet (a new function, code it loaded, a thread's resume point),
+   it isn't stopped any more: this runs that code one instruction at a time, exactly as the translated C would,
+   and the game goes on. The address goes into native_learned.txt all the same, so the launcher builds it in
+   (fast, as C) the next time. Calls into known code go to the translated functions; it returns at the blr. */
+static uint32_t it_learned[512]; static unsigned it_learned_n;  /* already written to native_learned.txt */
+extern const uint32_t g_save_ctx_fns[];
+static int it_save_ctx(uint32_t t) { for (int i = 0; g_save_ctx_fns[i]; i++) if (g_save_ctx_fns[i] == t) return 1; return 0; }
+static inline int it_cond(CPUContext *ctx, uint32_t bo, uint32_t bi)
+{
+    int ok = 1;
+    if (!(bo & 4)) { ctx->ctr--; ok = (bo & 2) ? ctx->ctr == 0 : ctx->ctr != 0; }
+    if (!(bo & 0x10)) { const int bit = CR_GET(ctx, bi); ok = ok && ((bo & 8) ? bit : !bit); }
+    return ok;
+}
+static inline uint32_t it_mask(uint32_t mb, uint32_t me)
+{
+    uint32_t m = 0, i = mb;
+    for (;;) { m |= 1u << (31 - i); if (i == me) return m; i = (i + 1) & 31; }
+}
+#define ITR(n) ctx->r[n]
+#define ITF(n) ctx->f[n]
+#define ITP(n) ctx->ps1[n]
+#define IT_EAD(a, disp) ((a) ? ITR(a) + (uint32_t)(disp) : (uint32_t)(disp))
+#define IT_EAX(a, b) ((a) ? ITR(a) + ITR(b) : ITR(b))
+#define IT_CR0(v) (ctx->cr[0] = cmp_s((int32_t)(v), 0))
+static void it_bad(CPUContext *ctx, uint32_t pc, uint32_t w)
+{
+    char what[80];
+    snprintf(what, sizeof what, "the interpreter has no opcode %u (sub-opcode %u)", w >> 26, (w >> 1) & 0x3FF);
+    rt_unimplemented(ctx, pc, w, what);
+}
+/* Leaves through a jump: to known code (a tail call: run it, then return), or on here (inside the new code). */
+#define IT_JUMP(t) do { const uint32_t t_ = (t); \
+        if (!(t_ >= start && t_ <= pc) && rt_lookup_fn(t_)) { call_indirect(ctx, t_); return; } \
+        if (t_ <= pc) RT_POLL(ctx); pc = t_; goto next; } while (0)
+static void rt_interpret(CPUContext *ctx, uint32_t start)
+{
+    uint32_t pc = start;
+    TRACE_FN(start);
+    RT_POLL(ctx);
+    it_runs++;
+    for (;;) {
+        const uint32_t w = MEM_READ32(pc);
+        const uint32_t op = w >> 26, d = (w >> 21) & 31, a = (w >> 16) & 31, b = (w >> 11) & 31;
+        const uint32_t uimm = w & 0xFFFF, rc = w & 1, nxt = pc + 4;
+        const int32_t simm = (int16_t)(w & 0xFFFF);
+        g_pc = pc;
+        it_instr++;
+        switch (op) {
+        case 18: case 16: {
+            uint32_t t;
+            if (op == 18) { int32_t li = (int32_t)(w & 0x03FFFFFC); if (li & 0x02000000) li -= 0x04000000; t = (w & 2) ? (uint32_t)li : pc + (uint32_t)li; }
+            else { const int32_t bd = (int16_t)(w & 0xFFFC); t = (w & 2) ? (uint32_t)bd : pc + (uint32_t)bd; }
+            if (op == 16 && !it_cond(ctx, d, a)) break;
+            if (w & 1) {
+                ctx->lr = nxt;
+                if (op == 18 && it_save_ctx(t)) {
+                    volatile uint32_t resume = nxt;
+                    if (!RT_SETJMP(rt_savepoint(ctx, ctx->r[3], nxt))) call_indirect(ctx, t);
+                    pc = resume; continue;
+                }
+                call_indirect(ctx, t);
+                break;
+            }
+            IT_JUMP(t);
+        }
+        case 19: {
+            const uint32_t xo = (w >> 1) & 0x3FF;
+            if (xo == 16 || xo == 528) {
+                if (!it_cond(ctx, d, a)) break;
+                if (xo == 16) {
+                    if (w & 1) { const uint32_t t = ctx->lr; ctx->lr = nxt; call_indirect(ctx, t); break; }
+                    return;                                                     /* blr */
+                }
+                if (w & 1) { ctx->lr = nxt; call_indirect(ctx, ctx->ctr); break; }
+                IT_JUMP(ctx->ctr);
+            }
+            if (xo == 50) { const uint32_t t = rt_rfi(ctx); if (t == ctx->lr) return; call_indirect(ctx, t); return; }
+            if (xo == 150) break;                                               /* isync */
+            if (xo == 0) { ctx->cr[d >> 2] = ctx->cr[a >> 2]; break; }          /* mcrf */
+            {
+                const int x = CR_GET(ctx, a), y = CR_GET(ctx, b);
+                int v;
+                switch (xo) {
+                case 257: v = x & y; break;  case 449: v = x | y; break;  case 193: v = x ^ y; break;
+                case 33: v = !(x | y); break;  case 289: v = !(x ^ y); break;
+                case 129: v = x & !y; break;  case 417: v = x | !y; break;  case 225: v = !(x & y); break;
+                default: it_bad(ctx, pc, w); return;
+                }
+                CR_SET(ctx, d, v);
+            }
+            break;
+        }
+        case 14: ITR(d) = a ? ITR(a) + (uint32_t)simm : (uint32_t)simm; break;
+        case 15: ITR(d) = a ? ITR(a) + (uimm << 16) : uimm << 16; break;
+        case 12: case 13: ITR(d) = add_carry(ctx, ITR(a), (uint32_t)simm, 0); if (op == 13) IT_CR0(ITR(d)); break;
+        case 8: ITR(d) = add_carry(ctx, ~ITR(a), (uint32_t)simm, 1); break;
+        case 7: ITR(d) = ITR(a) * (uint32_t)simm; break;
+        case 10: ctx->cr[d >> 2] = cmp_u(ITR(a), uimm); break;
+        case 11: ctx->cr[d >> 2] = cmp_s((int32_t)ITR(a), simm); break;
+        case 24: ITR(a) = ITR(d) | uimm; break;
+        case 25: ITR(a) = ITR(d) | (uimm << 16); break;
+        case 26: ITR(a) = ITR(d) ^ uimm; break;
+        case 27: ITR(a) = ITR(d) ^ (uimm << 16); break;
+        case 28: ITR(a) = ITR(d) & uimm; IT_CR0(ITR(a)); break;
+        case 29: ITR(a) = ITR(d) & (uimm << 16); IT_CR0(ITR(a)); break;
+        case 20: case 21: case 23: {
+            const uint32_t m = it_mask((w >> 6) & 31, (w >> 1) & 31);
+            const uint32_t rot = rotl32(ITR(d), op == 23 ? (ITR(b) & 31) : b);
+            ITR(a) = op == 20 ? (rot & m) | (ITR(a) & ~m) : rot & m;
+            if (rc) IT_CR0(ITR(a));
+            break;
+        }
+        case 32: case 33: { const uint32_t ea = op == 33 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); ITR(d) = MEM_READ32(ea); if (op == 33) ITR(a) = ea; else if (d == 1 && a != 1) rt_sp_load(ctx, pc); break; }
+        case 34: case 35: { const uint32_t ea = op == 35 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); ITR(d) = MEM_READ8(ea); if (op == 35) ITR(a) = ea; break; }
+        case 40: case 41: { const uint32_t ea = op == 41 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); ITR(d) = MEM_READ16(ea); if (op == 41) ITR(a) = ea; break; }
+        case 42: case 43: { const uint32_t ea = op == 43 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); ITR(d) = (uint32_t)(int32_t)(int16_t)MEM_READ16(ea); if (op == 43) ITR(a) = ea; break; }
+        case 36: case 37: { const uint32_t ea = op == 37 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); MEM_WRITE32(ea, ITR(d)); if (op == 37) ITR(a) = ea; break; }
+        case 38: case 39: { const uint32_t ea = op == 39 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); MEM_WRITE8(ea, ITR(d)); if (op == 39) ITR(a) = ea; break; }
+        case 44: case 45: { const uint32_t ea = op == 45 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); MEM_WRITE16(ea, ITR(d)); if (op == 45) ITR(a) = ea; break; }
+        case 48: case 49: { const uint32_t ea = op == 49 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); ITF(d) = mem_read_f32(ea); ITP(d) = ITF(d); if (op == 49) ITR(a) = ea; break; }
+        case 50: case 51: { const uint32_t ea = op == 51 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); ITF(d) = mem_read_f64(ea); if (op == 51) ITR(a) = ea; break; }
+        case 52: case 53: { const uint32_t ea = op == 53 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); mem_write_f32(ea, ITF(d)); if (op == 53) ITR(a) = ea; break; }
+        case 54: case 55: { const uint32_t ea = op == 55 ? ITR(a) + (uint32_t)simm : IT_EAD(a, simm); mem_write_f64(ea, ITF(d)); if (op == 55) ITR(a) = ea; break; }
+        case 56: case 57: case 60: case 61: {
+            int32_t disp = (int32_t)(w & 0xFFF); if (disp & 0x800) disp -= 0x1000;
+            const int wb = (w >> 15) & 1, i = (w >> 12) & 7;
+            const uint32_t ea = (op == 57 || op == 61) ? ITR(a) + (uint32_t)disp : IT_EAD(a, disp);
+            if (op < 60) rt_psq_load(ctx, (int)d, ea, wb, i); else rt_psq_store(ctx, (int)d, ea, wb, i);
+            if (op == 57 || op == 61) ITR(a) = ea;
+            break;
+        }
+        case 46: { uint32_t ea = IT_EAD(a, simm); for (uint32_t i = d; i < 32; i++, ea += 4) ITR(i) = MEM_READ32(ea); break; }
+        case 47: { uint32_t ea = IT_EAD(a, simm); for (uint32_t i = d; i < 32; i++, ea += 4) MEM_WRITE32(ea, ITR(i)); break; }
+        case 17: rt_syscall(ctx); break;
+        case 4: {                                                               /* paired singles */
+            const uint32_t xo5 = (w >> 1) & 0x1F, xo6 = (w >> 1) & 0x3F, xo10 = (w >> 1) & 0x3FF, c = (w >> 6) & 31;
+            const double a0 = ITF(a), a1 = ITP(a), b0 = ITF(b), b1 = ITP(b), c0 = ITF(c), c1 = ITP(c);
+            double t0, t1;
+            switch (xo5) {
+            case 18: t0 = (double)((float)a0 / (float)b0); t1 = (double)((float)a1 / (float)b1); goto ps_out;
+            case 20: t0 = (double)((float)a0 - (float)b0); t1 = (double)((float)a1 - (float)b1); goto ps_out;
+            case 21: t0 = (double)((float)a0 + (float)b0); t1 = (double)((float)a1 + (float)b1); goto ps_out;
+            case 23: t0 = a0 >= 0.0 ? c0 : b0; t1 = a1 >= 0.0 ? c1 : b1; goto ps_out;
+            case 24: t0 = (double)(float)(1.0 / b0); t1 = (double)(float)(1.0 / b1); goto ps_out;
+            case 25: t0 = (double)((float)a0 * (float)c0); t1 = (double)((float)a1 * (float)c1); goto ps_out;
+            case 26: t0 = (double)(float)(1.0 / sqrt(b0)); t1 = (double)(float)(1.0 / sqrt(b1)); goto ps_out;
+            case 28: t0 = (double)MSUBS_F(a0, c0, b0); t1 = (double)MSUBS_F(a1, c1, b1); goto ps_out;
+            case 29: t0 = (double)MADDS_F(a0, c0, b0); t1 = (double)MADDS_F(a1, c1, b1); goto ps_out;
+            case 30: t0 = (double)NMSUBS_F(a0, c0, b0); t1 = (double)NMSUBS_F(a1, c1, b1); goto ps_out;
+            case 31: t0 = (double)NMADDS_F(a0, c0, b0); t1 = (double)NMADDS_F(a1, c1, b1); goto ps_out;
+            case 10: t0 = (double)(float)(a0 + b1); t1 = (double)(float)c1; goto ps_out;
+            case 11: t0 = (double)(float)c0; t1 = (double)(float)(a0 + b1); goto ps_out;
+            case 12: t0 = (double)((float)a0 * (float)c0); t1 = (double)((float)a1 * (float)c0); goto ps_out;
+            case 13: t0 = (double)((float)a0 * (float)c1); t1 = (double)((float)a1 * (float)c1); goto ps_out;
+            case 14: t0 = (double)MADDS_F(a0, c0, b0); t1 = (double)MADDS_F(a1, c0, b1); goto ps_out;
+            case 15: t0 = (double)MADDS_F(a0, c1, b0); t1 = (double)MADDS_F(a1, c1, b1); goto ps_out;
+            default: break;
+            }
+            if (xo6 == 6 || xo6 == 7 || xo6 == 38 || xo6 == 39) {
+                const int wb = (w >> 10) & 1, i = (w >> 7) & 7;
+                const uint32_t ea = (xo6 >= 38) ? ITR(a) + ITR(b) : IT_EAX(a, b);
+                if (xo6 == 6 || xo6 == 38) rt_psq_load(ctx, (int)d, ea, wb, i); else rt_psq_store(ctx, (int)d, ea, wb, i);
+                if (xo6 >= 38) ITR(a) = ea;
+                break;
+            }
+            switch (xo10) {
+            case 40: t0 = -b0; t1 = -b1; goto ps_out;
+            case 72: t0 = b0; t1 = b1; goto ps_out;
+            case 136: t0 = -fabs(b0); t1 = -fabs(b1); goto ps_out;
+            case 264: t0 = fabs(b0); t1 = fabs(b1); goto ps_out;
+            case 528: t0 = a0; t1 = b0; goto ps_out;
+            case 560: t0 = a0; t1 = b1; goto ps_out;
+            case 592: t0 = a1; t1 = b0; goto ps_out;
+            case 624: t0 = a1; t1 = b1; goto ps_out;
+            case 0: case 32: ctx->cr[d >> 2] = fcmp(a0, b0); break;
+            case 64: case 96: ctx->cr[d >> 2] = fcmp(a1, b1); break;
+            case 1014: mem_clear(IT_EAX(a, b) & ~31u, 32); break;
+            default: it_bad(ctx, pc, w); return;
+            }
+            break;
+        ps_out:
+            ITF(d) = t0; ITP(d) = t1;
+            break;
+        }
+        case 59: case 63: {
+            const uint32_t xo10 = (w >> 1) & 0x3FF, xo5 = (w >> 1) & 0x1F, c = (w >> 6) & 31;
+            if (op == 63) {
+                int done = 1;
+                switch (xo10) {
+                case 72: ITF(d) = ITF(b); break;
+                case 40: ITF(d) = -ITF(b); break;
+                case 264: ITF(d) = fabs(ITF(b)); break;
+                case 136: ITF(d) = -fabs(ITF(b)); break;
+                case 12: ITF(d) = ITP(d) = (double)(float)ITF(b); break;
+                case 14: ITF(d) = fctiw(ITF(b)); break;
+                case 15: ITF(d) = fctiwz(ITF(b)); break;
+                case 583: ITF(d) = 0.0; break;                                   /* mffs: FPSCR not tracked */
+                case 711: case 70: case 38: case 134: break;                     /* mtfsf, mtfsb0/1, mtfsfi */
+                case 0: case 32: ctx->cr[d >> 2] = fcmp(ITF(a), ITF(b)); break;
+                default: done = 0;
+                }
+                if (done) break;
+            }
+            {
+                const double fa = ITF(a), fb = ITF(b), fc = ITF(c);
+                double v;
+                if (op == 59 && xo5 >= 28 && xo5 <= 31) {
+                    v = xo5 == 28 ? MSUBS(fa, fc, fb) : xo5 == 29 ? MADDS(fa, fc, fb) : xo5 == 30 ? NMSUBS(fa, fc, fb) : NMADDS(fa, fc, fb);
+                    ITF(d) = ITP(d) = v;
+                    break;
+                }
+                switch (xo5) {
+                case 21: v = fa + fb; break;  case 20: v = fa - fb; break;  case 25: v = fa * fc; break;  case 18: v = fa / fb; break;
+                case 29: v = fa * fc + fb; break;  case 28: v = fa * fc - fb; break;
+                case 31: v = -(fa * fc + fb); break;  case 30: v = -(fa * fc - fb); break;
+                case 23: v = fa >= 0.0 ? fc : fb; break;  case 24: v = 1.0 / fb; break;  case 26: v = 1.0 / sqrt(fb); break;
+                default: it_bad(ctx, pc, w); return;
+                }
+                if (op == 59) ITF(d) = ITP(d) = (double)(float)v; else ITF(d) = v;
+            }
+            break;
+        }
+        case 31: {
+            const uint32_t xo = (w >> 1) & 0x3FF, x9 = xo & 0x1FF;
+            if (xo == 20) { const uint32_t ea = IT_EAX(a, b); g_reservation_addr = ea & 0x3FFFFFFFu; g_reservation_valid = 1; ITR(d) = MEM_READ32(ea); break; }
+            if (xo == 150) {
+                const uint32_t ea = IT_EAX(a, b); const int ok = g_reservation_valid && g_reservation_addr == (ea & 0x3FFFFFFFu);
+                g_reservation_valid = 0; if (ok) MEM_WRITE32(ea, ITR(d));
+                ctx->cr[0] = (uint8_t)((ok ? CR_EQ : 0) | ((ctx->xer >> 31) & 1u));
+                break;
+            }
+            switch (x9) {                                                       /* carry arithmetic */
+            case 10: ITR(d) = add_carry(ctx, ITR(a), ITR(b), 0); goto c_rc;
+            case 138: ITR(d) = add_carry(ctx, ITR(a), ITR(b), get_ca(ctx)); goto c_rc;
+            case 202: ITR(d) = add_carry(ctx, ITR(a), 0, get_ca(ctx)); goto c_rc;
+            case 234: ITR(d) = add_carry(ctx, ITR(a), 0xFFFFFFFFu, get_ca(ctx)); goto c_rc;
+            case 8: ITR(d) = add_carry(ctx, ~ITR(a), ITR(b), 1); goto c_rc;
+            case 136: ITR(d) = add_carry(ctx, ~ITR(a), ITR(b), get_ca(ctx)); goto c_rc;
+            case 200: ITR(d) = add_carry(ctx, ~ITR(a), 0, get_ca(ctx)); goto c_rc;
+            case 232: ITR(d) = add_carry(ctx, ~ITR(a), 0xFFFFFFFFu, get_ca(ctx)); goto c_rc;
+            default: break;
+            c_rc: if (rc) IT_CR0(ITR(d));
+                goto next_pc;
+            }
+            switch (xo) {                                                       /* loads and stores */
+            case 55: case 119: case 311: case 375: case 183: case 247: case 439: case 567: case 631: case 695: case 759: {
+                const uint32_t ea = ITR(a) + ITR(b);
+                switch (xo) {
+                case 55: ITR(d) = MEM_READ32(ea); break;  case 119: ITR(d) = MEM_READ8(ea); break;
+                case 311: ITR(d) = MEM_READ16(ea); break;  case 375: ITR(d) = (uint32_t)(int32_t)(int16_t)MEM_READ16(ea); break;
+                case 183: MEM_WRITE32(ea, ITR(d)); break;  case 247: MEM_WRITE8(ea, ITR(d)); break;  case 439: MEM_WRITE16(ea, ITR(d)); break;
+                case 567: ITF(d) = mem_read_f32(ea); ITP(d) = ITF(d); break;  case 631: ITF(d) = mem_read_f64(ea); break;
+                case 695: mem_write_f32(ea, ITF(d)); break;  default: mem_write_f64(ea, ITF(d)); break;
+                }
+                ITR(a) = ea;
+                goto next_pc;
+            }
+            case 534: ITR(d) = bswap32(MEM_READ32(IT_EAX(a, b))); goto next_pc;
+            case 790: ITR(d) = bswap16(MEM_READ16(IT_EAX(a, b))); goto next_pc;
+            case 662: MEM_WRITE32(IT_EAX(a, b), bswap32(ITR(d))); goto next_pc;
+            case 918: MEM_WRITE16(IT_EAX(a, b), bswap16(ITR(d))); goto next_pc;
+            case 983: MEM_WRITE32(IT_EAX(a, b), (uint32_t)double_bits(ITF(d))); goto next_pc;
+            case 144: { const uint32_t crm = (w >> 12) & 0xFF; for (int i = 0; i < 8; i++) if (crm & (0x80u >> i)) ctx->cr[i] = (uint8_t)((ITR(d) >> (28 - 4 * i)) & 0xF); goto next_pc; }
+            case 597: rt_lswi(ctx, (int)d, a ? ITR(a) : 0u, b ? (int)b : 32); goto next_pc;
+            case 725: rt_stswi(ctx, (int)d, a ? ITR(a) : 0u, b ? (int)b : 32); goto next_pc;
+            case 512: ctx->cr[d >> 2] = (uint8_t)(ctx->xer >> 28); ctx->xer &= 0x0FFFFFFFu; goto next_pc;
+            default: break;
+            }
+            switch (x9) {                                                       /* arithmetic */
+            case 266: ITR(d) = ITR(a) + ITR(b); goto a_rc;
+            case 40: ITR(d) = ITR(b) - ITR(a); goto a_rc;
+            case 104: ITR(d) = 0u - ITR(a); goto a_rc;
+            case 235: ITR(d) = ITR(a) * ITR(b); goto a_rc;
+            case 75: ITR(d) = (uint32_t)(((int64_t)(int32_t)ITR(a) * (int32_t)ITR(b)) >> 32); goto a_rc;
+            case 11: ITR(d) = (uint32_t)(((uint64_t)ITR(a) * ITR(b)) >> 32); goto a_rc;
+            case 491: ITR(d) = div_s(ITR(a), ITR(b)); goto a_rc;
+            case 459: ITR(d) = ITR(b) ? ITR(a) / ITR(b) : 0; goto a_rc;
+            default: break;
+            a_rc: if (rc) IT_CR0(ITR(d));
+                goto next_pc;
+            }
+            {                                                                   /* logic and shifts: rA = f(rS, rB) */
+                const uint32_t s = ITR(d), rb = ITR(b);
+                uint32_t v;
+                int logic = 1;
+                switch (xo) {
+                case 28: v = s & rb; break;  case 60: v = s & ~rb; break;  case 444: v = s | rb; break;  case 412: v = s | ~rb; break;
+                case 124: v = ~(s | rb); break;  case 316: v = s ^ rb; break;  case 284: v = ~(s ^ rb); break;  case 476: v = ~(s & rb); break;
+                case 24: v = (rb & 0x20) ? 0 : s << (rb & 0x1F); break;
+                case 536: v = (rb & 0x20) ? 0 : s >> (rb & 0x1F); break;
+                case 792: v = sra_carry(ctx, s, rb & 0x3F); break;
+                case 824: v = sra_carry(ctx, s, b); break;
+                case 922: v = (uint32_t)(int32_t)(int16_t)s; break;
+                case 954: v = (uint32_t)(int32_t)(int8_t)s; break;
+                case 26: v = clz32(s); break;
+                default: logic = 0; v = 0;
+                }
+                if (logic) { ITR(a) = v; if (rc) IT_CR0(v); goto next_pc; }
+            }
+            switch (xo) {
+            case 0: ctx->cr[d >> 2] = cmp_s((int32_t)ITR(a), (int32_t)ITR(b)); break;
+            case 32: ctx->cr[d >> 2] = cmp_u(ITR(a), ITR(b)); break;
+            case 23: ITR(d) = MEM_READ32(IT_EAX(a, b)); break;
+            case 87: ITR(d) = MEM_READ8(IT_EAX(a, b)); break;
+            case 279: ITR(d) = MEM_READ16(IT_EAX(a, b)); break;
+            case 343: ITR(d) = (uint32_t)(int32_t)(int16_t)MEM_READ16(IT_EAX(a, b)); break;
+            case 151: MEM_WRITE32(IT_EAX(a, b), ITR(d)); break;
+            case 215: MEM_WRITE8(IT_EAX(a, b), ITR(d)); break;
+            case 407: MEM_WRITE16(IT_EAX(a, b), ITR(d)); break;
+            case 535: ITF(d) = mem_read_f32(IT_EAX(a, b)); ITP(d) = ITF(d); break;
+            case 599: ITF(d) = mem_read_f64(IT_EAX(a, b)); break;
+            case 663: mem_write_f32(IT_EAX(a, b), ITF(d)); break;
+            case 727: mem_write_f64(IT_EAX(a, b), ITF(d)); break;
+            case 339: case 467: {
+                const int spr = (int)(a | (b << 5));
+                uint32_t *reg = spr == 8 ? &ctx->lr : spr == 9 ? &ctx->ctr : spr == 1 ? &ctx->xer : NULL;
+                if (xo == 339) ITR(d) = reg ? *reg : rt_mfspr(ctx, spr);
+                else if (reg) *reg = ITR(d); else rt_mtspr(ctx, spr, ITR(d));
+                break;
+            }
+            case 83: ITR(d) = ctx->msr; break;
+            case 146: ctx->msr = ITR(d); break;
+            case 371: ITR(d) = rt_mftb((int)(a | (b << 5))); break;
+            case 19: ITR(d) = CR_PACK(ctx); break;
+            case 1014: mem_clear(IT_EAX(a, b) & ~31u, 32); break;
+            case 86: case 54: case 470: case 246: case 278: case 982: case 598: case 854: break;   /* cache control, sync */
+            default: it_bad(ctx, pc, w); return;
+            }
+            break;
+        }
+        default:
+            it_bad(ctx, pc, w);
+            return;
+        }
+    next_pc:
+        pc = nxt;
+    next:;
+    }
+}
+
 void rt_missing_function(CPUContext *ctx, uint32_t addr)
 {
-    (void)ctx;
-    const char *mod = module_save(addr);
-    g_exit_code = LEARN_CODE;                         /* the launcher: build it in and start again */
-    FILE *f = fopen(g_learned_path, "a");          /* the launcher adds these and rebuilds */
-    if (f) { fprintf(f, "%08X\n", addr); fclose(f); }
-    uint32_t before = (addr & 0x80000000u) && !IS_HW(addr - 4) ? MEM_READ32(addr - 4) : 0;
-    int after_call = (before >> 26) == 18 && (before & 1);
-    rt_stop("the game jumped to %08X, which isn't a known function start.\n"
-            "It was saved to native_learned.txt; the launcher adds it and rebuilds by itself.%s%s", addr,
-            after_call ? "\nThat address comes right after a call, so it is a return point: the game\n"
-                         "switched threads or jumped back to a saved spot (threads milestone)." : "", mod);
+    unsigned k;
+    for (k = 0; k < it_learned_n && it_learned[k] != addr; k++) {}
+    if (k == it_learned_n) {                              /* new this session: saved for the next build */
+        const char *mod = module_save(addr);
+        (void)mod;
+        FILE *f = fopen(g_learned_path, "a");
+        if (f) { fprintf(f, "%08X\n", addr); fclose(f); }
+        if (it_learned_n < 512) it_learned[it_learned_n++] = addr;
+        if (it_n < 64) it_addr[it_n++] = addr;
+    }
+    if ((addr & 3) || !ram_ok(addr, 4)) {                 /* not code at all: stop as before */
+        g_exit_code = LEARN_CODE;
+        rt_stop("the game jumped to %08X, which isn't code.\nIt was saved to native_learned.txt.", addr);
+    }
+    rt_interpret(ctx, addr);
 }
 
 /* ---- The program itself crashed on this PC (bad memory access and so on): write the report all the same. */
@@ -13434,7 +18887,6 @@ static uintptr_t crash_at, crash_info[2];
 static void *crash_stack[40];
 static int crash_n;
 static const char *crash_thread;
-static char *g_exe_base;
 uint32_t rt_nearest_function(const void *at, uintptr_t *off);
 static void crash_where(const void *at)                  /* which part of the program is this? */
 {
@@ -13607,6 +19059,14 @@ static void set_low_memory(const char *dir)
 int main(int argc, char **argv)
 {
     int code;
+    if (argc > 1 && !strcmp(argv[1], "--vulkan-check")) {   /* the launcher's question: "on" or "intel" (as in native_gpu.txt) */
+        char say[300] = "";
+        gpu_chip = argc > 2 && !strcmp(argv[2], "intel");
+        const int can = vkr_check(say, sizeof say);
+        printf("vulkan-check: %s: %s\n", can ? "yes" : "no", say);
+        fflush(stdout);
+        return can ? 0 : 3;
+    }
     if (fresh_watch(&code)) return code;
     char exe_dir[1024] = ".", dir[1024], dol[1100];
     const char *slash = strrchr(argv[0], '\\');
@@ -13641,9 +19101,26 @@ int main(int argc, char **argv)
     wm_cur = 0;
     gx_show = 1;                /* the picture goes into a window */
     const char *shape = getenv("LSD_SHAPE");              /* the picture shape chosen in the start menu */
+    const char *res = getenv("LSD_RES");                  /* and the Render Resolution, "1920x1080" */
+    char menu[400] = "";
+    if (!shape || !res) {                                 /* not started from the launcher window: its settings file */
+        char mp[1200];
+        snprintf(mp, sizeof mp, "%s/native_menu.txt", dir);
+        FILE *mf = fopen(mp, "rb");
+        if (mf) { size_t got = fread(menu, 1, sizeof menu - 1, mf); menu[got] = 0; fclose(mf); }
+        const char *q;
+        if (!shape && (q = strstr(menu, "shape="))) shape = q + 6;
+        if (!res && (q = strstr(menu, "res="))) res = q + 4;
+    }
     if (shape && shape[0] >= '0' && shape[0] <= '2') shape_mode = shape[0] - '0';
+    if (res && sscanf(res, "%dx%d", &res_w, &res_h) == 2 && res_w >= 320 && res_h >= 240 && res_w <= 7680 && res_h <= 4320) {
+        if (!shape_mode) shape_mode = res_w * 3 >= res_h * 4 + res_h / 2 ? 2 : 1;   /* (16:9 or 4:3, as the resolution is) */
+    } else res_w = res_h = 0;
     gx_threads_init();          /* drawn on helper threads */
     if (gx_nw) CreateThread(NULL, 0, gpu_init_thread, NULL, 0, NULL);   /* ... or by the graphics card, once it is ready */
+    if (getenv("NATIVE_GX_CHECK")) {
+        const char *q = getenv("NATIVE_GX_CHECK");
+        gxk_late = q[0] == '2' || q[0] == '3'; gxk_nofix = q[0] == '3'; gxk_cpu = (uint8_t *)malloc(GXK_N); gxk_chip = (uint8_t *)malloc(GXK_N); }
     chip_init();                /* its commands are read on another one */
     signal(SIGINT, on_ctrl_c);
 
@@ -13651,6 +19128,7 @@ int main(int argc, char **argv)
     g_ctx = &ctx;
     ctx.msr = 0x00002030u;      /* floating point on, memory mapping on */
     ctx.r[1] = 0x816FFFF0u;     /* a stack until the game sets its own */
+    thr_sign_in(THR_GAME);
     printf("Running the game's code from %08X (Ctrl+C stops and writes the report)\n\n", g_entry_point);
     call_indirect(&ctx, g_entry_point);
     rt_stop("the game's start function returned, which a real game never does");

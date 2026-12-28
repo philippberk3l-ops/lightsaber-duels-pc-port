@@ -3,6 +3,32 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
+## 0.1.6 (not released yet)
+
+What Wastelander121 made for the TFU2 port, brought over to this one.
+
+**Picture and speed** (by Wastelander121)
+- The graphics card does more of the work now: it cuts, turns away and lights the 3D triangles, and more processor threads
+  help it. If something looks wrong, each speed-up can be switched off on the launcher's Debug page.
+- Settings, Graphics is new: render resolution, anti-aliasing (FXAA, SMAA, MSAA, TAA) and anisotropic filtering.
+- Vulkan is a second renderer beside Direct3D 11, still experimental. The first start with it builds a small shader compiler
+  from its source on your PC. In one test with the TFU2 port that took about 10 minutes. If the PC can't use Vulkan, Direct3D 11 draws.
+- TAA needs a strong graphics card: see the README.
+- F3 in the game shows the frame rate and how busy the processor and the graphics card are.
+
+**Picture**
+- The flash of a hit is smooth now. It was drawn in blocks.
+
+**Cheats**
+- Settings has a Cheats page: characters, costumes, arenas, campaign chapters, challenges and trials, movies and the other
+  extras each have a switch. "Everything unlocked" sets them all, and is still on until you change it.
+- What you earn while a switch is off stays yours when you change the switches. Before, turning "Everything unlocked" off
+  brought the whole old save back, without what you had played since.
+
+**Game** (by Wastelander121)
+- When the game reaches code that wasn't translated yet, it keeps running now. That code is built in later.
+- The launcher can be skipped, and the help bar hidden, in Settings.
+
 ## 0.1.5
 
 **Controls** (after the TFU2 port's concept; players and joining there are by Wastelander121)

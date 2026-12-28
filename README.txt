@@ -17,10 +17,8 @@ HOW TO INSTALL: you only need LightsaberDuelsPC.exe and your own copy of the gam
    Then the game's code is translated into PC code and LightsaberDuelsNative.exe is built. That takes several minutes
    the first time; afterwards it starts in seconds.
 
-KEEPS LEARNING: when the game reaches code that wasn't translated yet, it notes it, closes, and LightsaberDuelsPC.exe
-builds it in and starts the game again by itself. So it is normal that the window closes and comes back now and then:
-just leave it open. If you start LightsaberDuelsNative.exe directly, it opens LightsaberDuelsPC.exe by itself when it
-learns something.
+KEEPS LEARNING: when the game reaches code that wasn't translated yet, it runs it at once (a little slower) and notes it.
+When you close the game, LightsaberDuelsPC.exe builds it in for the next time, so leave its window open until it is done.
 
 PROCESSOR: it needs AVX2 and FMA (Intel Core from the 4th generation, 2013, on; AMD from 2015 on, and every Ryzen).
 
@@ -37,9 +35,13 @@ game starts. Some of them:
   TWO PLAYERS: whoever presses first is player 1. Player 2 joins with Back + Start together on another controller, or
   left click + Space if the keyboard and mouse are free. Then choose Multiplayer in the menu.
   F1 = the help bar: by itself / always / never
+  F3 = frame rate, and how busy the processor and graphics card are
   F5 = all lightsabers one colour (the colours are in native_sabers.txt)
   F7 = picture shape: as the game draws it / 4:3 / 16:9
   F11 or Alt+Enter = full screen
+
+SETTINGS: the launcher has the picture settings (resolution, anti-aliasing, Direct3D 11 or Vulkan) and a Cheats page: what is
+open without earning it. The first start with Vulkan takes several minutes longer. If it can't work, Direct3D 11 draws.
 
 BUTTON PICTURES (optional): the game draws its own button icons. To use other pictures, put 32-bit TGA files named
 cus_button_a.tga, _b, _x, _y (and _aps, _bps, _xps, _yps for PlayStation) in a LightsaberDuelsPC_buttons folder.
@@ -52,7 +54,12 @@ are never changed.
 CREDITS: the launcher window's look (side bar, LAUNCH button, controller hints), the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y
 version numbers follow xbenjames' Star Wars Battlefront III PC port (github.com/xbenjames/SWBF3-PC); no code from it is
 used. The controller layout follows the one Wastelander121 (github.com/Wastelander121/tfu2-wii-pc-port) made for the TFU2
-port, and so do two players and joining. Thanks also to the Dolphin emulator project (the Wii hardware notes), Zig (the C compiler the exe carries, MIT licence: ZIG_LICENSE.txt) and PyInstaller.
+port, and so do two players and joining. The Vulkan renderer, anti-aliasing (with TAA), faster drawing, running new code without a
+restart and many of the launcher's settings, with the idea of the Cheats page, are Wastelander121's work for the TFU2 port too.
+Thanks also to the Dolphin emulator project (the Wii hardware notes), SMAA (anti-aliasing, by Jorge Jimenez and others, MIT
+licence, text in dol2c.py), Zig (the C compiler the exe carries, MIT licence: ZIG_LICENSE.txt), glslang (the Khronos Group's
+compiler for the Vulkan renderer's shaders; the exe carries its source, unchanged: GLSLANG_LICENSE.txt), the Khronos Group's
+Vulkan headers (a small part, changed, Apache License 2.0: VULKAN_LICENSE.txt) and PyInstaller.
 
 LEGAL: not affiliated with, endorsed by or sponsored by Lucasfilm, LucasArts, Disney, Nintendo or any other rights
 holder. Star Wars, The Clone Wars and all related names and marks belong to their owners. Wii is a trademark of

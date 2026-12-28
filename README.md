@@ -44,8 +44,8 @@ The first start builds the game on your PC. That takes about 10 minutes or more.
 - **No motion controls needed.** Keyboard and mouse, or an Xbox, PlayStation or Switch controller. The game's own prompts show your buttons.
 - **Optional motion controls.** With a PlayStation controller, swinging it strikes too. Click the touchpad to turn that off or on.
 - **Lightsaber colours.** F5 changes all the lightsabers, and `native_sabers.txt` sets each one.
-- **Everything unlocked**, with a tick in the launcher. Untick it to get your old save back.
-- **Picture.** Full screen, 4:3 or 16:9, and [an HD texture pack](#good-to-know) made from your own copy.
+- **Everything unlocked**, or only what you choose: characters, costumes, arenas and more each have a switch on the launcher's Cheats page. Switched off, you're back to what you've earned.
+- **Picture.** Higher resolutions, anti-aliasing, full screen, 4:3 or 16:9, Direct3D 11 or [Vulkan](#good-to-know) (experimental), and [an HD texture pack](#good-to-know) made from your own copy.
 
 ## Controls
 
@@ -71,13 +71,14 @@ Press **F1** in the game for the help bar. You can change every key and button o
 | Key | What it does |
 |---|---|
 | F1 | Help bar: by itself, always or never |
+| F3 | Frame rate, and how busy the processor and graphics card are |
 | F5 | One colour for all lightsabers |
 | F7 | Picture shape: as the game draws it, 4:3 or 16:9 |
 | F11 | Full screen |
 
 ## Something not working?
 
-**The window closed and came back by itself.** That's normal. The game reached code that wasn't translated yet, so the port is building it in. Leave LightsaberDuelsPC.exe open and it starts the game again.
+**The window closed and came back by itself.** That can happen. The port is building in code of the game that wasn't translated yet. Leave LightsaberDuelsPC.exe open and it starts the game again.
 
 **Windows warns about an unknown program.** The exe isn't signed. All of its code is in this repository, it never connects to the internet, and [SECURITY.md](SECURITY.md) shows how to check it.
 
@@ -111,11 +112,20 @@ The pack is made from the game's data: keep it to yourself, and don't share it o
 </details>
 
 <details>
+<summary><b>Use the Vulkan renderer (experimental)</b></summary>
+
+In the launcher, choose Settings > Graphics > Renderer > *Vulkan (Experimental)*, and press LAUNCH. Your graphics driver must support Vulkan 1.3. If something can't work, Direct3D 11 draws instead and `native_report.txt` says why.
+
+Vulkan needs compiled shaders. They aren't included here, so your PC makes them, in the game's folder (`native_vulkan.bin`). The first time you press LAUNCH with Vulkan chosen, the launcher checks that your graphics card can do it, builds a small compiler (glslang) from its source, makes the shaders and starts the game. That can take a few minutes, once. Nothing is downloaded. Please don't add that file to this repository.
+
+</details>
+
+<details>
 <summary><b>How it works</b></summary>
 
 This is a static recompilation, not an emulator. `dol2c.py` reads the game's own `main.dol` from **your** extracted disc and translates its PowerPC code into C. It also writes the C code that stands in for the Wii hardware: graphics, sound, the Wii Remote and Nunchuk over emulated Bluetooth, the disc and the save memory. The Zig C compiler turns all of that into a Windows program on your PC.
 
-When the game reaches code that wasn't translated yet, the program saves the address (`native_learned.txt`) or the code it loaded while running (`native_modules\`) and closes. The launcher translates that too, builds again and starts the game again. So the port keeps learning the game as you play it.
+When the game reaches code that wasn't translated yet, the program runs it step by step, and saves the address (`native_learned.txt`) or the code it loaded while running (`native_modules\`). The launcher translates that too and builds it in later. So the port keeps learning the game as you play it.
 
 </details>
 
@@ -132,7 +142,7 @@ python LightsaberDuelsPC_update\launcher.py
 
 It builds the game, starts it, and builds again whenever the game learns new code. `--build` only builds, and `--clean` builds everything again from scratch.
 
-`menu.c` is the launcher window. `make_release.py` builds it and adds the packed `launcher.py`, so a release is one exe.
+`menu.c` is the launcher window. `make_release.py` builds it and adds the packed `launcher.py`, so a release is one exe. `make_glslang.py` builds the compiler for the Vulkan renderer's shaders from its own source (`glslang-16.0.0-source.tar.xz`).
 
 </details>
 
@@ -144,9 +154,13 @@ It builds the game, starts it, and builds again whenever the game learns new cod
 
 ## Credits
 
+- **[Wastelander121](https://github.com/Wastelander121/tfu2-wii-pc-port)**: made for the TFU2 port and used here too: the Vulkan renderer, anti-aliasing (with TAA), faster drawing, running new code without a restart, many of the launcher's settings with the idea of the Cheats page, the controller layout, and several players on one PC.
+- **SMAA** (one of the anti-aliasing choices) by Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro and Diego Gutierrez, MIT licence. Its text is in `dol2c.py`.
 - **[xbenjames](https://github.com/xbenjames/SWBF3-PC)**: the launcher's look, the release layout and the version numbers follow their Star Wars Battlefront III PC port. No code from it is used.
 - **The Dolphin emulator project**: the documentation of the Wii hardware.
 - **Zig** (the C compiler that builds the game on your PC; the release exe carries it, MIT licence) and **PyInstaller** (which packs the launcher into an exe).
+- **[glslang](https://github.com/KhronosGroup/glslang)** by the Khronos Group and others: the shader compiler for the Vulkan renderer. Its source is here and in the release exe, unchanged but without its tests; its licences are in [GLSLANG_LICENSE.txt](GLSLANG_LICENSE.txt).
+- **[Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers)** by the Khronos Group, Apache License 2.0 ([VULKAN_LICENSE.txt](VULKAN_LICENSE.txt)): `dol2c.py` holds a small part of them, changed.
 
 ## Legal
 
