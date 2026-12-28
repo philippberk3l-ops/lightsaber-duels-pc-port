@@ -1507,7 +1507,7 @@ static void page_settings(HDC dc)
         if (gpu_sel && vulkan_sel) wcscat(n, L"Vulkan is new: if something looks wrong or runs badly, choose Direct3D 11. If this PC can't use Vulkan, the game uses Direct3D 11 by itself.\n"
                                                L"The first start with Vulkan builds what it needs, which can take a few minutes.\n");
         if (gpu_sel && aa_sel == 5) wcscat(n, L"MSAA 8x smooths edges best but costs the most: at a high Render Resolution it needs a strong card.\n");
-        if (gpu_sel && aa_sel == 6) wcscat(n, L"TAA smooths edges over several pictures. It is new: look for smearing or trails behind moving things.\n");
+        if (gpu_sel && aa_sel == 6) wcscat(n, L"TAA smooths edges over several pictures, and needs a strong graphics card (not an Intel chip). It is new: look for smearing or trails behind moving things.\n");
         text(dc, MX, OPT_Y0 + 4 * OPT_ROW, 700, 120, n, 12, 400, DIM, DT_LEFT | DT_WORDBREAK);
     } else if (stab == 2) {
         const int ty = OPT_Y0 + opt_rows(3) * OPT_ROW;        /* (under the lists, however many this game has) */

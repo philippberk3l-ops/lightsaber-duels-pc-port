@@ -86,7 +86,7 @@ Press **F1** in the game for the help bar. You can change every key and button o
 
 Still stuck? [Open an issue](https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/issues) and add `native_report.txt` from the game's folder. Please never attach game files.
 
-The latest versions were tested in the menus and loading screens, not in a full duel. If something goes wrong in a fight, please open an issue.
+This version was tested in the first campaign fight (Teth Castle Dungeon) on an Intel graphics chip, not yet in the other arenas or on an NVIDIA or AMD card. If something goes wrong, please open an issue.
 
 ## Good to know
 

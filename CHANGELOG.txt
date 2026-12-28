@@ -13,7 +13,8 @@ What Wastelander121 made for the TFU2 port, brought over to this one.
 - Settings, Graphics is new: render resolution, anti-aliasing (FXAA, SMAA, MSAA, TAA) and anisotropic filtering.
 - Vulkan is a second renderer beside Direct3D 11, still experimental. The first start with it builds a small shader compiler
   from its source on your PC. In one test with the TFU2 port that took about 10 minutes. If the PC can't use Vulkan, Direct3D 11 draws.
-- TAA needs a strong graphics card: see the README.
+- TAA needs a strong graphics card: an Intel UHD chip fell from about 41 to 9 frames a second with it in a fight, with
+  both renderers.
 - F3 in the game shows the frame rate and how busy the processor and the graphics card are.
 
 **Picture**
