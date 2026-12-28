@@ -3,9 +3,9 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
-## 0.1.6 (not released yet)
+## 0.1.6
 
-What Wastelander121 made for the TFU2 port, brought over to this one.
+Most of this is Wastelander121's work for the TFU2 port, brought over to this one. Thank you!
 
 **Picture and speed** (by Wastelander121)
 - The graphics card does more of the work now: it cuts, turns away and lights the 3D triangles, and more processor threads
