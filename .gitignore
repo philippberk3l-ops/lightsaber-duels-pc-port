@@ -24,8 +24,8 @@ __pycache__/
 *.bmp
 *.png
 *.jpg
-# (the one picture on the project page)
-!docs/screenshots.jpg
+# (the pictures on the project page)
+!docs/screenshots/*.jpg
 sys/
 files/
 disc/

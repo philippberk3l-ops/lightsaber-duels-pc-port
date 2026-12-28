@@ -8,6 +8,7 @@
 
 <p align="center">
   <b><a href="https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/releases/latest">Download</a></b> ·
+  <a href="#screenshots">Screenshots</a> ·
   <a href="#play-in-three-steps">Install</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#something-not-working">Help</a> ·
@@ -18,14 +19,38 @@
 
 Play **Star Wars: The Clone Wars - Lightsaber Duels** as a native Windows program. Saber locks, Force powers and strikes are all on buttons. It's a work in progress: not every part has been played through yet.
 
-<p align="center"><img src="docs/screenshots.jpg" alt="Nine screenshots of duels in four arenas: Anakin against Ventress and Dooku, Obi-Wan against Dooku and Grievous" width="100%"></p>
-<p align="center"><sub>Screenshots taken while playing the port, version 0.1.6. The characters and arenas shown belong to Lucasfilm and Disney.</sub></p>
-
 > [!IMPORTANT]
 > **You need your own copy of the game.** No game files are included, and none will ever be provided.
 >
 > - **No game data is included.**
 > - **The port extracts nothing.** You extract your disc once with Dolphin. The game's archives stay packed after that: the port reads them in place and never changes them.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/teth.jpg"><img src="docs/screenshots/teth.jpg" alt="Anakin Skywalker vs. Asajj Ventress, Teth Castle Dungeon" width="100%"></a><br>
+      <b>Teth Castle Dungeon</b><br><sub>Anakin Skywalker vs. Asajj Ventress</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/tatooine.jpg"><img src="docs/screenshots/tatooine.jpg" alt="Anakin Skywalker vs. Count Dooku, Tatooine desert" width="100%"></a><br>
+      <b>Tatooine desert</b><br><sub>Anakin Skywalker vs. Count Dooku</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/tranquility.jpg"><img src="docs/screenshots/tranquility.jpg" alt="Obi-Wan Kenobi vs. Count Dooku, The Tranquility" width="100%"></a><br>
+      <b>The Tranquility</b><br><sub>Obi-Wan Kenobi vs. Count Dooku</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/screenshots/malevolence.jpg"><img src="docs/screenshots/malevolence.jpg" alt="Obi-Wan Kenobi vs. General Grievous, The Malevolence" width="100%"></a><br>
+      <b>The Malevolence</b><br><sub>Obi-Wan Kenobi vs. General Grievous</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center"><sub>Taken while playing version 0.1.6 at 1920 x 1080. Click a picture to see it in full size. The characters and arenas belong to Lucasfilm and Disney.</sub></p>
 
 ## Play in three steps
 
