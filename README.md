@@ -154,4 +154,8 @@ This is an unofficial fan project. It is not affiliated with, endorsed by or spo
 
 This repository holds only original source code: the translator, the runtime it writes, the launcher window and the builder. It contains no game code, no game data and no assets from the game, and it gives no way to get them. To use it, you must own the game and extract it from your own disc yourself. Do not ask for game files, and do not share them in this repository's issues or pull requests.
 
+It's free, made by a fan for fun, and not meant to replace the original game or to harm anyone.
+
+**For rights holders:** if Nintendo, Lucasfilm, Disney or any other rights holder has a problem with this project, please [open an issue](https://github.com/philippberk3l-ops/lightsaber-duels-pc-port/issues). I'll take it down.
+
 The port is provided as it is, with no warranty of any kind.

@@ -58,4 +58,6 @@ LEGAL: not affiliated with, endorsed by or sponsored by Lucasfilm, LucasArts, Di
 holder. Star Wars, The Clone Wars and all related names and marks belong to their owners. Wii is a trademark of
 Nintendo. This release holds only original code (the launcher window, the builder and the translator). It contains no game
 code, game data or assets. Provided as it is, with no warranty.
+RIGHTS HOLDERS: if Nintendo, Lucasfilm, Disney or any other rights holder has a problem with this project, please open an issue
+at github.com/philippberk3l-ops/lightsaber-duels-pc-port/issues. I'll take it down.
 Source code: github.com/philippberk3l-ops/lightsaber-duels-pc-port
