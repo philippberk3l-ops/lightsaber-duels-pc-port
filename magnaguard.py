@@ -1,0 +1,411 @@
+"""Test: the MagnaGuard as a full fighter in Anakin's place.
+
+Reads your own disc (files/data_wi.rkv) and writes native_magnaguard.bin beside the game: one ready-made fighter pack
+per Anakin costume. The game lays it over the real pack while F6 is on; nothing on the disc is changed, and nothing
+from the game is part of this file.
+
+What is his own: the body, the staff, and every move that MOVES below names. What is borrowed: all other moves are
+Anakin's, bone by bone (both skeletons use the same bone names and the same T-pose, so the turns fit as they are).
+"""
+import math
+import os
+import struct
+import zlib
+
+ANA, MAG, WEAPON = "ANA_Anakin", "MAG_MagnaGuard", "W001_AnakinSaber"
+ONE = 16383.0
+
+
+def u32(b, o): return struct.unpack_from(">I", b, o)[0]
+def text(b, o): return b[o:b.index(b"\0", o)].decode("latin1")
+def pad(b, n): return b + b"\0" * (-len(b) % n)
+
+
+class Rkv:
+    """The big archive: names, places and sizes (little end first)."""
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        h = self.f.read(28)
+        n, nl = struct.unpack_from("<II", h, 4)
+        meta = struct.unpack_from("<I", h, 0x14)[0]
+        self.f.seek(meta)
+        d = self.f.read(n * 20 + nl)
+        self.e = {}
+        for i in range(n):
+            nm, _, size, off, crc = struct.unpack_from("<5I", d, i * 20)
+            q = n * 20 + nm
+            self.e[d[q:d.index(b"\0", q)].decode("latin1").lower()] = (off, size, crc)
+
+    def get(self, name):
+        off, size, _ = self.e[name.lower()]
+        self.f.seek(off)
+        return self.f.read(size)
+
+
+# ---------------------------------------------------------------- moves: .anm (keys) and .ang (table of turns and places)
+
+class Anim:
+    """Bones with keys (frame, place or None, turn) - places as the game's 8 bytes, turns as 4 numbers."""
+    def __init__(self, anm, ang):
+        self.raw, self.frames, self.bones = anm, struct.unpack_from(">H", anm, 6)[0], []
+        cell = lambda i: ang[16 + 8 * i:24 + 8 * i]
+        for i in range(anm[4]):
+            o = 0x20 + 32 * i
+            *head, nm, count, parent, flag, at, kind = struct.unpack_from(">fffIIHBBII", anm, o)
+            keys = []
+            for k in range(count):
+                if kind == 512:
+                    f, x, y, z = struct.unpack_from(">Hhhh", anm, at + 8 * k)
+                    keys.append((f, None, (x, y, z, round(math.sqrt(max(0.0, ONE * ONE - x * x - y * y - z * z)))), None))
+                elif kind == 256:
+                    f, q = struct.unpack_from(">HH", anm, at + 4 * k)
+                    keys.append((f, None, struct.unpack(">4h", cell(q)), None))
+                elif kind == 0:
+                    f, p, q, s = struct.unpack_from(">4H", anm, at + 8 * k)
+                    keys.append((f, cell(p), struct.unpack(">4h", cell(q)), cell(s)))
+                else:
+                    raise ValueError("unknown kind of keys %d" % kind)
+            self.bones.append(dict(name=text(anm, nm), head=head, parent=parent, flag=flag, kind=kind, keys=keys))
+        self.by = {b["name"]: b for b in self.bones}
+
+    def at(self, bone, frame):
+        k = self.by[bone]["keys"]
+        return max((x for x in k if x[0] <= frame), key=lambda x: x[0])
+
+
+NOTHING, SCALE1 = bytes(8), bytes.fromhex("0000000000003def")
+
+
+def write_anim(bones, frames, name_tail):
+    cells, table = {NOTHING: 0}, [NOTHING]
+    def cell(b):
+        if b not in cells:
+            cells[b] = len(table)
+            table.append(b)
+        return cells[b]
+    still = struct.pack(">4h", 0, 0, 0, 16383)
+    cell(still); cell(SCALE1)
+    # the turns 0 and 2 are fixed places in the game's own tables: nothing, no turn, size 1
+    kinds = {512: [], 256: [], 0: []}
+    data, heads, at = b"", [], 0x20 + 32 * len(bones)
+    parts = []
+    for b in bones:
+        keys = b["keys"]
+        kind = 0 if any(k[1] is not None for k in keys) else 256 if len({k[2] for k in keys}) * 3 < len(keys) * 1 else 512
+        out = bytearray()
+        for f, p, q, s in keys:
+            if kind == 0:
+                out += struct.pack(">4H", f, cell(p or NOTHING), cell(struct.pack(">4h", *q)), cell(s or SCALE1))
+            elif kind == 256:
+                out += struct.pack(">HH", f, cell(struct.pack(">4h", *q)))
+            else:
+                x, y, z, w = q
+                out += struct.pack(">Hhhh", f, *((-x, -y, -z) if w < 0 else (x, y, z)))
+        parts.append(bytes(out))
+        heads.append((kind, at, len(keys)))
+        at += len(out)
+    if len(table) > 65535:
+        raise ValueError("too many turns: %d" % len(table))
+    names, name_at = bytearray(), at
+    body = bytearray()
+    for b, (kind, a, n) in zip(bones, heads):
+        body += struct.pack(">fffIIHBBII", *b["head"], name_at + len(names), n, b["parent"], b["flag"], a, kind)
+        names += b["name"].encode() + b"\0"
+    names += b"\0" * (-(name_at + len(names)) % 4)
+    tail = name_at + len(names)
+    head = b"3MNA" + bytes([len(bones), 1]) + struct.pack(">H", frames) + bytes(12) + struct.pack(">I", tail) + bytes(8)
+    anm = head[:0x20] + bytes(body) + b"".join(parts) + bytes(names) + name_tail
+    return anm, b"ANG3" + bytes(12) + b"".join(table)
+
+
+GRIP = ["z_A000_R_%s%02d" % (f, i) for f in ("Index", "Middle", "Ring", "Pinky", "Thumb", "SecondThumb") for i in (1, 2, 3)]
+IDLE = 240                                                # a frame of his AttackIdle: how he holds the staff
+
+
+def merge(ana, mag):
+    """His skeleton, Anakin's frames first (same numbers as before), then his own."""
+    off, bones = ana.frames, []
+    for m in mag.bones:
+        nm, a = m["name"], ana.by.get(m["name"])
+        hold = mag.at(nm, IDLE)
+        if nm in GRIP or a is None:
+            first = m["keys"][0]
+            keys = [first, (1,) + first[1:], (2,) + hold[1:], (off - 1,) + hold[1:]]
+        elif nm == "z_A000_R_Prop1":                       # the staff: turned like Anakin's sword, held where his own hand is
+            keys = [k if k[0] < 2 else (k[0], hold[1], k[2], k[3]) for k in a["keys"]]
+        else:
+            keys = list(a["keys"])
+        own = [(k[0] + off,) + k[1:] for k in m["keys"]]
+        if any(k[1] is not None for k in keys + own):
+            keys = [(f, p or NOTHING, q, s or SCALE1) for f, p, q, s in keys + own]
+        else:
+            keys = keys + own
+        bones.append(dict(name=nm, head=m["head"], parent=m["parent"], flag=m["flag"], keys=keys))
+    return bones, off + mag.frames, off
+
+
+# ---------------------------------------------------------------- .bbi: which frames a move has, and what happens in them
+
+class Bbi:
+    def __init__(self, b):
+        self.b, self.moves = b, []
+        for i in range(struct.unpack_from(">H", b, 0x40)[0]):
+            v = struct.unpack_from(">IHHHHHHIHHIIIIII", b, 0x48 + 48 * i)
+            ev = lambda at, n: [(text(b, u32(b, at + 16 * k)),) + struct.unpack_from(">HHIHH", b, at + 16 * k + 4) for k in range(n)]
+            self.moves.append(dict(i=i, name=text(b, v[0]), len=v[1], loop=v[3], a=v[4], z=v[5], acts=ev(v[7], v[6]), sounds=ev(v[10], v[8])))
+        self.by = {m["name"]: m for m in self.moves}
+
+
+def write_bbi(ana, change):
+    """Anakin's list, with the entries in `change` pointing somewhere else; their events go to the end."""
+    b, words = bytearray(pad(ana.b, 16)), {}
+    def word(s):
+        if s not in words:
+            words[s] = len(b)
+            b.extend(s.encode() + b"\0")
+        return words[s]
+    for name, c in change.items():
+        for kind, a, z in c["acts"]: word(kind)
+        for kind, a in c["sounds"]: word(kind)
+    b.extend(bytes(-len(b) % 16))
+    for name, c in change.items():
+        m = ana.by[name]
+        acts, at0 = b"".join(struct.pack(">IIII", words[k], a, 0xFFFFFFFF, z) for k, a, z in c["acts"]), len(b)
+        sounds = b"".join(struct.pack(">IIII", words[k], 0x10000 | a, 0xFFFFFFFF, a) for k, a in c["sounds"])
+        b.extend(acts + sounds)
+        s_at, end = at0 + len(acts), len(b)
+        o = 0x48 + 48 * m["i"]
+        struct.pack_into(">HHHHHHIHHIIIIII", b, o + 4, c["z"] - c["a"], 0, m["loop"], c["a"], c["z"], len(c["acts"]), at0,
+                         len(c["sounds"]), 0, s_at, 0, end, 0, at0, 0)
+    return bytes(b)
+
+
+# Anakin's move: (his move, first frame, last frame, [windows in which the staff hits]); frames as in his own list.
+SWING, SPIN = "AnakinSaberStrikeHoz", "AnakinSaberStrikeVert"
+MOVES = {
+    "AttackIdle01": ("AttackIdle", 230, 269, []),
+    "BlockHoz1": ("BlockHoz1", 1040, 1063, []),
+    "BlockVert1": ("BlockVert1", 1090, 1113, []),
+    "Combo_B": ("Attack_String02", 430, 478, [(440, 446), (456, 462), (466, 472)]),
+    "Combo_B_Return": ("Attack_String02", 478, 492, []),
+    "Combo_F": ("Attack_String03", 530, 590, [(533, 538), (551, 557), (566, 570), (581, 586)]),
+    "Combo_F_Return": ("Attack_String03", 590, 612, []),
+    "Combo_D": ("Attack_String05", 750, 832, [(752, 757), (766, 771), (784, 790), (796, 800), (817, 821), (825, 830)]),
+    "Combo_D_Return": ("Attack_String05", 832, 860, []),
+    "StrafeBack": ("StrafeBack", 1980, 2010, []), "StrafeForward": ("StrafeForward", 2030, 2060, []),
+    "StrafeLeft": ("StrafeLeft", 2080, 2104, []), "StrafeRight": ("StrafeRight", 2130, 2154, []),
+    "FlinchBackSmall": ("FlinchBackSmall", 1590, 1605, []), "FlinchBackLarge": ("FlinchBackLarge", 1550, 1570, []),
+    "FlinchForwardLarge": ("FlinchForwardLarge", 2722, 2740, []),
+    "AttackIdle_Turn_Left": ("TurnLeft", 2310, 2341, []), "AttackIdle_Turn_Right": ("TurnRight", 2370, 2401, []),
+    "Win_Taunt": ("Victory_Pose", 2430, 2525, []),
+}
+HEAR = {"MGStaffSpin": SPIN, "MGStaffMelee": SWING, "MGStepLeft": "AnakinStepLeft", "MGStepRight": "AnakinStepRight", "MGLand": "AnakinLand"}
+
+
+def changes(ana, mag, off):
+    out = {}
+    for name, (his, a, z, hits) in MOVES.items():
+        if name not in ana.by or his not in mag.by:
+            raise ValueError("no such move: %s = %s" % (name, his))
+        acts = [("rSaberAttack", x + off, y + off) for x, y in hits]
+        if name == "AttackIdle01":
+            acts = [("rSaberOn", 0xFFFE, 0xFFFFFFFE)]
+        sounds = sorted((HEAR[e[0]], e[2] + off) for e in mag.by[his]["sounds"] if e[0] in HEAR and a <= e[2] <= z)
+        out[name] = dict(a=a + off, z=z + off, acts=acts, sounds=sounds)
+    return out
+
+
+# ---------------------------------------------------------------- the body: a place for the weapon
+
+def body(mdl, prop):
+    """r_Melee01 becomes r_Weapon01, in his fist: that is where the game hangs a fighter's weapon."""
+    b = bytearray(pad(mdl, 4))
+    n, table = struct.unpack_from(">H", b, 0x0A)[0], u32(b, 0x58)
+    for k in range(n):
+        o = u32(b, table + 4 * k)
+        if text(b, u32(b, o + 16)) == "r_Melee01":
+            struct.pack_into(">4f", b, o, *prop, 2.46)
+            b[o + 20] = 76                                # z_A000_R_Prop1
+            struct.pack_into(">I", b, o + 16, len(b))
+            b.extend(b"r_Weapon01\0\0")
+            return bytes(b)
+    raise ValueError("no r_Melee01")
+
+
+# ---------------------------------------------------------------- the weapon: lightning on both ends of the staff
+
+STAFF = 0                                                 # the staff is the first part of his body
+ENDS = [(-80.0, -56.0), (62.0, 87.0)]                     # along the staff, from his fist: where the lightning burns
+PURPLE = [(205, 110, 255, 255), (150, 60, 255, 255), (235, 190, 255, 255)]
+
+
+def part(g, o):
+    """One part of a .mdg: its header and the four blocks (drawing list, colours, places, texture places)."""
+    h, at, out = struct.unpack_from(">HHHHHHI4I", g, o), o + 32, []
+    for n in h[7:]:
+        out.append(g[at:at + n])
+        at += n
+    return h, out
+
+
+def staff_line(mdl, mdg, hand):
+    """Two points on the middle of the staff, seen from his fist: it does not lie quite straight in his hand."""
+    n = struct.unpack_from(">H", mdl, 6)[0]
+    tab = u32(mdl, 0x68)
+    o = next(u32(mdl, tab + 4 * i) for i in range(STAFF, 99, 1) if u32(mdl, tab + 4 * i))
+    po = part(mdg, o)[1][2]
+    pts = [p for p in (struct.unpack_from(">3f", po, 12 * k) for k in range(len(po) // 12)) if p != (0.0, 0.0, 0.0)]
+    pts = [tuple(a - b for a, b in zip(p, hand)) for p in pts]
+    mid = lambda q: tuple(sum(p[i] for p in q) / len(q) for i in range(3))
+    zs = sorted(p[2] for p in pts)
+    low, high = [p for p in pts if p[2] < zs[0] + 25], [p for p in pts if p[2] > zs[-1] - 25]
+    a, b = mid(low), mid(high)
+    return lambda z: tuple(a[i] + (b[i] - a[i]) * (z - a[2]) / (b[2] - a[2]) for i in range(3))
+
+
+def lightning(line):
+    """Crossed strips and a tube of lightning around each end, drawn from both sides."""
+    strips = []                                           # each: [(place, colour, (u, v))...]
+    for e, (z0, z1) in enumerate(ENDS):
+        for k in range(4):                                # four arcs are side by side in the picture: one for each strip
+            w, r = math.pi * k / 4 + 0.3 * e, 10.0
+            c, s = r * math.cos(w), r * math.sin(w)
+            st = []
+            for i in range(5):
+                t = i / 4
+                x, y, z = line(z0 - 4 + (z1 - z0 + 8) * t)
+                u = 0.25 * k
+                st += [((x - c, y - s, z), k % 3, (u, t)), ((x + c, y + s, z), k % 3, (u + 0.25, t))]
+            strips.append(st)
+        for turn, r, col in ((1, 4.5, 2), (-1, 6.5, 0)):
+            st = []
+            for i in range(9):
+                w = 2 * math.pi * i / 8
+                for t, z in ((0.0, z0), (1.0, z1)):
+                    x, y, z = line(z)
+                    st.append(((x + r * math.cos(w), y + r * math.sin(w), z), col, (turn * i / 8 + 0.4 * e + 1, t)))
+            strips.append(st)
+    return strips
+
+
+def write_part(strips, colours, mat):
+    place, uv, dl = [], [], bytearray()
+    for st in strips:
+        for back in (0, 1):
+            q = st if not back else [st[i ^ 1] for i in range(len(st))]
+            dl += struct.pack(">BH", 0x98, len(q))
+            for p, c, t in q:
+                if p not in place: place.append(p)
+                if t not in uv: uv.append(t)
+                dl += struct.pack(">HbbbHH", place.index(p), 0, 0, 64, c, uv.index(t))
+    n = sum(len(x) for x in strips) * 2
+    full = lambda b: b + bytes(-len(b) % 32)
+    blocks = [full(bytes(dl) + b"\0"), full(b"".join(bytes(c) for c in colours)), full(b"".join(struct.pack(">3f", *p) for p in place)),
+              full(b"".join(struct.pack(">2h", *(round(4096 * x) for x in t)) for t in uv))]
+    return struct.pack(">HHHHHHI4I", n, len(place), 2, len(strips) * 2, 0xFFFF, mat, 0, *map(len, blocks)) + b"".join(blocks), place
+
+
+def weapon(mdl, mdg, line, material="MagnaGuardElectricity"):
+    """Anakin's weapon with lightning instead of the blade, and without the hilt."""
+    m, tab, subs = bytearray(pad(mdl, 4)), u32(mdl, 0x68), u32(mdl, 0x50)
+    n_sub = struct.unpack_from(">H", mdl, 6)[0]
+    names = [text(mdl, u32(mdl, subs + 64 * i + 0x30)) for i in range(n_sub)]
+    blade, hilt = names.index("M_Blade"), names.index("M_Hilt")
+    mats = u32(mdl, 0x54)
+    mat = next(i for i in range(2) if text(mdl, u32(mdl, mats + 4 * i)) == "LSBlade")
+    first = min(u32(mdl, tab + 4 * i) for i in range(4) if u32(mdl, tab + 4 * i))
+    d, place = write_part(lightning(line), PURPLE, struct.unpack_from(">H", mdg, u32(mdl, tab + 4 * (mat * n_sub + blade)) + 10)[0])
+    tail_ptr = next(o for o in range(u32(mdl, 0x60), len(mdl) - 8, 4) if 0x1000 < u32(mdl, o + 4) < len(mdg) and u32(mdl, o + 4) % 32 == 0
+                    and u32(mdl, o) and text(mdl, u32(mdl, o)).startswith("S_"))
+    tail = u32(mdl, tail_ptr + 4)
+    g = mdg[:first] + d + mdg[tail:]
+    struct.pack_into(">I", m, tail_ptr + 4, first + len(d))
+    for i in range(4):
+        struct.pack_into(">I", m, tab + 4 * i, 0)
+    struct.pack_into(">I", m, tab + 4 * (mat * n_sub + blade), first)
+    struct.pack_into(">I", m, mats + 4 * mat, len(m))
+    m.extend(material.encode() + b"\0")
+    lo, hi = [min(p[i] for p in place) for i in range(3)], [max(p[i] for p in place) for i in range(3)]
+    for o in (0x30, subs + 64 * blade):                   # how big it is, else it vanishes at the edge of the picture
+        struct.pack_into(">7f", m, o, *lo, max(map(abs, lo + hi)) + 10, *(b - a for a, b in zip(lo, hi)))
+    n, refs = struct.unpack_from(">H", m, 0x0A)[0], u32(m, 0x58)
+    for k in range(n):                                    # the trail and the hits: the whole staff
+        o = u32(m, refs + 4 * k)
+        struct.pack_into(">3f", m, o, *line(ENDS[0][0] if "Tip" in text(m, u32(m, o + 16)) else ENDS[1][1]))
+    return pad(bytes(m), 32), pad(g, 32)
+
+
+# ---------------------------------------------------------------- the pack
+
+def pack(old, parts, drop):
+    """A new pack of the same size: the parts keep the sizes and checksums of the ones they stand for in its table (the game
+    compares those with the big archive and else throws the part away), but lie where there is room."""
+    n, nl = struct.unpack_from("<II", old, 4)
+    meta = struct.unpack_from("<I", old, 0x14)[0]
+    ent, names = [struct.unpack_from("<5I", old, meta + 20 * i) for i in range(n)], old[meta + 20 * n:meta + 20 * n + nl]
+    out, rows, at = bytearray(len(old)), [], (meta + 20 * n + nl + 127) & ~127
+    out[:meta] = old[:meta]
+    left = dict(parts)
+    for nm, x, size, off, crc in sorted(ent, key=lambda e: e[3]):
+        s = names[nm:names.index(b"\0", nm)].decode("latin1").lower()
+        if s in drop:
+            continue
+        d = left.pop(s, None)
+        if d is None:
+            d = old[off:off + size]
+        if at + len(d) > len(old):
+            raise ValueError("the pack is full")
+        out[at:at + len(d)] = d
+        rows.append((nm, x, size, at, crc))
+        at = (at + max(len(d), size if s not in parts else 0) + 63) & ~31
+    if left:
+        raise ValueError("not in the pack: %s" % ", ".join(left))
+    order = {e[0]: i for i, e in enumerate(ent)}
+    rows.sort(key=lambda e: order[e[0]])
+    k = len(rows)                                         # fewer entries: the names move up, so the table stays in one piece
+    struct.pack_into("<I", out, 4, k)
+    for i, e in enumerate(rows):
+        struct.pack_into("<5I", out, meta + 20 * i, *e)
+    out[meta + 20 * k:meta + 20 * k + nl] = names
+    return bytes(out), at
+
+
+def make(files, out, say=print):
+    r = Rkv(os.path.join(files, "data_wi.rkv"))
+    ana, mag = Anim(r.get(ANA + ".anm"), r.get(ANA + ".ang")), Anim(r.get(MAG + ".anm"), r.get(MAG + ".ang"))
+    bones, frames, off = merge(ana, mag)
+    nm = u32(mag.raw, 0x14)
+    anm, ang = write_anim(bones, frames, mag.raw[nm:])
+    bbi = write_bbi(Bbi(r.get(ANA + ".bbi")), changes(Bbi(r.get(ANA + ".bbi")), Bbi(r.get(MAG + ".bbi")), off))
+    p = mag.by["z_A000_R_Prop1"]["head"]
+    mdl, mdg = body(r.get(MAG + ".mdl"), p[:3]), r.get(MAG + ".mdg")
+    say("moves %d + %d bytes (Anakin %d + %d), %d frames; list %d" % (len(anm), len(ang), len(r.get(ANA + ".anm")), len(r.get(ANA + ".ang")), frames, len(bbi)))
+    wm, wg = r.get(WEAPON + ".mdl"), r.get(WEAPON + ".mdg")
+    wm, wg = weapon(wm, wg, staff_line(mdl, mdg, p[:3]))
+    packs = []
+    for c in range(1, 6):
+        who = ANA + (str(c) if c > 1 else "")
+        if who.lower() + ".bpk" not in r.e:
+            continue
+        old = r.get(who + ".BPK")
+        n, nl = struct.unpack_from("<II", old, 4)
+        meta = struct.unpack_from("<I", old, 0x14)[0]
+        names = [x.decode("latin1").lower() for x in old[meta + 20 * n:meta + 20 * n + nl].split(b"\0") if x]
+        pick = lambda end: next(x for x in ((who + end).lower(), (ANA + end).lower()) if x in names)
+        parts = {pick(".anm"): anm, pick(".ang"): ang, pick(".bbi"): bbi, pick(".mdl"): mdl, pick(".mdg"): mdg,
+                 WEAPON.lower() + ".mdl": wm, WEAPON.lower() + ".mdg": wg}
+        drop = {x for x in names if x.endswith("_n.tex")}
+        new, used = pack(old, parts, drop)
+        say("%s: %d of %d bytes used, without %s" % (who, used, len(old), ", ".join(sorted(drop))))
+        packs.append((r.e[who.lower() + ".bpk"][0], new))
+    with open(out + ".tmp", "wb") as f:                   # "MAGP", how many, then: place in the archive, size, the pack
+        f.write(b"MAGP" + struct.pack("<I", len(packs)))
+        for at, d in packs:
+            f.write(struct.pack("<II", at, len(d)) + d)
+    os.replace(out + ".tmp", out)
+    return len(packs)
+
+
+if __name__ == "__main__":
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    make(os.path.join(base, "files"), os.path.join(base, "native_magnaguard.bin"))
