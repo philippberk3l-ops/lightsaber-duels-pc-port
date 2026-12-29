@@ -7082,6 +7082,7 @@ static void gx_pack_find(GxTex *t, uint32_t size)
     t->blade = e->blade;
     /* the skin of the Wii Remote and Nunchuk the tutorial holds up as a model (see gx_draw) */
     t->remote = e->remote = (t->w == 256 && t->h == 256 && t->fmt == 14 && (h == 0x3D8C5718DA5EF59Dull || h == 0x58B03D144EC7FB1Full));
+    if (t->w == 512 && t->h == 128 && t->fmt == 6 && h == 0x388BF8FDDC967059ull) t->remote = e->remote = 2;   /* the health bars */
     gx_pack_n++;
     snprintf(path, sizeof path, "%s/%s", gx_pack_dir, name);
     /* The game makes the same picture again for each screen (a new place in memory), and a video a new one
@@ -9635,6 +9636,7 @@ static volatile int ptr_ring_hide;                         /* the launcher's poi
                                                               pointer ring (a flat 64 x 64 picture drawn with depth, the blue ring it puts
                                                               where the Remote points) is left out */
 static unsigned long long ptr_rings_hidden, remotes_hidden;
+static uint64_t hud_seen;                                 /* when the health bars were last drawn */
 static int bind_ready;
 static int icon_set;
 /* Helpers for the points of a big draw: each point is worked out from the same settings, alone, so the new points of a
@@ -9762,7 +9764,8 @@ static void gx_draw(uint8_t op, const uint8_t *p, unsigned n)
            rectangles get a set-up without it (the next draw makes its own again) */
         G.cull = 0; gx_rec_state(); gx_dirty = 1;
     }
-    if (G.tex[0].remote && icon_set != 3 && bind_ready) { remotes_hidden++; return; }   /* nobody holds one here: the tutorial's model of it stays out (the words and symbols say what to press) */
+    if (G.tex[0].remote == 2) __atomic_store_n(&hud_seen, tb_now(), __ATOMIC_RELAXED);
+    if (G.tex[0].remote == 1 && icon_set != 3 && bind_ready) { remotes_hidden++; return; }   /* nobody holds one here: the tutorial's model of it stays out (the words and symbols say what to press) */
     if (ptr_ring_hide && TFU2_PAD && xf_reg[0x26] == 1 && G.blend && G.tex[0].fmt == 6 && G.tex[0].w == 64 && G.tex[0].h == 64 && !G.tex[0].copied) {
         /* anything of this kind - the pointer's ring (a quad drawn with depth), the ring and cursor a grip shows (two triangles
            or a quad, without depth) - except the HUD's own two 64 x 64 pieces, known by where they start: (19, 21) and (218, 30)
@@ -11542,15 +11545,15 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29DE66E4u, 60, 0xCD2CEC135E4737F6ull, " "},
     {0x29DE6743u, 42, 0xCBF595A9E2DF99C4ull, " "},
     {0x29DE6DEBu, 58, 0x6626A5E61A83684Cull, "Premi \206 per colpire l'avversario."},
-    {0x29DE6EA5u, 42, 0xF9D69E48C48E0FA6ull, "Fendente a destra: \210 destra + \206"},
-    {0x29DE6EE4u, 44, 0xAF5A555974C1C5B0ull, "Fendente a sinistra: \210 sinistra + \206"},
-    {0x29DE6F25u, 41, 0x7E416FFBD73CB9C1ull, "Fendente in alto: \210 alto + \206"},
-    {0x29DE6F63u, 42, 0x6487E9B8876046B7ull, "Fendente in basso: \210 basso + \206"},
+    {0x29DE6EA5u, 42, 0xF9D69E48C48E0FA6ull, "Fendente a destra: \207 destra + \206"},
+    {0x29DE6EE4u, 44, 0xAF5A555974C1C5B0ull, "Fendente a sinistra: \207 sinistra + \206"},
+    {0x29DE6F25u, 41, 0x7E416FFBD73CB9C1ull, "Fendente in alto: \207 alto + \206"},
+    {0x29DE6F63u, 42, 0x6487E9B8876046B7ull, "Fendente in basso: \207 basso + \206"},
     {0x29DE6FA2u, 47, 0x4B9FD8AE53131CE5ull, "Premi @ per un affondo."},
     {0x29DE6FE4u, 88, 0xFEAD7F8F8B8C2F67ull, "Tieni premuto \203 e premi \206 per eseguire un Fendente della Forza."},
-    {0x29DE7105u, 109, 0x4F1F8151392D85C5ull, "Colpisci con \210 in queste direzioni per eseguire una combo: sinistra, destra, sinistra, gi\303\271."},
+    {0x29DE7105u, 109, 0x4F1F8151392D85C5ull, "Colpisci con \207 in queste direzioni per eseguire una combo: sinistra, destra, sinistra, gi\303\271."},
     {0x29DE7185u, 68, 0x06D3D146F213A662ull, "Tieni premuto \203 per caricare e poi premi \206."},
-    {0x29DE72AAu, 138, 0x5A3B71DBE416C341ull, "Tieni premuto \201 e colpisci con \210 nella direzione opposta all'avversario nell'istante in cui attacca per parare il colpo."},
+    {0x29DE72AAu, 138, 0x5A3B71DBE416C341ull, "Tieni premuto \201 e colpisci con \207 nella direzione opposta all'avversario nell'istante in cui attacca per parare il colpo."},
     {0x29DE7347u, 133, 0xC2815AEAA5C7174Aull, "Premi \202 per afferrare un oggetto e lanciarlo con la Forza contro l'avversario."},
     {0x29DE73DFu, 36, 0xFE25634994DFD2C2ull, "Premi \211."},
     {0x29DE746Fu, 46, 0xFA58342D0A48132Full, "Usa Corsa della Forza e poi premi \211."},
@@ -11558,7 +11561,7 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29DE7594u, 30, 0xD9CE472F7B534961ull, "\203 + \206"},
     {0x29DE7606u, 46, 0xD95541E3D2738947ull, "\203 + \206 quando sei pronto"},
     {0x29DE7727u, 24, 0xE99C15FBDA403937ull, "\202"},
-    {0x29DE7795u, 30, 0xC591DBBF36ECA724ull, "\211"},
+    {0x29DE7795u, 30, 0xC591DBBF36ECA724ull, "\204"},
     {0x29DE8880u, 40, 0x160D47064302F2DFull, "Collega il controller %d"},
     {0x29DE88C2u, 51, 0x85CA00F79027ADA2ull, "Collega un controller per ogni giocatore."},
     {0x29DE8912u, 42, 0xF7C9329876A6FE2Aull, "Ricollega il controller %d"},
@@ -11568,15 +11571,15 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29E07BF1u, 66, 0x1E4BA60D18AA2780ull, " "},
     {0x29E07C56u, 65, 0xBE3E5E67F3B35E83ull, " "},
     {0x29E08357u, 66, 0xAC08555E2356491Bull, "Appuyez sur \206 pour attaquer votre adversaire."},
-    {0x29E0843Eu, 57, 0x57E0A2A639F4E8F8ull, "Coup \303\240 droite : \210 vers la droite + \206"},
-    {0x29E0848Cu, 57, 0x922DB093D366981Eull, "Coup \303\240 gauche : \210 vers la gauche + \206"},
-    {0x29E084DAu, 55, 0x11627917CBBBF1B7ull, "Coup vers le haut : \210 haut + \206"},
-    {0x29E08526u, 54, 0xEF5FC6FAF920902Full, "Coup vers le bas : \210 bas + \206"},
+    {0x29E0843Eu, 57, 0x57E0A2A639F4E8F8ull, "Coup \303\240 droite : \207 vers la droite + \206"},
+    {0x29E0848Cu, 57, 0x922DB093D366981Eull, "Coup \303\240 gauche : \207 vers la gauche + \206"},
+    {0x29E084DAu, 55, 0x11627917CBBBF1B7ull, "Coup vers le haut : \207 haut + \206"},
+    {0x29E08526u, 54, 0xEF5FC6FAF920902Full, "Coup vers le bas : \207 bas + \206"},
     {0x29E08571u, 55, 0x252AE59D4C5A37CAull, "Appuyez sur @ pour un coup d'estoc."},
     {0x29E085BBu, 104, 0x6583CE9BF21AA509ull, "Maintenez enfonc\303\251 \203 et appuyez sur \206 pour effectuer une Attaque de Force au sabre."},
-    {0x29E08704u, 119, 0xC67E27910D57751Full, "Frappez avec \210 dans ces directions pour effectuer un combo : gauche, droite, gauche, bas."},
+    {0x29E08704u, 119, 0xC67E27910D57751Full, "Frappez avec \207 dans ces directions pour effectuer un combo : gauche, droite, gauche, bas."},
     {0x29E0878Eu, 83, 0x59961DFC12AB2934ull, "Apr\303\250s avoir recharg\303\251, maintenez enfonc\303\251 \203 et appuyez sur \206."},
-    {0x29E088E8u, 153, 0x4C959370011B89C6ull, "Maintenez enfonc\303\251 \201 et frappez avec \210 dans la direction oppos\303\251e \303\240 votre adversaire quand celui-ci attaque, pour contrer ses coups."},
+    {0x29E088E8u, 153, 0x4C959370011B89C6ull, "Maintenez enfonc\303\251 \201 et frappez avec \207 dans la direction oppos\303\251e \303\240 votre adversaire quand celui-ci attaque, pour contrer ses coups."},
     {0x29E08994u, 158, 0xAC95FE7FF3A383D3ull, "Appuyez sur \202 pour saisir un objet et le lancer contre l'adversaire avec la Force."},
     {0x29E08A45u, 42, 0x17BEAD2BD483AADAull, "Appuyez sur \211."},
     {0x29E08A82u, 72, 0x4BAA7EF7EC744AD7ull, "De loin, maintenez enfonc\303\251 \203 et avancez vers l'adversaire."},
@@ -11585,7 +11588,7 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29E08C3Cu, 35, 0x3C88FC9CEEA44205ull, "\203 + \206"},
     {0x29E08CB0u, 53, 0x7DF67A685C997A4Cull, "\203 + \206 une fois pr\303\252t"},
     {0x29E08DDDu, 27, 0x47D6D420CE991D80ull, "\202"},
-    {0x29E08E4Fu, 24, 0x157A12D511A8F0C6ull, "\211"},
+    {0x29E08E4Fu, 24, 0x157A12D511A8F0C6ull, "\204"},
     {0x29E09ED0u, 48, 0x78748033DBC559E5ull, "Connectez la manette %d"},
     {0x29E09F1Au, 69, 0x67681378CBBE82D9ull, "Veuillez connecter une manette pour chaque joueur."},
     {0x29E09F7Cu, 71, 0x4313F44D1C386CB8ull, "Veuillez connecter la manette %d."},
@@ -11595,16 +11598,16 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29E297BFu, 71, 0xDEA830B9375A7272ull, " "},
     {0x29E29829u, 59, 0xBF3C3D18240BCD5Aull, " "},
     {0x29E29F5Cu, 56, 0x56EFBEC4022A1EFDull, "Pulsa \206 para atacar al rival."},
-    {0x29E2A028u, 52, 0xDA42B5CB6FFBCEB9ull, "Golpe a la derecha: \210 derecha + \206"},
-    {0x29E2A071u, 54, 0xDCE968702CB1FDBDull, "Golpe a la izquierda: \210 izquierda + \206"},
-    {0x29E2A0BCu, 48, 0x5E432A1CAD13C9F5ull, "Golpe hacia arriba: \210 arriba + \206"},
-    {0x29E2A101u, 47, 0x6D107ACCDC116B3Bull, "Golpe hacia abajo: \210 abajo + \206"},
+    {0x29E2A028u, 52, 0xDA42B5CB6FFBCEB9ull, "Golpe a la derecha: \207 derecha + \206"},
+    {0x29E2A071u, 54, 0xDCE968702CB1FDBDull, "Golpe a la izquierda: \207 izquierda + \206"},
+    {0x29E2A0BCu, 48, 0x5E432A1CAD13C9F5ull, "Golpe hacia arriba: \207 arriba + \206"},
+    {0x29E2A101u, 47, 0x6D107ACCDC116B3Bull, "Golpe hacia abajo: \207 abajo + \206"},
     {0x29E2A145u, 36, 0x88CB28DDDA61428Cull, "Pulsa @ para dar una estocada."},
     {0x29E2A17Cu, 115, 0xC7E0AA15FA1BF3F0ull, "Mant\303\251n pulsado \203 y pulsa \206 para realizar un ataque de Fuerza con el sable l\303\241ser."},
     {0x29E2A26Bu, 59, 0xC7B46A85D96273BCull, "Golpea hacia la izquierda y luego hacia la derecha."},
-    {0x29E2A2B9u, 126, 0x276DC25C3E524DB9ull, "Golpea con \210 en estas direcciones para realizar un combo: izquierda, derecha, izquierda, abajo."},
+    {0x29E2A2B9u, 126, 0x276DC25C3E524DB9ull, "Golpea con \207 en estas direcciones para realizar un combo: izquierda, derecha, izquierda, abajo."},
     {0x29E2A34Au, 86, 0xB32A941ECD155FBFull, "Mant\303\251n pulsado \203 cuando est\303\251 cargado y pulsa \206."},
-    {0x29E2A47Au, 118, 0xF2B5A85A82E747FAull, "Mant\303\251n pulsado \201 y golpea con \210 en la direcci\303\263n opuesta a tu rival cuando ataque para pararlo."},
+    {0x29E2A47Au, 118, 0xF2B5A85A82E747FAull, "Mant\303\251n pulsado \201 y golpea con \207 en la direcci\303\263n opuesta a tu rival cuando ataque para pararlo."},
     {0x29E2A503u, 130, 0x72B580A7929B37F7ull, "Pulsa \202 para agarrar un objeto y lanzarlo con la Fuerza hacia tu adversario."},
     {0x29E2A598u, 37, 0x91559F26A0F3E614ull, "Pulsa \211."},
     {0x29E2A620u, 45, 0x0CCC9D30A5889340ull, "Corre con la Fuerza y luego pulsa \211."},
@@ -11612,7 +11615,7 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29E2A765u, 28, 0x55735FEB86469B08ull, "\203 + \206"},
     {0x29E2A7D6u, 58, 0x39144E8CA620553Cull, "\203 + \206 cuando est\303\251s listo"},
     {0x29E2A908u, 17, 0xAECB3E34275EFD20ull, "\202"},
-    {0x29E2A96Eu, 26, 0x9B6E869E88E43EF1ull, "\211"},
+    {0x29E2A96Eu, 26, 0x9B6E869E88E43EF1ull, "\204"},
     {0x29E2B9F9u, 38, 0xD3A53A72C0057E3Aull, "Conecta el mando %d."},
     {0x29E2BA39u, 56, 0x78DC8DEA1B520D83ull, "Conecta un mando para cada jugador."},
     {0x29E2BA8Eu, 56, 0xBE0F94583E23FC7Bull, "Conecta el mando %d"},
@@ -11622,15 +11625,15 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29E4A6D0u, 42, 0x6779D683580E15DAull, " "},
     {0x29E4A71Du, 44, 0x66EF7B2BACB7113Eull, " "},
     {0x29E4AD6Du, 45, 0xE5E69175E984B8B8ull, "Press \206 to attack your opponent."},
-    {0x29E4AE11u, 42, 0x9D8ECC7A6679A16Bull, "Strike right: \210 right + \206"},
-    {0x29E4AE50u, 41, 0x7C3C37ADC5F9FF54ull, "Strike left: \210 left + \206"},
-    {0x29E4AE8Eu, 44, 0x09B4AF55435191FEull, "Strike upwards: \210 up + \206"},
-    {0x29E4AECFu, 45, 0xC011445F80EB0D19ull, "Strike downwards: \210 down + \206"},
+    {0x29E4AE11u, 42, 0x9D8ECC7A6679A16Bull, "Strike right: \207 right + \206"},
+    {0x29E4AE50u, 41, 0x7C3C37ADC5F9FF54ull, "Strike left: \207 left + \206"},
+    {0x29E4AE8Eu, 44, 0x09B4AF55435191FEull, "Strike upwards: \207 up + \206"},
+    {0x29E4AECFu, 45, 0xC011445F80EB0D19ull, "Strike downwards: \207 down + \206"},
     {0x29E4AF11u, 46, 0x7BC2385BD3D414CBull, "Press @ to stab."},
     {0x29E4AF52u, 68, 0xEFD7FFB07988B3C3ull, "Hold \203 and press \206 to perform a Force Lightsaber Attack"},
-    {0x29E4B04Au, 94, 0x3E2B5D5B60D5A715ull, "Strike in these directions with \210 to perform a combo: left, right, left, down."},
+    {0x29E4B04Au, 94, 0x3E2B5D5B60D5A715ull, "Strike in these directions with \207 to perform a combo: left, right, left, down."},
     {0x29E4B0BBu, 45, 0x74F181DAE8967914ull, "When charged, hold \203 and press \206."},
-    {0x29E4B1B1u, 111, 0xCEB7CF5127E64FDEull, "Hold \201 and strike with \210 in the opposite direction of your opponent, just as they attack, to parry them."},
+    {0x29E4B1B1u, 111, 0xCEB7CF5127E64FDEull, "Hold \201 and strike with \207 in the opposite direction of your opponent, just as they attack, to parry them."},
     {0x29E4B233u, 96, 0x8E084BF8239A634Eull, "Press \202 to grip an object and Force Throw it at your opponent."},
     {0x29E4B2A6u, 29, 0x9B04905A56B6B983ull, "Press \211."},
     {0x29E4B31Cu, 36, 0x7164BC05859CB1C1ull, "Force Run and then press \211"},
@@ -11638,7 +11641,7 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29E4B437u, 26, 0x4C286BD4116AE2B7ull, "\203 + \206"},
     {0x29E4B4A4u, 33, 0xF1ECCCBD77E10383ull, "\203 + \206 when ready"},
     {0x29E4B59Fu, 20, 0x4CCAD5A28FE32635ull, "\202"},
-    {0x29E4B607u, 28, 0xCC60193C45FDD3ACull, "\211"},
+    {0x29E4B607u, 28, 0xCC60193C45FDD3ACull, "\204"},
     {0x29E4C564u, 32, 0x2C5F24C494C1EF90ull, "Connect controller %d"},
     {0x29E4C59Eu, 55, 0x34CF0643D6B8E35Aull, "Please connect a controller for each player."},
     {0x29E4C5F2u, 52, 0xF9995F5723270FF2ull, "Please connect controller %d"},
@@ -11648,15 +11651,15 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29E6B2A6u, 78, 0x6F35229C17026A78ull, " "},
     {0x29E6B317u, 81, 0x828AF4E829109DFFull, " "},
     {0x29E6B9ECu, 47, 0xAA05C6C4A64D79C1ull, "Dr\303\274cke \206, um anzugreifen."},
-    {0x29E6BAAEu, 43, 0x9FD1B881406D8CC6ull, "Schlag rechts: \210 nach rechts + \206"},
-    {0x29E6BAEEu, 42, 0xDDEB1ED437A1641Eull, "Schlag links: \210 nach links + \206"},
-    {0x29E6BB2Du, 41, 0xAC962F7A4FA04095ull, "Schlag oben: \210 nach oben + \206"},
-    {0x29E6BB6Bu, 42, 0xDFF1F951366F070Full, "Schlag unten: \210 nach unten + \206"},
+    {0x29E6BAAEu, 43, 0x9FD1B881406D8CC6ull, "Schlag rechts: \207 nach rechts + \206"},
+    {0x29E6BAEEu, 42, 0xDDEB1ED437A1641Eull, "Schlag links: \207 nach links + \206"},
+    {0x29E6BB2Du, 41, 0xAC962F7A4FA04095ull, "Schlag oben: \207 nach oben + \206"},
+    {0x29E6BB6Bu, 42, 0xDFF1F951366F070Full, "Schlag unten: \207 nach unten + \206"},
     {0x29E6BBAAu, 45, 0x81899D73A190C650ull, "Dr\303\274cke @ f\303\274r einen Stich."},
     {0x29E6BBEAu, 84, 0x149741A8F937AF76ull, "Halte \203 gedr\303\274ckt und dr\303\274cke \206 f\303\274r einen Machtschwertangriff."},
-    {0x29E6BCF7u, 119, 0x18E544DDA290B0E8ull, "Schlage mit \210 f\303\274r eine Kombo in diese Richtungen: nach links, nach rechts, nach links, nach unten."},
+    {0x29E6BCF7u, 119, 0x18E544DDA290B0E8ull, "Schlage mit \207 f\303\274r eine Kombo in diese Richtungen: nach links, nach rechts, nach links, nach unten."},
     {0x29E6BD81u, 76, 0x9105F3B638240301ull, "Halte \203 nach dem Aufladen gedr\303\274ckt und dr\303\274cke dann \206."},
-    {0x29E6BE9Au, 111, 0x7A2FB801C00519ACull, "Halte \201 gedr\303\274ckt und schlage mit \210 vom Gegner weg, wenn du angegriffen wirst, um zu parieren."},
+    {0x29E6BE9Au, 111, 0x7A2FB801C00519ACull, "Halte \201 gedr\303\274ckt und schlage mit \207 vom Gegner weg, wenn du angegriffen wirst, um zu parieren."},
     {0x29E6BF1Cu, 140, 0xFC4090EFC61A0F3Bull, "Dr\303\274cke \202, um ein Objekt zu greifen und es mit der Macht nach deinem Gegner zu werfen."},
     {0x29E6BFBBu, 45, 0x537EADB172443781ull, "Dr\303\274cke \211."},
     {0x29E6BFFBu, 86, 0x88C05DA19CDEAACBull, "Wenn du weiter entfernt bist, halte \203 gedr\303\274ckt und bewege dich zum Gegner hin."},
@@ -11665,7 +11668,7 @@ static const struct { uint32_t at; int len; uint64_t sum; const char *text; } tx
     {0x29E6C1CBu, 19, 0x0A31CE500EE1EF4Eull, "\203 + \206"},
     {0x29E6C235u, 46, 0x89EE859EB1992A38ull, "\203 + \206, wenn bereit"},
     {0x29E6C359u, 20, 0xD7DA4F15C28C24E9ull, "\202"},
-    {0x29E6C3C5u, 28, 0x7884775BA73EA9F0ull, "\211"},
+    {0x29E6C3C5u, 28, 0x7884775BA73EA9F0ull, "\204"},
     {0x29E6D4E5u, 55, 0x93DD03893F806A99ull, "Bitte Controller %d anschlie\303\237en."},
     {0x29E6D4E5u, 55, 0x93DD03893F806A99ull, "Bitte Controller %d anschlie\303\237en."},
     {0x29E6D536u, 85, 0x89E1C18FC4C21B22ull, "Bitte schlie\303\237e f\303\274r jeden Spieler einen Controller an."},
@@ -14908,11 +14911,13 @@ static void pc_glyphs(PcImg *m, int style, int fight)
         for (int y = at[i].y0 * z; y < at[i].y1 * z; y++) memset(m->p + 4 * ((size_t)y * m->w + at[i].x0 * z), 0, sizeof(float) * 4 * (size_t)((at[i].x1 - at[i].x0) * z));
         switch (i) {
         case 0: if (style) pc_act(m, x0, y0, x1, y1, C_STRIKE, style); else pc_key(m, x0, y0, x1, y1, 1); break;
-        case 1: pc_act(m, x0, y0, x1, y1, C_PLUS, style); break;
+        case 1: if (!fight) pc_act(m, x0, y0, x1, y1, C_PLUS, style);   /* (no text of a fight speaks of the +: a bigger right stick) */
+                else if (style) pc_pad(m, x0, y0, x1, y1, P_STICK_R, style); else pc_key(m, x0, y0, x1, y1, 3); break;
         case 2: if (!style && fight && bind[C_OK].k2) pc_key(m, x0, y0, x1, y1, bind[C_OK].k2); else pc_act(m, x0, y0, x1, y1, C_OK, style); break;
         case 3: pc_act(m, x0, y0, x1, y1, C_GRAB, style); break;
         case 4: pc_act(m, x0, y0, x1, y1, style || fight ? C_FORCE : C_BLOCK, style); break;   /* Nunchuk Z */
-        case 5: if (style && fight) pc_pad(m, x0, y0, x1, y1, 4, style); else pc_act(m, x0, y0, x1, y1, C_ONE, style); break;   /* in a fight: D-pad right and left */
+        case 5: if (!fight) pc_act(m, x0, y0, x1, y1, C_PUSH, style);   /* (no menu speaks of the 1: a bigger Force push sign for the page of controls) */
+                else if (style) pc_pad(m, x0, y0, x1, y1, 4, style); else pc_act(m, x0, y0, x1, y1, C_ONE, style); break;   /* in a fight: D-pad right and left */
         case 6: if (style && fight) pc_pad(m, x0, y0, x1, y1, 3, style); else pc_act(m, x0, y0, x1, y1, C_TWO, style); break;
         case 7: if (fight && !style) pc_key(m, x0, y0, x1, y1, 2); else pc_act(m, x0, y0, x1, y1, fight ? C_BLOCK : C_BACK, style); break;   /* B: block, or back */
         case 8: if (style) pc_pad(m, x0, y0, x1, y1, P_STICK_R, style); else pc_key(m, x0, y0, x1, y1, 3); break;
@@ -15011,6 +15016,7 @@ static const uint32_t *pc_art(int at, const GxTex *t, int *rw, int *rh)   /* at:
     if (!bind_ready || icon_set == 3) return NULL;
     const int w = pc_list[at].w, h = pc_list[at].h, id = pc_list[at].kind;
     if (id == PC_EMPTY) { static const uint32_t none[4]; *rw = *rh = 2; return none; }
+    if (id == PC_REMOTE && pc_fight && (lock_on() & 1)) { static const uint32_t none[4]; *rw = *rh = 2; return none; }   /* a direction is asked for: the sign for shaking would cover the buttons */
     if (id == PC_LOCK) { *rw = *rh = QTE_PX; return qte_icon(pc_list[at].arg); }
     const int hand = id == PC_HAND || id == PC_HAND2;
     const int big = gpu_want && __atomic_load_n(&gpu_have, __ATOMIC_ACQUIRE) && !hand && id != PC_CONSOLE, z = big ? id >= PC_STRAP1 && id <= PC_CONTROLS ? 2 : 4 : 1;
@@ -15256,6 +15262,9 @@ static uint64_t lock_hit(int lk, int hit, int *flip, uint64_t force_until)
     }
     return force_until;
 }
+/* A menu you point in? The game's camera for that is on - but the tutorial leaves it on after its menu, and there you
+   fight: as long as the health bars are there, it isn't one. */
+static int ptr_menu(void) { return wm_ir_on && !(in_fight && tb_now() - __atomic_load_n(&hud_seen, __ATOMIC_RELAXED) < 60750000u / 2); }
 static uint16_t input_read(void)
 {
     bind_load();
@@ -15268,13 +15277,13 @@ static uint16_t input_read(void)
     static uint64_t kp_t, ok_t;
     in_take();
     fight_look();
-    const int front = in_front(), fight = in_fight && !wm_ir_on;
+    const int front = in_front(), fight = in_fight && !ptr_menu();
     pc_fight = fight;
     /* "press start" on the title wants A and B from the game's remote, and so does leaving out a film: Start is both until a
        fight begins (from there on it pauses), and again once you are back in the menus */
     static int fought;
-    if (in_fight) fought = 1; else if (wm_ir_on) fought = 0;
-    const int start_ab = !fought && !wm_ir_on;
+    if (in_fight) fought = 1; else if (ptr_menu()) fought = 0;
+    const int start_ab = !fought && !ptr_menu();
     if (front) {
         if (front == 2 && gx_pic_w > 0) {   /* the mouse is the pointer */
             int pt[2];
@@ -15290,7 +15299,7 @@ static uint16_t input_read(void)
             if (in_cursor(pt, 0)) { hx[hn & 15] = pt[0]; hy[hn & 15] = pt[1]; hn++; }
             static uint64_t click_t;
             if (click && !click_was) click_t = tb_now();
-            if (!fight) { if (click) b |= WB_A; if (key(0x02) || (click && !wm_ir_on && tb_now() - click_t > 60750000u * 2 / 5)) b |= WB_B; }   /* left click = A (held: A and B), right click = B */
+            if (!fight) { if (click) b |= WB_A; if (key(0x02) || (click && !ptr_menu() && tb_now() - click_t > 60750000u * 2 / 5)) b |= WB_B; }   /* left click = A (held: A and B), right click = B */
             else {                                                        /* in a fight: left click = strike, right click = block */
                 if (click && !click_was && !locked) {
                     int now_at = (hn + 15) & 15, then = hn > 15 ? hn & 15 : 0, dx = hx[now_at] - hx[then], dy = hy[now_at] - hy[then];
@@ -15309,7 +15318,7 @@ static uint16_t input_read(void)
             float dt = kp_t ? (float)((double)(tn - kp_t) / 60750000.0) : 0.f;
             if (dt > 0.1f) dt = 0.1f;
             kp_t = tn;
-            if (wm_ir_on) {
+            if (ptr_menu()) {
                 int have = in_cursor(pt, 0);
                 if (ax || ay) {
                     if (!kp_on) { kp_on = 1; kp_x = mouse_ptr ? wm_ptr_x : 0.f; kp_y = mouse_ptr ? wm_ptr_y : 0.f; }
@@ -15331,7 +15340,7 @@ static uint16_t input_read(void)
             uint64_t tn = tb_now();
             if (!ok_t) ok_t = tn;
             b |= WB_A;
-            if (!fight && !wm_ir_on && tn - ok_t > 60750000u * 2 / 5) b |= WB_B;
+            if (!fight && !ptr_menu() && tn - ok_t > 60750000u * 2 / 5) b |= WB_B;
         } else ok_t = 0;
         {   /* like other PC games: Esc pauses a fight (elsewhere it goes back) */
             const int esc_pause = fight && key(0x1B) && (bind[C_BACK].k1 == 0x1B || bind[C_BACK].k2 == 0x1B);
@@ -15411,7 +15420,7 @@ static uint16_t input_read(void)
             }
             uint16_t x = (uint16_t)(st[4] | st[5] << 8);
             memcpy(lock_pad, st, 16); lock_pad_ok = 1;
-            const int menu_ptr = wm_ir_on;                                   /* a menu you point in: the D-pad moves the pointer (with Back: the remote's own cross) */
+            const int menu_ptr = ptr_menu();                                   /* a menu you point in: the D-pad moves the pointer (with Back: the remote's own cross) */
             if (!menu_ptr || (x & 0x0020)) {
                 if (x & 0x0001) b |= WB_UP;    if (x & 0x0002) b |= WB_DOWN;
                 if (x & 0x0004) b |= WB_LEFT;  if (x & 0x0008) b |= WB_RIGHT;
@@ -15449,7 +15458,7 @@ static uint16_t input_read(void)
             static int pad_used;                                              /* you have pressed something on it */
             if (x) pad_used = 1;
             int big = rx > 19660 || rx < -19660 || ry > 19660 || ry < -19660;   /* pushed more than 60% */
-            if (wm_ir_on) {                                                   /* pointing: the stick moves the pointer */
+            if (ptr_menu()) {                                                   /* pointing: the stick moves the pointer */
                 float fx = (rx > 7849 || rx < -7849) ? (float)rx / 32768.f : 0.f;
                 float fy = (ry > 7849 || ry < -7849) ? (float)ry / 32768.f : 0.f;
                 static int at[2];                                   /* at: where the mouse lay when the controller took over */
@@ -15472,7 +15481,7 @@ static uint16_t input_read(void)
                 if (pad_py < -1.f) pad_py = -1.f; if (pad_py > 1.f) pad_py = 1.f;
                 if (pad_ptr_on) { wm_ptr_x = pad_px; wm_ptr_y = pad_py; mouse_ptr = 1; }
             } else pad_ptr_on = 0;
-            if (!wm_ir_on) {
+            if (!ptr_menu()) {
                 if (big && !flick_was) {                                      /* a quick push: swing that way */
                     int ax = rx < 0 ? -rx : rx, ay = ry < 0 ? -ry : ry;
                     if (ax >= ay) wm_swing(1, rx > 0 ? 1 : -1); else wm_swing(2, ry < 0 ? 1 : -1);
@@ -15589,7 +15598,7 @@ static uint16_t input_read(void)
         static int any_was;
         uint64_t tn = tb_now();
         int pad = pad_slot >= 0, any = b != 0 || sx || sy || cz || (front && (key(0x25) || key(0x26) || key(0x27) || key(0x28))), which;
-        which = !front && !pad && gx_hwnd ? HINT_CLICK : wm_ir_on ? (pad ? HINT_PAD_POINT : HINT_POINT) : fight ? (pad ? HINT_PAD_FIGHT : HINT_FIGHT) : pad ? HINT_PAD_MENU : HINT_MENU;
+        which = !front && !pad && gx_hwnd ? HINT_CLICK : ptr_menu() ? (pad ? HINT_PAD_POINT : HINT_POINT) : fight ? (pad ? HINT_PAD_FIGHT : HINT_FIGHT) : pad ? HINT_PAD_MENU : HINT_MENU;
         if (which >= HINT_PAD_POINT) which += 3 * (pad_kind() - 1);   /* its own button names */
         const int lk = lock_on();
         if (lk) which = HINT_Q_DIR + 3 * (icon_style()) + (lk == 2 ? 1 : lk == 4 ? 2 : 0);
@@ -15666,7 +15675,7 @@ static void p2_read(uint64_t now)                          /* (wm_cur is player 
         if (p2_act(C_OK)) {
             if (!p2.ok_t) p2.ok_t = now;
             b |= WB_A;
-            if (kb && !fight && !wm_ir_on && now - p2.ok_t > T * 2 / 5) b |= WB_B;   /* held in a menu: A and B together */
+            if (kb && !fight && !ptr_menu() && now - p2.ok_t > T * 2 / 5) b |= WB_B;   /* held in a menu: A and B together */
         } else p2.ok_t = 0;
     }
     if (!fight) {
@@ -15675,11 +15684,11 @@ static void p2_read(uint64_t now)                          /* (wm_cur is player 
         if (p2_act(C_TWO)) b |= WB_TWO;
         if (kb && k[0x01]) b |= WB_A;
         if (kb && k[0x02]) b |= WB_B;
-        if (!wm_ir_on) {
+        if (!ptr_menu()) {
             if ((x & 0x0001) || (kb && k[0x26])) b |= WB_UP;    if ((x & 0x0002) || (kb && k[0x28])) b |= WB_DOWN;
             if ((x & 0x0004) || (kb && k[0x25])) b |= WB_LEFT;  if ((x & 0x0008) || (kb && k[0x27])) b |= WB_RIGHT;
         }
-        if (flick && !wm_ir_on && p2_toward(rx, -ry, 7849, &kind, &dir)) wm_swing(kind, dir);
+        if (flick && !ptr_menu() && p2_toward(rx, -ry, 7849, &kind, &dir)) wm_swing(kind, dir);
         if (ed & 1 << 10) swing_combo_next();             /* RT swings, as player 1's */
         if (p2_act(C_BLOCK)) { if (kb) cz |= 1; else b |= WB_B; }
         if (p2_act(C_GRAB)) cz |= 2;
@@ -15764,7 +15773,7 @@ static void p2_tick(uint64_t now)
         dev_was = d;
     }
     if (!joined) return;
-    p2.p1_points = wm_ir_on;
+    p2.p1_points = ptr_menu();
     wm_cur = 1;
     if (d >= 0 && wm_scan && wm_state == 0 && !wm_when) wm_when = now + 60750000u / 2;
     wm_watch(now);

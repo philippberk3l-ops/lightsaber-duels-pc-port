@@ -8,7 +8,7 @@ long it is and a checksum, so nothing is changed in a game that isn't the one th
 
 {A} {B} {C} {Z} {1} {2} {+} are the game's own button signs, drawn as your key or button (pc_glyphs in dol2c.py). The port
 gives four signs that no text used a meaning of its own: {hit} strike, {stick} right stick or mouse, {push} Force push,
-{stab} thrust. A new text may not be longer than the old one.
+{stab} thrust. In a fight {+} is a bigger {stick}, outside of one {1} is a bigger {push}. A new text may not be longer than the old one.
 """
 import mmap
 import os
@@ -41,29 +41,29 @@ NEW = {   # game's name for the text: the five languages, None = stays as it is
         "Pulsa {hit} para atacar al rival.",
         "Premi {hit} per colpire l'avversario."),
     "TEXT_TUT_PROMPT09_A": (
-        "Strike right: {stick} right + {hit}",
-        "Schlag rechts: {stick} nach rechts + {hit}",
-        "Coup à droite : {stick} vers la droite + {hit}",
-        "Golpe a la derecha: {stick} derecha + {hit}",
-        "Fendente a destra: {stick} destra + {hit}"),
+        "Strike right: {+} right + {hit}",
+        "Schlag rechts: {+} nach rechts + {hit}",
+        "Coup à droite : {+} vers la droite + {hit}",
+        "Golpe a la derecha: {+} derecha + {hit}",
+        "Fendente a destra: {+} destra + {hit}"),
     "TEXT_TUT_PROMPT09_B": (
-        "Strike left: {stick} left + {hit}",
-        "Schlag links: {stick} nach links + {hit}",
-        "Coup à gauche : {stick} vers la gauche + {hit}",
-        "Golpe a la izquierda: {stick} izquierda + {hit}",
-        "Fendente a sinistra: {stick} sinistra + {hit}"),
+        "Strike left: {+} left + {hit}",
+        "Schlag links: {+} nach links + {hit}",
+        "Coup à gauche : {+} vers la gauche + {hit}",
+        "Golpe a la izquierda: {+} izquierda + {hit}",
+        "Fendente a sinistra: {+} sinistra + {hit}"),
     "TEXT_TUT_PROMPT09_C": (
-        "Strike upwards: {stick} up + {hit}",
-        "Schlag oben: {stick} nach oben + {hit}",
-        "Coup vers le haut : {stick} haut + {hit}",
-        "Golpe hacia arriba: {stick} arriba + {hit}",
-        "Fendente in alto: {stick} alto + {hit}"),
+        "Strike upwards: {+} up + {hit}",
+        "Schlag oben: {+} nach oben + {hit}",
+        "Coup vers le haut : {+} haut + {hit}",
+        "Golpe hacia arriba: {+} arriba + {hit}",
+        "Fendente in alto: {+} alto + {hit}"),
     "TEXT_TUT_PROMPT09_D": (
-        "Strike downwards: {stick} down + {hit}",
-        "Schlag unten: {stick} nach unten + {hit}",
-        "Coup vers le bas : {stick} bas + {hit}",
-        "Golpe hacia abajo: {stick} abajo + {hit}",
-        "Fendente in basso: {stick} basso + {hit}"),
+        "Strike downwards: {+} down + {hit}",
+        "Schlag unten: {+} nach unten + {hit}",
+        "Coup vers le bas : {+} bas + {hit}",
+        "Golpe hacia abajo: {+} abajo + {hit}",
+        "Fendente in basso: {+} basso + {hit}"),
     "TEXT_TUT_PROMPT09_E": (
         "Press {stab} to stab.",
         "Drücke {stab} für einen Stich.",
@@ -78,11 +78,11 @@ NEW = {   # game's name for the text: the five languages, None = stays as it is
         "Tieni premuto {Z} e premi {hit} per eseguire un Fendente della Forza."),
     "TEXT_TUT_PROMPT13": (None, None, None, "Golpea hacia la izquierda y luego hacia la derecha.", None),
     "TEXT_TUT_PROMPT14": (
-        "Strike in these directions with {stick} to perform a combo: left, right, left, down.",
-        "Schlage mit {stick} für eine Kombo in diese Richtungen: nach links, nach rechts, nach links, nach unten.",
-        "Frappez avec {stick} dans ces directions pour effectuer un combo : gauche, droite, gauche, bas.",
-        "Golpea con {stick} en estas direcciones para realizar un combo: izquierda, derecha, izquierda, abajo.",
-        "Colpisci con {stick} in queste direzioni per eseguire una combo: sinistra, destra, sinistra, giù."),
+        "Strike in these directions with {+} to perform a combo: left, right, left, down.",
+        "Schlage mit {+} für eine Kombo in diese Richtungen: nach links, nach rechts, nach links, nach unten.",
+        "Frappez avec {+} dans ces directions pour effectuer un combo : gauche, droite, gauche, bas.",
+        "Golpea con {+} en estas direcciones para realizar un combo: izquierda, derecha, izquierda, abajo.",
+        "Colpisci con {+} in queste direzioni per eseguire una combo: sinistra, destra, sinistra, giù."),
     "TEXT_TUT_PROMPT15": (
         "When charged, hold {Z} and press {hit}.",
         "Halte {Z} nach dem Aufladen gedrückt und drücke dann {hit}.",
@@ -90,11 +90,11 @@ NEW = {   # game's name for the text: the five languages, None = stays as it is
         "Mantén pulsado {Z} cuando esté cargado y pulsa {hit}.",
         "Tieni premuto {Z} per caricare e poi premi {hit}."),
     "TEXT_TUT_PROMPT24": (
-        "Hold {B} and strike with {stick} in the opposite direction of your opponent, just as they attack, to parry them.",
-        "Halte {B} gedrückt und schlage mit {stick} vom Gegner weg, wenn du angegriffen wirst, um zu parieren.",
-        "Maintenez enfoncé {B} et frappez avec {stick} dans la direction opposée à votre adversaire quand celui-ci attaque, pour contrer ses coups.",
-        "Mantén pulsado {B} y golpea con {stick} en la dirección opuesta a tu rival cuando ataque para pararlo.",
-        "Tieni premuto {B} e colpisci con {stick} nella direzione opposta all'avversario nell'istante in cui attacca per parare il colpo."),
+        "Hold {B} and strike with {+} in the opposite direction of your opponent, just as they attack, to parry them.",
+        "Halte {B} gedrückt und schlage mit {+} vom Gegner weg, wenn du angegriffen wirst, um zu parieren.",
+        "Maintenez enfoncé {B} et frappez avec {+} dans la direction opposée à votre adversaire quand celui-ci attaque, pour contrer ses coups.",
+        "Mantén pulsado {B} y golpea con {+} en la dirección opuesta a tu rival cuando ataque para pararlo.",
+        "Tieni premuto {B} e colpisci con {+} nella direzione opposta all'avversario nell'istante in cui attacca per parare il colpo."),
     "TEXT_TUT_PROMPT25": (
         "Press {C} to grip an object and Force Throw it at your opponent.",
         "Drücke {C}, um ein Objekt zu greifen und es mit der Macht nach deinem Gegner zu werfen.",
@@ -118,7 +118,7 @@ NEW = {   # game's name for the text: the five languages, None = stays as it is
     "TEXT_CONTROLS_CHARGED_COMBO_INPUT": (
         "{Z} + {hit} when ready", "{Z} + {hit}, wenn bereit", "{Z} + {hit} une fois prêt", "{Z} + {hit} cuando estés listo", "{Z} + {hit} quando sei pronto"),
     "TEXT_CONTROLS_FORCE_THROW_INPUT": ("{C}",) * 5,
-    "TEXT_CONTROLS_FORCE_ATTACK_INPUT": ("{push}",) * 5,
+    "TEXT_CONTROLS_FORCE_ATTACK_INPUT": ("{1}",) * 5,      # outside fights the 1 is Force push (a bigger sign)
     "TEXT_WII_NUNCHUK_NEEDED": ("Connect controller %d", "Bitte Controller %d anschließen.", "Connectez la manette %d", "Conecta el mando %d.", "Collega il controller %d"),
     "TEXT_WII_NUNCHUK_NEEDED2": (
         "Please connect a controller for each player.", "Bitte schließe für jeden Spieler einen Controller an.",
