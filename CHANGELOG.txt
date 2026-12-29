@@ -3,6 +3,15 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
+## 0.1.8
+
+**MagnaGuard**
+- He no longer talks with Anakin's voice, and his opponents no longer call him Anakin. If you have the mod Movie Duels and
+  ffmpeg on your PC, he has droid talk of his own when he comes in, in the fight and when he has won. Otherwise he says nothing.
+  Whoever fights him says nothing to him either: the game has no sentences for that. All other fights are as they were.
+- His picture in the character select screen looks like the others now: bright background, stronger light, the same border.
+- The first start after the update makes his files again. That takes about half a minute.
+
 ## 0.1.7
 
 **New fighter: the MagnaGuard**

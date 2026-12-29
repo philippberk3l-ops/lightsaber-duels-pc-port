@@ -1038,7 +1038,7 @@ GAME_HOOKS = {0x80203BEC: None, 0x8029D4CC: 1, 0x8029FD3C: 2, 0x802A10E8: 3, 0x8
 
 # ... and those of the character select screen: rt_roster gets them first, so that the MagnaGuard has a place of his own there.
 ROSTER_HOOKS = (0x802719B0, 0x800D6230, 0x800D6250, 0x802F7C28, 0x802F7E5C, 0x802F824C, 0x802F843C, 0x802F95F0, 0x802FC854, 0x802FDE3C, 0x80300D60, 0x8042A3D0,
-                0x8027E04C, 0x8041CE3C, 0x800D6240, 0x80107290, 0x802EBF6C)
+                0x8027E04C, 0x8041CE3C, 0x800D6240, 0x80107290, 0x802EBF6C, 0x801CD94C)
 
 
 def hook_roster(text, start, log=print):
@@ -11485,13 +11485,35 @@ static void mag_sound(CPUContext *ctx, void (*game)(CPUContext *))
     game(ctx);
     if (mag_tell > 0) out("Sound: %s @%u%s\n", name, aud_taped, (int32_t)ctx->r[3] < 0 ? " (not played)" : "");
 }
+/* (fighter's voice, kind of sentence, -, one sentence): what the fighters say to each other. The files are made for pairs of the ten, and his
+   number is Anakin's: he would talk with Anakin's voice, and the others would call him Anakin. He has droid talk of his own (Movie Duels), and
+   whoever fights him says nothing. Win and intro always, the rest not more often than every six seconds. */
+static void (*mag_play)(CPUContext *);
+static void mag_talk(CPUContext *ctx, void (*game)(CPUContext *))
+{
+    static const char *const kinds[] = {"int", "los", "win", "sll", "slw", "flo", "fwi", "amb"}, *const says[] = {"Intro", NULL, "Win", "Talk", "Talk", NULL, "Win", "Talk"};
+    static uint64_t last;
+    const uint32_t p = MEM_READ32(ctx->r[3] + 20) - 1, kind = ctx->r[4] & 7, lr = ctx->lr;
+    const int me = mag_named(p);
+    if (!me && !(p < 2 && mag_named(p ^ 1))) { game(ctx); return; }
+    char say[32] = "";
+    uint32_t e = 0;
+    if (me && says[kind] && mag_play && (kind == 0 || kind == 2 || kind == 6 || tb_now() - last > 6u * 60750000u)) { snprintf(say, sizeof say, "MagGrd%s", says[kind]); e = mag_event(say); }
+    if (mag_tell > 0) out("Talk: player %u, %s: %s\n", p + 1, kinds[kind], e ? say : "nothing");
+    if (!e) return;
+    last = tb_now();
+    ctx->r[3] = e; ctx->r[4] = ctx->r[5] = ctx->r[6] = 0; ctx->f[1] = ctx->ps1[1] = 1.0;
+    mag_sound(ctx, mag_play);
+    ctx->lr = lr;
+}
 void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
 {
     const uint32_t a = ctx->r[3], b = ctx->r[4], c = ctx->r[5], from = ctx->lr;
     if (!mag_can) { game(ctx); return; }
     if (mag_tell < 0) { mag_tell = getenv("LSD_TEST") != NULL; mag_old = mag_tell && getenv("LSD_SHORT_STAFF") != NULL; }
     if (fn == 0x80107290u) { mag_sweep(ctx, game); return; }
-    if (fn == 0x802EBF6Cu) { mag_sound(ctx, game); return; }
+    if (fn == 0x802EBF6Cu) { mag_play = game; mag_sound(ctx, game); return; }
+    if (fn == 0x801CD94Cu) { mag_talk(ctx, game); return; }
     if (!mag_box) {
         mag_box = 1;
         mag_say(MAG_BOX, "mgp"); mag_say(MAG_BOX + 0x10, "W022_MagnaGuardStaff"); mag_say(MAG_BOX + 0x30, "MagnaGuard");

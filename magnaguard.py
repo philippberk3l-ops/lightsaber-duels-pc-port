@@ -553,25 +553,28 @@ def picture(t):
     return w, h, at
 
 
-def bust(mdg, parts, tex, size, scale, middle, turn):
-    """His head and shoulders: size x size points, each (r, g, b) or None. Light from the upper left."""
-    tw, th, colour = tex
-    ca, sa = math.cos(turn), math.sin(turn)
+def portrait(mdg, parts, size, scale, middle, turn, key, rim, tilt=0.0):
+    """Head and shoulders like the game's own small pictures: strong light from the upper left, a coloured one from behind on the right,
+    and shine. parts: (place in the .mdg, picture (w, h, colour), brightness of the picture, how much it shines, how small the shine is)."""
+    ca, sa, ct, st = math.cos(turn), math.sin(turn), math.cos(tilt), math.sin(tilt)
     out, deep = [None] * (size * size), [-1e9] * (size * size)
-    for o in parts:
+    unit = lambda v: tuple(c / math.sqrt(sum(d * d for d in v)) for c in v)
+    front, back, half = unit((-0.55, 0.6, 0.6)), unit((0.95, 0.25, -0.1)), unit((-0.3, 0.36, 0.9))
+    def look(x, y, z):
+        x, z = x * ca + z * sa, z * ca - x * sa
+        return x, y * ct - z * st, z * ct + y * st
+    for o, (tw, th, colour), light, shine, small in parts:
         dl, _, po, uv = part(mdg, o)[1]
         at = 0
         while at < len(dl) and dl[at] == 0x98:
             n = struct.unpack_from(">H", dl, at + 1)[0]
-            v = [struct.unpack_from(">HbbbHH", dl, at + 3 + 9 * k) for k in range(n)]
-            at += 3 + 9 * n
             pts = []
-            for p, nx, ny, nz, _, t in v:
+            for k in range(n):
+                p, nx, ny, nz, _, t = struct.unpack_from(">HbbbHH", dl, at + 3 + 9 * k)
                 x, y, z = struct.unpack_from(">3f", po, 20 * p)
-                s, u = struct.unpack_from(">2h", uv, 4 * t)
-                nx, nz = (nx * ca + nz * sa) / 64, (nz * ca - nx * sa) / 64
-                light = 0.42 + 0.75 * max(0.0, -0.4 * nx + 0.5 * ny / 64 + 0.76 * nz)
-                pts.append((((x * ca + z * sa) - middle[0]) * scale + size / 2, size / 2 - (y - middle[1]) * scale, z * ca - x * sa, light, s / 4096 * tw, u / 4096 * th))
+                x, y, z = look(x, y - middle[1], z)
+                pts.append((((x - middle[0]) * scale + size / 2, size / 2 - y * scale, z) + look(nx, ny, nz) + tuple(c / 4096 for c in struct.unpack_from(">2h", uv, 4 * t))))
+            at += 3 + 9 * n
             for k in range(n - 2):
                 a, b, c = pts[k:k + 3]
                 d = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
@@ -582,13 +585,20 @@ def bust(mdg, parts, tex, size, scale, middle, turn):
                         g = ((b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1])) / d
                         f = ((x - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (y - a[1])) / d
                         e = 1 - f - g
-                        if e < -1e-6 or f < -1e-6 or g < -1e-6:
+                        if min(e, f, g) < -1e-6:
                             continue
                         z = e * a[2] + f * b[2] + g * c[2]
-                        if z > deep[y * size + x]:
-                            m = [e * i + f * j + g * q for i, j, q in zip(a[3:], b[3:], c[3:])]
-                            deep[y * size + x] = z
-                            out[y * size + x] = tuple(min(255, int(q * m[0] * 1.25)) for q in colour(int(m[1]), int(m[2])))
+                        if z <= deep[y * size + x]:
+                            continue
+                        m = [e * i + f * j + g * q for i, j, q in zip(a[3:], b[3:], c[3:])]
+                        nx, ny, nz = unit(m[:3]) if any(m[:3]) else (0, 0, 1)
+                        if nz < 0: nx, ny, nz = -nx, -ny, -nz
+                        dot = lambda v: max(0.0, nx * v[0] + ny * v[1] + nz * v[2])
+                        lit, edge = 0.28 + 0.95 * dot(front), dot(back) ** 1.5 * (1.3 - nz)
+                        spot = shine * (dot(half) ** small + 0.35 * dot(front) ** 4)
+                        own = colour(int(m[3] * tw), int(m[4] * th))
+                        deep[y * size + x] = z
+                        out[y * size + x] = tuple(min(255, int(q * light * (lit * i + 0.9 * edge * j) + 255 * (spot * i + (0.12 + 0.6 * shine) * edge * j))) for q, i, j in zip(own, key, rim))
     return out
 
 
@@ -598,6 +608,9 @@ def inside(x, y, r, tall):
     if tall: x, y = y, x
     s = math.sqrt(3) / 2
     return r * s - max(y, x * s + y * 0.5)
+
+
+WHITE = (240, 241, 245)                                   # behind the heads in the character select, as the game has it
 
 
 def framed(shot, size, w, h, tall, r, border, back):
@@ -613,9 +626,9 @@ def framed(shot, size, w, h, tall, r, border, back):
                     if deep <= 0:
                         continue
                     if deep < border:
-                        q = (244, 246, 250) if tall else (38, 42, 60)
+                        q = ((158, 160, 164) if deep < border * 0.55 else (250, 250, 252)) if tall else (38, 42, 60)
                     else:
-                        q = shot[min(size - 1, int(size / 2 + fy * sy)) * size + min(size - 1, int(size / 2 + fx * sx))] or tuple(int(k * (0.55 + 0.45 * fy / h)) for k in back)
+                        q = shot[min(size - 1, int(size / 2 + fy * sy)) * size + min(size - 1, int(size / 2 + fx * sx))] or tuple(int(k * (0.94 - 0.12 * fy / h if back is WHITE else 0.55 + 0.45 * fy / h)) for k in back)
                     for k in range(3): c[k] += q[k]
                     c[3] += 1
             out.append(tuple(int(k / c[3]) for k in c[:3]) + (int(c[3] * 255 / 9),) if c[3] else (127, 127, 127, 0))
@@ -674,7 +687,10 @@ FROM_MD = {"flinch01": (VOICE, "pushed1"), "flinch02": (VOICE, "pushed2"), "flin
            "heavy01": (VOICE, "anger1"), "heavy02": (VOICE, "anger2"), "death01": (VOICE, "death1"), "death02": (VOICE, "death2"), "death03": (VOICE, "death3"),
            "jump": (VOICE, "jump1"), "hit": (POLE, "hit"),
            "block01": (POLE, "block1"), "block02": (POLE, "block2"), "block03": (POLE, "block3"), "block04": (POLE, "block4"),
-           "bounce01": (POLE, "bounce1"), "bounce02": (POLE, "bounce2"), "hum": (POLE, "hum")}
+           "bounce01": (POLE, "bounce1"), "bounce02": (POLE, "bounce2"), "hum": (POLE, "hum"),
+           # what he says instead of a sentence: when he comes in, in the fight, and when he has won (dol2c.py plays them)
+           "taunt1": (VOICE, "taunt1"), "taunt2": (VOICE, "taunt2"), "taunt3": (VOICE, "taunt3"), "taunt4": (VOICE, "taunt4"),
+           "won1": (VOICE, "victory1"), "won2": (VOICE, "victory2"), "won3": (VOICE, "victory3")}
 FROM_GAME = {"sfx_GEG_GeneralGrievous.gsb": ("cwfx_batdroid_step1", "cwfx_batdroid_step2", "cwfx_batdroid_step3", "cwfx_batdroid_step4", "cwfx_gonk_droid_frag03"),
              "sfx_B2_Chunk_Env.gsb": ("cwfx_bd_frag02", "cwfx_bd_frag03"),
              "sfx_ANA_Anakin.gsb": ("cwfx_evade_roll_02", "cwfx_evade_roll_03", "cwfx_force_dash_01", "cwfx_force_jump_01")}
@@ -706,6 +722,9 @@ EVENTS = {
     "MagGrdForceJump": (255, 3000, 7000, 0.95, 1.05, ("cwfx_force_jump_01",)),
     "MagGrdForceDash": (255, 3000, 7000, 0.95, 1.05, ("cwfx_force_dash_01",)),
     "MagGrdHum": (90, 0, 5000, 1.0, 1.0, ("hum",)),
+    "MagGrdIntro": (255, 0, 9000, 0.98, 1.02, ("taunt1", "taunt3")),
+    "MagGrdTalk": (255, 0, 9000, 0.98, 1.02, ("taunt2", "taunt4")),
+    "MagGrdWin": (255, 0, 9000, 0.98, 1.02, ("won1", "won2", "won3")),
     # dol2c.py plays these in place of the lightsabers' LS...: his hits, and whatever meets his staff
     "MGPImpact": (255, 0, 8000, 0.92, 1.08, ("hit",)),
     "MGPBlockAttack": (255, 0, 5000, 0.94, 1.06, ("block01", "block02", "block03", "block04")),
@@ -727,6 +746,7 @@ def md_folder():
 
 
 RATE = 24000
+RATES = {n: 16000 for n in FROM_MD if n[:-1] in ("taunt", "won")}     # the long ones are kept at a lower rate, for the room in memory
 
 
 def md_sounds(say):
@@ -743,7 +763,7 @@ def md_sounds(say):
                 z.by = {i.filename.lower(): i for i in z.infolist()}
             z = books[pk]
             info = next(z.by[path + nm + e] for e in (".wav", ".mp3") if path + nm + e in z.by)
-            raw = subprocess.run([tool, "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", str(RATE), "pipe:1"], input=z.read(info), capture_output=True,
+            raw = subprocess.run([tool, "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", str(RATES.get(name, RATE)), "pipe:1"], input=z.read(info), capture_output=True,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         except Exception as e:                            # a sound less, whatever is wrong with that file
             say("without %s: %r" % (nm, e))
@@ -844,7 +864,7 @@ def new_bank(r, md, own):
         rows += [have[n.lower()] for n in names]
     for name, a in md.items():
         coef, d = adpcm(a)
-        e = (OWN + name).encode().ljust(32, b"\0") + struct.pack(">IIIHHBB16hHHhhHhh", 0, len(a), len(d), RATE, 0x80, 3, name == "hum", *coef, 0, d[0], 0, 0, d[0], 0, 0)
+        e = (OWN + name).encode().ljust(32, b"\0") + struct.pack(">IIIHHBB16hHHhhHhh", 0, len(a), len(d), RATES.get(name, RATE), 0x80, 3, name == "hum", *coef, 0, d[0], 0, 0, d[0], 0, 0)
         rows.append((e, d))
     rows.sort(key=lambda q: text(q[0], 0).lower())
     head, body = b"", bytearray()
@@ -975,9 +995,10 @@ def make(files, out, say=print):
     tab, lists = u32(mdl, 0x68), struct.unpack_from(">H", mdl, 0x0C)[0]
     parts = [o for o in (u32(mdl, tab + 4 * i) for i in range(STAFF + 1, 2 * lists)) if o]      # his body: all but the staff
     look = picture(r.get("A_MagnaGuard_C.tex"))
-    face = bust(mdg, parts, look, 256, 4.6, (0, 177), math.pi + 0.35)
-    small = tex_ca(framed(face, 256, 120, 112, True, 59.0, 4.0, (120, 132, 160)), 120, 112)
-    face = bust(mdg, parts, look, 256, 7.4, (0, 184), math.pi - 0.3)
+    own, key, rim = [(o, look, 0.72, 0.18, 12) for o in parts], (1.0, 1.0, 1.06), (0.75, 0.35, 1.0)
+    face = portrait(mdg, own, 256, 4.6, (0, 176), math.pi + 0.3, key, rim)
+    small = tex_ca(framed(face, 256, 120, 112, True, 55.0, 6.5, WHITE), 120, 112)
+    face = portrait(mdg, own, 256, 7.4, (0, 184), math.pi - 0.3, key, rim)
     big = tex_full(framed(face, 256, 128, 128, False, 62.0, 1.5, (96, 60, 150)), 128, 128, 4)
     old, new = b"ui_ana_anakin\0", b"UI_%s\0" % HIS.encode()
     sign = r.get("UI_ANA_Anakin.min")                      # how the game draws it: with the other picture's name in it
