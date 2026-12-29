@@ -173,7 +173,7 @@ python LightsaberDuelsPC_update\launcher.py
 
 It builds the game, starts it, and builds again whenever the game learns new code. `--build` only builds, and `--clean` builds everything again from scratch.
 
-`menu.c` is the launcher window. `make_release.py` builds it and adds the packed `launcher.py`, so a release is one exe. `make_glslang.py` builds the compiler for the Vulkan renderer's shaders from its own source (`glslang-16.0.0-source.tar.xz`).
+`menu.c` is the launcher window. `make_release.py` builds it and adds the packed `launcher.py`, so a release is one exe. `make_glslang.py` builds the compiler for the Vulkan renderer's shaders from its own source (`glslang-16.0.0-source.tar.xz`). `make_texts.py` writes the list of texts that name buttons instead of Wii Remote moves; run it only to change their wording.
 
 </details>
 

@@ -6894,7 +6894,7 @@ static void gx_decode(const uint8_t *p, GxVert *v)
 typedef struct { int fmt, w, h, bw, bh, bb, bpr, ws, wt, palfmt; const uint8_t *data; uint32_t pal_off;
                  const uint32_t *rep; int rw, rh;          /* rep: your own picture in its place (texture pack) */
                  uint32_t *px; uint8_t *done; const uint8_t *raw;
-                 uint64_t id; uint32_t own, mode; int copied, blade; } GxTex;     /* px: ready-made pixels (see gx_tc_find); done: which 8x8 pieces are ready */
+                 uint64_t id; uint32_t own, mode; int copied, blade, remote; } GxTex;     /* px: ready-made pixels (see gx_tc_find); done: which 8x8 pieces are ready */
 
 static int c5(unsigned v) { return (int)((v << 3) | (v >> 2)); }
 static int c6(unsigned v) { return (int)((v << 2) | (v >> 4)); }
@@ -6918,7 +6918,7 @@ static int gx_pack_state;                                 /* 0 not checked, 1 of
 static int gx_pack_dump;
 static char gx_pack_dir[1100];
 static unsigned long long gx_pack_dumped, gx_pack_used;
-typedef struct { const uint8_t *data; uint32_t size, pal_off; int fmt, w, h; uint64_t quick, hash; const uint32_t *rep; int rw, rh, used, qte, blade; } GxPackEnt;
+typedef struct { const uint8_t *data; uint32_t size, pal_off; int fmt, w, h; uint64_t quick, hash; const uint32_t *rep; int rw, rh, used, qte, blade, remote; } GxPackEnt;
 #define GX_PACK_MAX 8192
 static GxPackEnt *gx_pack;
 static int gx_pack_n;
@@ -7010,17 +7010,34 @@ static void gx_bmp_save(const char *path, const GxTex *t)  /* 32-bit .bmp with s
     fclose(f);
 }
 static const uint32_t *qte_icon(int idx);                 /* further down: button icons for the saber locks */
-static const uint32_t *pc_art(int id, const GxTex *t, int *rw, int *rh);   /* ... and the other Wii pictures */
-static uint64_t pc_hash(int id, int w, int h, int fmt);
+static const uint32_t *pc_art(int at, const GxTex *t, int *rw, int *rh);   /* ... and the other Wii pictures */
+static int pc_find(uint64_t h, int w, int ht, int fmt);
 static const uint64_t qte_hashes[7] = {0x834F694C84702321ull, 0x782880B8D95D0DC4ull, 0x85FCB9B9759D1EB6ull, 0x91905ADF4560D92Full,
                                        0xB98B4382F0FDE9BBull, 0x1E49D274660BB1E8ull, 0x22CB0C005B7833E7ull};
 /* The lightsaber's textures (its blade, its glow, the trail): white or grey, the colour comes
    from elsewhere. Known by a fingerprint of their contents. */
 static const uint64_t saber_tex[3] = {0xEC8C7B3A078A9F6Dull, 0x8B860F69077A8D79ull, 0x63F7089C0B6B8B43ull};
+static int gx_pack_made(const char *name)                 /* was it made by hdpack.py (its list says so), and not by you? */
+{
+    static char *list;
+    static int tried;
+    if (!tried++) {
+        char path[1300];
+        snprintf(path, sizeof path, "%s/hdpack_made.txt", gx_pack_dir);
+        FILE *f = fopen(path, "rb");
+        if (f && !fseek(f, 0, SEEK_END)) {
+            const long n = ftell(f);
+            if (n > 0 && n < 1 << 24 && (list = calloc((size_t)n + 1, 1)) != NULL) { rewind(f); if (fread(list, 1, (size_t)n, f) != (size_t)n) list[0] = 0; }
+        }
+        if (f) fclose(f);
+    }
+    return list && strstr(list, name) != NULL;
+}
 static void gx_pack_find(GxTex *t, uint32_t size)
 {
     t->rep = NULL;
     t->blade = 0;
+    t->remote = 0;
     if (gx_pack_state == 0) gx_pack_init();
     if (gx_pack_state != 2 || !t->data || !size) return;
     uint64_t quick = gx_fnv(t->data, size < 64 ? size : 64, 0xCBF29CE484222325ull);
@@ -7033,9 +7050,10 @@ static void gx_pack_find(GxTex *t, uint32_t size)
         if (e->data == t->data && e->size == size && e->fmt == t->fmt && e->w == t->w && e->h == t->h &&
             e->pal_off == t->pal_off && e->quick == quick) {
             t->blade = e->blade;
+            t->remote = e->remote;
+            if (e->rep) { t->rep = e->rep; t->rw = e->rw; t->rh = e->rh; }
             if (e->qte > 7) { int rw, rh; const uint32_t *q = pc_art(e->qte - 8, t, &rw, &rh); if (q) { t->rep = q; t->rw = rw; t->rh = rh; } }
             else if (e->qte) { const uint32_t *q = qte_icon(e->qte - 1); if (q) { t->rep = q; t->rw = 256; t->rh = 256; } }
-            else if (e->rep) { t->rep = e->rep; t->rw = e->rw; t->rh = e->rh; }
             return;
         }
     }
@@ -7062,6 +7080,8 @@ static void gx_pack_find(GxTex *t, uint32_t size)
     e->quick = quick; e->hash = h; e->rep = NULL; e->qte = 0;
     e->blade = h == saber_tex[0] || h == saber_tex[1] || h == saber_tex[2];
     t->blade = e->blade;
+    /* the skin of the Wii Remote and Nunchuk the tutorial holds up as a model (see gx_draw) */
+    t->remote = e->remote = (t->w == 256 && t->h == 256 && t->fmt == 14 && (h == 0x3D8C5718DA5EF59Dull || h == 0x58B03D144EC7FB1Full));
     gx_pack_n++;
     snprintf(path, sizeof path, "%s/%s", gx_pack_dir, name);
     /* The game makes the same picture again for each screen (a new place in memory), and a video a new one
@@ -7088,7 +7108,7 @@ static void gx_pack_find(GxTex *t, uint32_t size)
     int rw = si >= 0 ? seen[si].rw : 0, rh = si >= 0 ? seen[si].rh : 0;
     uint32_t *img = si >= 0 ? seen[si].img : NULL;
     if (img) { e->rep = img; e->rw = rw; e->rh = rh; t->rep = img; t->rw = rw; t->rh = rh; gx_pack_used++; }
-    else {                                                /* one of the Wii's pictures? (your own picture of it wins) */
+    if (!img || gx_pack_made(name)) {                     /* one of the Wii's pictures? (your own picture of it wins, hdpack.py's doesn't) */
         if (t->w == 128 && t->h == 128 && t->fmt == 6)
             for (int i = 0; i < 7; i++)
                 if (h == qte_hashes[i]) {
@@ -7096,13 +7116,13 @@ static void gx_pack_find(GxTex *t, uint32_t size)
                     const uint32_t *q = qte_icon(i);
                     if (q) { t->rep = q; t->rw = 256; t->rh = 256; }
                 }
-        for (int i = 0; i < 6; i++)
-            if (h == pc_hash(i, t->w, t->h, t->fmt)) {
-                e->qte = i + 8;
-                int prw, prh;
-                const uint32_t *q = pc_art(i, t, &prw, &prh);
-                if (q) { t->rep = q; t->rw = prw; t->rh = prh; }
-            }
+        const int id = pc_find(h, t->w, t->h, t->fmt);
+        if (id >= 0) {
+            e->qte = id + 8;
+            int prw, prh;
+            const uint32_t *q = pc_art(id, t, &prw, &prh);
+            if (q) { t->rep = q; t->rw = prw; t->rh = prh; }
+        }
     }
     if (gx_pack_dump) {
         snprintf(path, sizeof path, "%s/dump/%s", gx_pack_dir, name);
@@ -9614,7 +9634,9 @@ static unsigned long long hud_caps_fixed;                  /* bar caps drawn at 
 static volatile int ptr_ring_hide;                         /* the launcher's pointer "Hide", in play, not gripping or aiming: the game's
                                                               pointer ring (a flat 64 x 64 picture drawn with depth, the blue ring it puts
                                                               where the Remote points) is left out */
-static unsigned long long ptr_rings_hidden;
+static unsigned long long ptr_rings_hidden, remotes_hidden;
+static int bind_ready;
+static int icon_set;
 /* Helpers for the points of a big draw: each point is worked out from the same settings, alone, so the new points of a
    draw (those not already seen) are shared out between the chip's thread and these, 64 at a time; the triangles are then
    put together in order as before. The same points, worked out by more cores. (TFU2_ONE_DECODE=1: the chip's thread alone.) */
@@ -9740,6 +9762,7 @@ static void gx_draw(uint8_t op, const uint8_t *p, unsigned n)
            rectangles get a set-up without it (the next draw makes its own again) */
         G.cull = 0; gx_rec_state(); gx_dirty = 1;
     }
+    if (G.tex[0].remote && icon_set != 3 && bind_ready) { remotes_hidden++; return; }   /* nobody holds one here: the tutorial's model of it stays out (the words and symbols say what to press) */
     if (ptr_ring_hide && TFU2_PAD && xf_reg[0x26] == 1 && G.blend && G.tex[0].fmt == 6 && G.tex[0].w == 64 && G.tex[0].h == 64 && !G.tex[0].copied) {
         /* anything of this kind - the pointer's ring (a quad drawn with depth), the ring and cursor a grip shows (two triangles
            or a quad, without depth) - except the HUD's own two 64 x 64 pieces, known by where they start: (19, 21) and (218, 30)
@@ -11493,8 +11516,7 @@ static int icon_set;
 static void icon_load(void);
 static void txt_fix(uint8_t *m, size_t n)
 {
-    static int asked;
-    if (!asked++) icon_load();
+    icon_load();
     if (icon_set == 3) return;                            /* the Wii's own signs: its own words too */
     static const char *const from[3] = {"Wii Remote", "Wii remote", "WII REMOTE"}, *const to[3] = {"Controller", "controller", "CONTROLLER"};
     for (int w = 0; w < 3; w++)
@@ -11508,6 +11530,204 @@ static void txt_fix(uint8_t *m, size_t n)
             }
             for (uint8_t *q = m, *e = m + n; (q = (uint8_t *)ins_mem(q, (size_t)(e - q), a, k)); q += k) { memcpy(q, b, k); txt_fixed++; }
         }
+}
+/* The game's hints say "swing the ..."; the port's own words say which button does it, in the game's five languages.
+   Where each text is on the disc, how long it may be, a checksum of the old one, and the new one (made by make_texts.py).
+   A game with other texts there is left alone. */
+static const struct { uint32_t at; int len; uint64_t sum; const char *text; } txt_new[] = {
+    /* texts: begin */
+    {0x29DE39FFu, 90, 0x7131DE5BD7E6A49Aull, "Il collegamento con il controller si \303\250 interrotto.\012\012Ricollega il controller %d."},
+    {0x29DE3AC9u, 164, 0x3193B5DE3A398BF3ull, "Il giocatore 2 ha bisogno di un controller.\012\012Premi Start e Back insieme, o premi \201 per tornare alla schermata precedente."},
+    {0x29DE431Bu, 9, 0x65D47C107F21F7C8ull, "Premi \207"},
+    {0x29DE66E4u, 60, 0xCD2CEC135E4737F6ull, " "},
+    {0x29DE6743u, 42, 0xCBF595A9E2DF99C4ull, " "},
+    {0x29DE6DEBu, 58, 0x6626A5E61A83684Cull, "Premi \206 per colpire l'avversario."},
+    {0x29DE6EA5u, 42, 0xF9D69E48C48E0FA6ull, "Fendente a destra: \210 destra + \206"},
+    {0x29DE6EE4u, 44, 0xAF5A555974C1C5B0ull, "Fendente a sinistra: \210 sinistra + \206"},
+    {0x29DE6F25u, 41, 0x7E416FFBD73CB9C1ull, "Fendente in alto: \210 alto + \206"},
+    {0x29DE6F63u, 42, 0x6487E9B8876046B7ull, "Fendente in basso: \210 basso + \206"},
+    {0x29DE6FA2u, 47, 0x4B9FD8AE53131CE5ull, "Premi @ per un affondo."},
+    {0x29DE6FE4u, 88, 0xFEAD7F8F8B8C2F67ull, "Tieni premuto \203 e premi \206 per eseguire un Fendente della Forza."},
+    {0x29DE7105u, 109, 0x4F1F8151392D85C5ull, "Colpisci con \210 in queste direzioni per eseguire una combo: sinistra, destra, sinistra, gi\303\271."},
+    {0x29DE7185u, 68, 0x06D3D146F213A662ull, "Tieni premuto \203 per caricare e poi premi \206."},
+    {0x29DE72AAu, 138, 0x5A3B71DBE416C341ull, "Tieni premuto \201 e colpisci con \210 nella direzione opposta all'avversario nell'istante in cui attacca per parare il colpo."},
+    {0x29DE7347u, 133, 0xC2815AEAA5C7174Aull, "Premi \202 per afferrare un oggetto e lanciarlo con la Forza contro l'avversario."},
+    {0x29DE73DFu, 36, 0xFE25634994DFD2C2ull, "Premi \211."},
+    {0x29DE746Fu, 46, 0xFA58342D0A48132Full, "Usa Corsa della Forza e poi premi \211."},
+    {0x29DE7516u, 26, 0x60241164DB319F2Bull, "\206 / \210"},
+    {0x29DE7594u, 30, 0xD9CE472F7B534961ull, "\203 + \206"},
+    {0x29DE7606u, 46, 0xD95541E3D2738947ull, "\203 + \206 quando sei pronto"},
+    {0x29DE7727u, 24, 0xE99C15FBDA403937ull, "\202"},
+    {0x29DE7795u, 30, 0xC591DBBF36ECA724ull, "\211"},
+    {0x29DE8880u, 40, 0x160D47064302F2DFull, "Collega il controller %d"},
+    {0x29DE88C2u, 51, 0x85CA00F79027ADA2ull, "Collega un controller per ogni giocatore."},
+    {0x29DE8912u, 42, 0xF7C9329876A6FE2Aull, "Ricollega il controller %d"},
+    {0x29E04D36u, 101, 0x5E550F15C0A63DF0ull, "La connexion avec la manette a \303\251t\303\251 interrompue.\012\012Reconnectez la manette %d."},
+    {0x29E04E07u, 185, 0x674A7F6D902BE06Cull, "Le joueur 2 a besoin d'une manette.\012\012Appuyez dessus sur Start et Back en m\303\252me temps, ou sur \201 pour revenir \303\240 l'\303\251cran pr\303\251c\303\251dent."},
+    {0x29E05654u, 15, 0xAE16EF9E3C74B3EFull, "Appuyez sur \207"},
+    {0x29E07BF1u, 66, 0x1E4BA60D18AA2780ull, " "},
+    {0x29E07C56u, 65, 0xBE3E5E67F3B35E83ull, " "},
+    {0x29E08357u, 66, 0xAC08555E2356491Bull, "Appuyez sur \206 pour attaquer votre adversaire."},
+    {0x29E0843Eu, 57, 0x57E0A2A639F4E8F8ull, "Coup \303\240 droite : \210 vers la droite + \206"},
+    {0x29E0848Cu, 57, 0x922DB093D366981Eull, "Coup \303\240 gauche : \210 vers la gauche + \206"},
+    {0x29E084DAu, 55, 0x11627917CBBBF1B7ull, "Coup vers le haut : \210 haut + \206"},
+    {0x29E08526u, 54, 0xEF5FC6FAF920902Full, "Coup vers le bas : \210 bas + \206"},
+    {0x29E08571u, 55, 0x252AE59D4C5A37CAull, "Appuyez sur @ pour un coup d'estoc."},
+    {0x29E085BBu, 104, 0x6583CE9BF21AA509ull, "Maintenez enfonc\303\251 \203 et appuyez sur \206 pour effectuer une Attaque de Force au sabre."},
+    {0x29E08704u, 119, 0xC67E27910D57751Full, "Frappez avec \210 dans ces directions pour effectuer un combo : gauche, droite, gauche, bas."},
+    {0x29E0878Eu, 83, 0x59961DFC12AB2934ull, "Apr\303\250s avoir recharg\303\251, maintenez enfonc\303\251 \203 et appuyez sur \206."},
+    {0x29E088E8u, 153, 0x4C959370011B89C6ull, "Maintenez enfonc\303\251 \201 et frappez avec \210 dans la direction oppos\303\251e \303\240 votre adversaire quand celui-ci attaque, pour contrer ses coups."},
+    {0x29E08994u, 158, 0xAC95FE7FF3A383D3ull, "Appuyez sur \202 pour saisir un objet et le lancer contre l'adversaire avec la Force."},
+    {0x29E08A45u, 42, 0x17BEAD2BD483AADAull, "Appuyez sur \211."},
+    {0x29E08A82u, 72, 0x4BAA7EF7EC744AD7ull, "De loin, maintenez enfonc\303\251 \203 et avancez vers l'adversaire."},
+    {0x29E08ADDu, 69, 0xE7B820D9B1D2D0BEull, "Effectuez un Sprint de Force et appuyez sur \211."},
+    {0x29E08BB0u, 34, 0x8B3E68695CFE69E8ull, "\206 / \210"},
+    {0x29E08C3Cu, 35, 0x3C88FC9CEEA44205ull, "\203 + \206"},
+    {0x29E08CB0u, 53, 0x7DF67A685C997A4Cull, "\203 + \206 une fois pr\303\252t"},
+    {0x29E08DDDu, 27, 0x47D6D420CE991D80ull, "\202"},
+    {0x29E08E4Fu, 24, 0x157A12D511A8F0C6ull, "\211"},
+    {0x29E09ED0u, 48, 0x78748033DBC559E5ull, "Connectez la manette %d"},
+    {0x29E09F1Au, 69, 0x67681378CBBE82D9ull, "Veuillez connecter une manette pour chaque joueur."},
+    {0x29E09F7Cu, 71, 0x4313F44D1C386CB8ull, "Veuillez connecter la manette %d."},
+    {0x29E26BE9u, 90, 0x579977EB401681BBull, "Se ha interrumpido la conexi\303\263n con el mando.\012\012Vuelve a conectar el mando %d."},
+    {0x29E26CB2u, 148, 0xE871656935B6CD4Dull, "El jugador 2 necesita un mando.\012\012Pulsa en \303\251l Start y Back a la vez, o pulsa \201 para volver a la pantalla anterior."},
+    {0x29E274EFu, 9, 0xDAA336AB5301BFA6ull, "Pulsa \207"},
+    {0x29E297BFu, 71, 0xDEA830B9375A7272ull, " "},
+    {0x29E29829u, 59, 0xBF3C3D18240BCD5Aull, " "},
+    {0x29E29F5Cu, 56, 0x56EFBEC4022A1EFDull, "Pulsa \206 para atacar al rival."},
+    {0x29E2A028u, 52, 0xDA42B5CB6FFBCEB9ull, "Golpe a la derecha: \210 derecha + \206"},
+    {0x29E2A071u, 54, 0xDCE968702CB1FDBDull, "Golpe a la izquierda: \210 izquierda + \206"},
+    {0x29E2A0BCu, 48, 0x5E432A1CAD13C9F5ull, "Golpe hacia arriba: \210 arriba + \206"},
+    {0x29E2A101u, 47, 0x6D107ACCDC116B3Bull, "Golpe hacia abajo: \210 abajo + \206"},
+    {0x29E2A145u, 36, 0x88CB28DDDA61428Cull, "Pulsa @ para dar una estocada."},
+    {0x29E2A17Cu, 115, 0xC7E0AA15FA1BF3F0ull, "Mant\303\251n pulsado \203 y pulsa \206 para realizar un ataque de Fuerza con el sable l\303\241ser."},
+    {0x29E2A26Bu, 59, 0xC7B46A85D96273BCull, "Golpea hacia la izquierda y luego hacia la derecha."},
+    {0x29E2A2B9u, 126, 0x276DC25C3E524DB9ull, "Golpea con \210 en estas direcciones para realizar un combo: izquierda, derecha, izquierda, abajo."},
+    {0x29E2A34Au, 86, 0xB32A941ECD155FBFull, "Mant\303\251n pulsado \203 cuando est\303\251 cargado y pulsa \206."},
+    {0x29E2A47Au, 118, 0xF2B5A85A82E747FAull, "Mant\303\251n pulsado \201 y golpea con \210 en la direcci\303\263n opuesta a tu rival cuando ataque para pararlo."},
+    {0x29E2A503u, 130, 0x72B580A7929B37F7ull, "Pulsa \202 para agarrar un objeto y lanzarlo con la Fuerza hacia tu adversario."},
+    {0x29E2A598u, 37, 0x91559F26A0F3E614ull, "Pulsa \211."},
+    {0x29E2A620u, 45, 0x0CCC9D30A5889340ull, "Corre con la Fuerza y luego pulsa \211."},
+    {0x29E2A6DBu, 21, 0xC35919BEEEA9D2BFull, "\206 / \210"},
+    {0x29E2A765u, 28, 0x55735FEB86469B08ull, "\203 + \206"},
+    {0x29E2A7D6u, 58, 0x39144E8CA620553Cull, "\203 + \206 cuando est\303\251s listo"},
+    {0x29E2A908u, 17, 0xAECB3E34275EFD20ull, "\202"},
+    {0x29E2A96Eu, 26, 0x9B6E869E88E43EF1ull, "\211"},
+    {0x29E2B9F9u, 38, 0xD3A53A72C0057E3Aull, "Conecta el mando %d."},
+    {0x29E2BA39u, 56, 0x78DC8DEA1B520D83ull, "Conecta un mando para cada jugador."},
+    {0x29E2BA8Eu, 56, 0xBE0F94583E23FC7Bull, "Conecta el mando %d"},
+    {0x29E47C24u, 90, 0x2476E44B1B65AF15ull, "The controller of a player is missing.\012\012Please reconnect controller %d."},
+    {0x29E47CDFu, 144, 0xD39889E0D020C149ull, "Player 2 needs a controller for 2 Player mode.\012\012Press \207 and Back together on it, or press \201 to go back."},
+    {0x29E4849Du, 9, 0xA7629907D3588624ull, "Press \207"},
+    {0x29E4A6D0u, 42, 0x6779D683580E15DAull, " "},
+    {0x29E4A71Du, 44, 0x66EF7B2BACB7113Eull, " "},
+    {0x29E4AD6Du, 45, 0xE5E69175E984B8B8ull, "Press \206 to attack your opponent."},
+    {0x29E4AE11u, 42, 0x9D8ECC7A6679A16Bull, "Strike right: \210 right + \206"},
+    {0x29E4AE50u, 41, 0x7C3C37ADC5F9FF54ull, "Strike left: \210 left + \206"},
+    {0x29E4AE8Eu, 44, 0x09B4AF55435191FEull, "Strike upwards: \210 up + \206"},
+    {0x29E4AECFu, 45, 0xC011445F80EB0D19ull, "Strike downwards: \210 down + \206"},
+    {0x29E4AF11u, 46, 0x7BC2385BD3D414CBull, "Press @ to stab."},
+    {0x29E4AF52u, 68, 0xEFD7FFB07988B3C3ull, "Hold \203 and press \206 to perform a Force Lightsaber Attack"},
+    {0x29E4B04Au, 94, 0x3E2B5D5B60D5A715ull, "Strike in these directions with \210 to perform a combo: left, right, left, down."},
+    {0x29E4B0BBu, 45, 0x74F181DAE8967914ull, "When charged, hold \203 and press \206."},
+    {0x29E4B1B1u, 111, 0xCEB7CF5127E64FDEull, "Hold \201 and strike with \210 in the opposite direction of your opponent, just as they attack, to parry them."},
+    {0x29E4B233u, 96, 0x8E084BF8239A634Eull, "Press \202 to grip an object and Force Throw it at your opponent."},
+    {0x29E4B2A6u, 29, 0x9B04905A56B6B983ull, "Press \211."},
+    {0x29E4B31Cu, 36, 0x7164BC05859CB1C1ull, "Force Run and then press \211"},
+    {0x29E4B3BBu, 20, 0x61BC79D8F0B799EFull, "\206 / \210"},
+    {0x29E4B437u, 26, 0x4C286BD4116AE2B7ull, "\203 + \206"},
+    {0x29E4B4A4u, 33, 0xF1ECCCBD77E10383ull, "\203 + \206 when ready"},
+    {0x29E4B59Fu, 20, 0x4CCAD5A28FE32635ull, "\202"},
+    {0x29E4B607u, 28, 0xCC60193C45FDD3ACull, "\211"},
+    {0x29E4C564u, 32, 0x2C5F24C494C1EF90ull, "Connect controller %d"},
+    {0x29E4C59Eu, 55, 0x34CF0643D6B8E35Aull, "Please connect a controller for each player."},
+    {0x29E4C5F2u, 52, 0xF9995F5723270FF2ull, "Please connect controller %d"},
+    {0x29E684E1u, 118, 0xFD5E3F61B8B8B6E3ull, "Die Verbindung zum Controller wurde unterbrochen.\012\012Bitte verbinde Controller %d wieder."},
+    {0x29E685BDu, 194, 0x93CA04AB8841314Dull, "F\303\274r zwei Spieler braucht Spieler 2 einen Controller.\012\012Dr\303\274cke darauf Start und Zur\303\274ck zusammen, oder \201, um zum vorigen Bildschirm zur\303\274ckzukehren."},
+    {0x29E68DFEu, 11, 0x9A37DEED3531A151ull, "Dr\303\274cke \207"},
+    {0x29E6B2A6u, 78, 0x6F35229C17026A78ull, " "},
+    {0x29E6B317u, 81, 0x828AF4E829109DFFull, " "},
+    {0x29E6B9ECu, 47, 0xAA05C6C4A64D79C1ull, "Dr\303\274cke \206, um anzugreifen."},
+    {0x29E6BAAEu, 43, 0x9FD1B881406D8CC6ull, "Schlag rechts: \210 nach rechts + \206"},
+    {0x29E6BAEEu, 42, 0xDDEB1ED437A1641Eull, "Schlag links: \210 nach links + \206"},
+    {0x29E6BB2Du, 41, 0xAC962F7A4FA04095ull, "Schlag oben: \210 nach oben + \206"},
+    {0x29E6BB6Bu, 42, 0xDFF1F951366F070Full, "Schlag unten: \210 nach unten + \206"},
+    {0x29E6BBAAu, 45, 0x81899D73A190C650ull, "Dr\303\274cke @ f\303\274r einen Stich."},
+    {0x29E6BBEAu, 84, 0x149741A8F937AF76ull, "Halte \203 gedr\303\274ckt und dr\303\274cke \206 f\303\274r einen Machtschwertangriff."},
+    {0x29E6BCF7u, 119, 0x18E544DDA290B0E8ull, "Schlage mit \210 f\303\274r eine Kombo in diese Richtungen: nach links, nach rechts, nach links, nach unten."},
+    {0x29E6BD81u, 76, 0x9105F3B638240301ull, "Halte \203 nach dem Aufladen gedr\303\274ckt und dr\303\274cke dann \206."},
+    {0x29E6BE9Au, 111, 0x7A2FB801C00519ACull, "Halte \201 gedr\303\274ckt und schlage mit \210 vom Gegner weg, wenn du angegriffen wirst, um zu parieren."},
+    {0x29E6BF1Cu, 140, 0xFC4090EFC61A0F3Bull, "Dr\303\274cke \202, um ein Objekt zu greifen und es mit der Macht nach deinem Gegner zu werfen."},
+    {0x29E6BFBBu, 45, 0x537EADB172443781ull, "Dr\303\274cke \211."},
+    {0x29E6BFFBu, 86, 0x88C05DA19CDEAACBull, "Wenn du weiter entfernt bist, halte \203 gedr\303\274ckt und bewege dich zum Gegner hin."},
+    {0x29E6C064u, 81, 0xBB99B0CCB29A97A5ull, "Sprinte mit der Macht und dr\303\274cke dann \211."},
+    {0x29E6C149u, 27, 0x1B6243EEA1C6B953ull, "\206 / \210"},
+    {0x29E6C1CBu, 19, 0x0A31CE500EE1EF4Eull, "\203 + \206"},
+    {0x29E6C235u, 46, 0x89EE859EB1992A38ull, "\203 + \206, wenn bereit"},
+    {0x29E6C359u, 20, 0xD7DA4F15C28C24E9ull, "\202"},
+    {0x29E6C3C5u, 28, 0x7884775BA73EA9F0ull, "\211"},
+    {0x29E6D4E5u, 55, 0x93DD03893F806A99ull, "Bitte Controller %d anschlie\303\237en."},
+    {0x29E6D4E5u, 55, 0x93DD03893F806A99ull, "Bitte Controller %d anschlie\303\237en."},
+    {0x29E6D536u, 85, 0x89E1C18FC4C21B22ull, "Bitte schlie\303\237e f\303\274r jeden Spieler einen Controller an."},
+/* texts: end */
+};
+#define TXT_NEW_N (int)(sizeof txt_new / sizeof *txt_new)
+/* The same text files lie on the disc several times (the game reads the nearest one): where, how long, and how far that is
+   from the one txt_new counts in. */
+static const struct { uint32_t at, size; int64_t back; } txt_copy[] = {
+/* text files: begin (written by make_texts.py) */
+    {0x178905A0u, 78857, -307970304},
+    {0x17983640u, 80845, -306839552},
+    {0x17A76EA0u, 84507, -305703168},
+    {0x17B6B540u, 81541, -304566080},
+    {0x17C5F060u, 82562, -304111328},
+    {0x17D52F80u, 78857, -302978848},
+    {0x17E3C320u, 78857, -302023552},
+    {0x17E7B2A0u, 84507, -301491456},
+    {0x17EBB820u, 80845, -301366816},
+    {0x17EFAF60u, 82562, -301375456},
+    {0x17F3AD60u, 81541, -300570400},
+    {0x29DE0480u, 81541, 0},
+    {0x29E017A0u, 84507, 0},
+    {0x29E23640u, 80845, 0},
+    {0x29E446A0u, 78857, 0},
+    {0x29E64F40u, 82562, 0},
+/* text files: end */
+};
+#define TXT_COPY_N (int)(sizeof txt_copy / sizeof *txt_copy)
+static void txt_put(int i, uint64_t from, uint64_t to, uint8_t *m)
+{
+    static int pack = -1, known;                          /* known: -1 no, 1 this disc has the texts the port knows */
+    if (icon_set == 3 || known < 0 || (pack >= 0 && i != pack)) return;
+    if (pack < 0) {
+        const size_t n = strlen(disc[i].path);
+        if (n < 11 || _stricmp(disc[i].path + n - 11, "data_wi.rkv")) return;
+        pack = i;
+    }
+    int c = 0;
+    while (c < TXT_COPY_N && (from >= (uint64_t)txt_copy[c].at + txt_copy[c].size || to <= txt_copy[c].at)) c++;
+    if (c == TXT_COPY_N) return;
+    if (!known) {
+        FILE *f = fopen(disc[i].path, "rb");
+        known = f ? 1 : -1;
+        for (int q = 0; f && q < TXT_COPY_N && known > 0; q++)
+            for (int k = 0; k < TXT_NEW_N; k++) {
+                uint8_t b[512];
+                const int64_t x = (int64_t)txt_new[k].at + txt_copy[q].back;
+                if (x < (int64_t)txt_copy[q].at || x >= (int64_t)txt_copy[q].at + txt_copy[q].size) continue;
+                if (_fseeki64(f, x, SEEK_SET) || fread(b, 1, (size_t)txt_new[k].len, f) != (size_t)txt_new[k].len ||
+                    gx_fnv(b, (size_t)txt_new[k].len, 0xCBF29CE484222325ull) != txt_new[k].sum) { known = -1; break; }
+            }
+        if (f) fclose(f);
+        if (known < 0) { printf("The game's texts aren't the ones the port knows: they stay as they are\n"); fflush(stdout); return; }
+    }
+    for (; c < TXT_COPY_N; c++) for (int k = 0; k < TXT_NEW_N; k++) {
+        const uint64_t x = (uint64_t)((int64_t)txt_new[k].at + txt_copy[c].back), y = x + (uint64_t)txt_new[k].len;
+        if (from >= y || to <= x || x < txt_copy[c].at || x >= (uint64_t)txt_copy[c].at + txt_copy[c].size) continue;
+        const size_t n = strlen(txt_new[k].text);
+        for (uint64_t q = from > x ? from : x; q < y && q < to; q++) m[q - from] = q - x < n ? (uint8_t)txt_new[k].text[q - x] : 0;
+        txt_fixed++;
+    }
 }
 /* Copy len bytes from disc position off to the game's memory at dst. */
 /* The disc's files stay open between reads (opening a file each time costs Windows time, more with a virus scanner
@@ -11551,6 +11771,7 @@ static void disc_read(uint32_t dst, uint32_t len, uint64_t off)
         if (!f) { ios_note("disc file missing: %s", d->path); continue; }
         _fseeki64(f, (long long)(from - d->off), SEEK_SET);
         got += (uint32_t)fread(m + (from - off), 1, (size_t)(to - from), f);
+        txt_put(i, from - d->off, to - d->off, m + (from - off));
         ins_seen(i, from - d->off, to - d->off, m + (from - off));
     }
     if (got) txt_fix(m, len);
@@ -13907,7 +14128,7 @@ static volatile int in_rumble[5];                         /* which controllers t
 enum { C_UP, C_DOWN, C_LEFT, C_RIGHT, C_OK, C_BACK, C_ONE, C_TWO, C_PLUS, C_MINUS, C_HOME,
        C_STRIKE, C_SW_L, C_SW_R, C_SW_U, C_SW_D, C_THRUST, C_BLOCK, C_FSTRIKE, C_PUSH, C_GRAB, C_FORCE, C_DODGE,
        C_Q_UP, C_Q_DOWN, C_Q_LEFT, C_Q_RIGHT, C_Q_SHAKE, C_N };
-enum { P_LT = 17, P_RT, P_N };
+enum { P_LT = 17, P_RT, P_N, P_STICK_L = 30, P_STICK_R };   /* (the last two: a stick being moved, only for pictures) */
 typedef struct { const char *id; uint8_t k1, k2, p1, p2; } Bind;
 /* The controller's layout is that of today's PlayStation action games: Square strikes, Triangle strikes with the Force,
    Circle dodges (Cross too: it is the Wii's A), L1 blocks, R1 held = every strike uses the Force, R2 Force push, L2 grab and
@@ -14075,8 +14296,10 @@ static int alias(int vk) { return !bound(vk) && key(vk); }   /* a second key tha
 
 static int used_pad = -1;                                  /* what you touched last: 1 controller, 0 keyboard */
 static int icon_set;                                       /* the launcher's "Button symbols" (native_icons.txt): 0 by itself, 1 Xbox, 2 PlayStation, 3 the Wii's own */
-static void icon_load(void)
+static void icon_load(void)                               /* once: the game's texts are read only once, too */
 {
+    static int done;
+    if (done++) return;
     char path[1100], w[16] = {0};
     cfg_path(path, sizeof path, "native_icons.txt");
     FILE *f = fopen(path, "r");
@@ -14333,6 +14556,7 @@ static const struct { uint64_t hash; int faded; } qte_art[7] = {
 static unsigned long long qte_icons_made;
 /* Your own button pictures, if there are any in LightsaberDuelsPC_buttons: 32-bit TGA.
    Asked for by the XInput code A 13, B 14, X 15, Y 16; "ps" files hold the PlayStation signs. */
+static int pc_fight;                                       /* in a fight some Wii buttons mean something else */
 typedef struct { uint8_t *px; int w, h, tried; } QteArt;
 static const QteArt *qte_button(int p, int ps)
 {
@@ -14367,6 +14591,7 @@ static const uint32_t *qte_icon(int idx)
     static uint32_t *made[4][7];
     static int ver[4][7];
     if (!bind_ready || icon_set == 3) return NULL;
+    if (!pc_fight && idx != 4 && idx != 5) return NULL;   /* the pause menu's list of combos: which way to strike, so the game's own arrows are right */
     const int style = icon_style();
     if (made[style][idx] && ver[style][idx] == bind_ver) return made[style][idx];
     float *img = calloc((size_t)QTE_PX * QTE_PX, 4 * sizeof(float));
@@ -14401,15 +14626,41 @@ static const uint32_t *qte_icon(int idx)
    is redrawn from the game's own picture with your key or your controller's button in its place.
    Four times as big when a graphics card draws; at the picture's own size for the processor, which would only skip
    pixels of a bigger one. */
-enum { PC_FONT, PC_HAND, PC_CONSOLE, PC_REMOTE, PC_STRAP1, PC_STRAP2, PC_N };
-static const struct { uint64_t hash; int w, h, fmt; } pc_list[PC_N] = {
-    {0x798F65C420553A4Full, 512, 256, 14}, {0xF94D8BCD618E2CA3ull, 68, 68, 6}, {0x75FFD2697AFDFB2Aull, 84, 84, 6},
-    {0x6CE12F7C556CB1D6ull, 128, 128, 6}, {0x65DF45833CB4D094ull, 640, 480, 14}, {0xA27FF13530751FD1ull, 640, 480, 14}};
-static uint64_t pc_hash(int id, int w, int h, int fmt)
+enum { PC_FONT, PC_HAND, PC_CONSOLE, PC_REMOTE, PC_STRAP1, PC_STRAP2, PC_CONTROLS, PC_HAND2, PC_BAN, PC_N, PC_LOCK, PC_EMPTY };
+static const struct { uint64_t hash; int w, h, fmt, kind, arg; } pc_list[] = {
+    {0x798F65C420553A4Full, 512, 256, 14, PC_FONT, 0}, {0xF94D8BCD618E2CA3ull, 68, 68, 6, PC_HAND, 0}, {0x75FFD2697AFDFB2Aull, 84, 84, 6, PC_CONSOLE, 0},
+    {0x6CE12F7C556CB1D6ull, 128, 128, 6, PC_REMOTE, 0}, {0xF244C6A91C547567ull, 68, 68, 6, PC_HAND2, 0}, {0xA987AEC8BFD4B8B6ull, 64, 64, 6, PC_BAN, 0},
+    {0x0528ECCBCDC33A70ull, 856, 480, 6, PC_CONTROLS, 0},      /* the pause menu's page of controls */
+    /* the saber lock's remotes: up, down, left, right, forward */
+    {0x0A3A6EFC5C0A7CACull, 128, 128, 6, PC_LOCK, 0}, {0x7A50864532FA164Dull, 128, 128, 6, PC_LOCK, 1}, {0x7030C7085FFCD29Aull, 128, 128, 6, PC_LOCK, 2},
+    {0xCAAFCFAB98449C4Cull, 128, 128, 6, PC_LOCK, 3}, {0x6E76F70940558EB8ull, 128, 128, 6, PC_LOCK, 4},
+    /* "hold it flat", "don't shake it": nothing to say here (their texts are gone too) */
+    {0x469F31E5A2FDF55Full, 128, 128, 6, PC_EMPTY, 0}, {0xAFC6BEB7E08CDCB1ull, 128, 128, 6, PC_EMPTY, 0}, {0x34A6CD6FD855ECBBull, 128, 128, 6, PC_EMPTY, 0},
+    {0x5E0EFDC1AD218BB7ull, 128, 128, 6, PC_EMPTY, 0}, {0xC59BACFD42941E5Aull, 128, 128, 6, PC_EMPTY, 0}, {0xDB3218DCA4EDC605ull, 128, 128, 6, PC_EMPTY, 0},
+    {0xD687E7614D14F49Full, 128, 128, 6, PC_EMPTY, 0},
+    /* the two wrist strap screens: 4:3 and 16:9, seven languages */
+    {0x65DF45833CB4D094ull, 640, 480, 14, PC_STRAP1, 0}, {0xA27FF13530751FD1ull, 640, 480, 14, PC_STRAP2, 0},
+    {0x5FB05C2590E455CCull, 640, 480, 14, PC_STRAP1, 0}, {0xD9CE80FDA5C1999Full, 640, 480, 14, PC_STRAP1, 0},
+    {0x22D31A7D73ADED88ull, 640, 480, 14, PC_STRAP1, 0}, {0x498C30372816BFFCull, 640, 480, 14, PC_STRAP1, 0},
+    {0x732DCBC42B358B0Dull, 640, 480, 14, PC_STRAP1, 0}, {0xDA339B7BD5653227ull, 640, 480, 14, PC_STRAP1, 0},
+    {0xA2B8C3B4A26C2636ull, 640, 480, 14, PC_STRAP1, 0}, {0x581274BEF6D78DE9ull, 640, 480, 14, PC_STRAP1, 0},
+    {0x749941733A4FCA4Full, 640, 480, 14, PC_STRAP1, 0}, {0x9AF5DEFE486F6AD2ull, 640, 480, 14, PC_STRAP1, 0},
+    {0x2F4D5F313287C45Full, 640, 480, 14, PC_STRAP1, 0}, {0xF1006861B715D2F7ull, 640, 480, 14, PC_STRAP1, 0},
+    {0xEE916932F9151F24ull, 640, 480, 14, PC_STRAP1, 0},
+    {0xB4311A4CCE5F3745ull, 640, 480, 14, PC_STRAP2, 0}, {0x41C6E6D69D50A872ull, 640, 480, 14, PC_STRAP2, 0},
+    {0x4FBD9F8BA067B666ull, 640, 480, 14, PC_STRAP2, 0}, {0xF0FA90F12B432E4Dull, 640, 480, 14, PC_STRAP2, 0},
+    {0x26AF514A4636F15Full, 640, 480, 14, PC_STRAP2, 0}, {0x309894E844C5F727ull, 640, 480, 14, PC_STRAP2, 0},
+    {0x5E15663568589B92ull, 640, 480, 14, PC_STRAP2, 0}, {0x977892D349396CAEull, 640, 480, 14, PC_STRAP2, 0},
+    {0x032811F3BBB412F8ull, 640, 480, 14, PC_STRAP2, 0}, {0xBD1F7A7ADB938F79ull, 640, 480, 14, PC_STRAP2, 0},
+    {0xA58416D2F10C8860ull, 640, 480, 14, PC_STRAP2, 0}, {0xCAB5A80AD50CCFCEull, 640, 480, 14, PC_STRAP2, 0},
+    {0x42D5655A04C2099Aull, 640, 480, 14, PC_STRAP2, 0},
+};
+static int pc_find(uint64_t h, int w, int ht, int fmt)     /* which one it is, or -1 */
 {
-    return pc_list[id].w == w && pc_list[id].h == h && pc_list[id].fmt == fmt ? pc_list[id].hash : 0;
+    for (int i = 0; i < (int)(sizeof pc_list / sizeof *pc_list); i++)
+        if (pc_list[i].hash == h && pc_list[i].w == w && pc_list[i].h == ht && pc_list[i].fmt == fmt) return i;
+    return -1;
 }
-static int pc_fight;                                       /* in a fight some Wii buttons mean something else */
 static unsigned long long pc_made;
 typedef struct { float *p; int w, h; float s; } PcImg;     /* premultiplied r g b a; s: pixels for each of the game's */
 static void pc_box(PcImg *m, float x0, float y0, float x1, float y1, float rad, float r, float g, float b, float a)
@@ -14456,10 +14707,10 @@ static void pc_key(PcImg *m, float x0, float y0, float x1, float y1, int vk)
 {
     const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, s = (x1 - x0 < y1 - y0 ? x1 - x0 : y1 - y0), th = s * 0.052f + 0.2f, k = 0.1f;
     pc_cap(m, x0, y0, x1, y1);
-    if (vk == 1 || vk == 2) {                              /* a mouse with that button lit */
+    if (vk >= 1 && vk <= 3) {                              /* a mouse with that button lit (3: none, it is to be moved) */
         pc_box(m, cx - s * 0.23f, cy - s * 0.33f, cx + s * 0.23f, cy + s * 0.33f, s * 0.21f, k, k, k, 1);
         pc_box(m, cx - s * 0.17f, cy - s * 0.27f, cx + s * 0.17f, cy + s * 0.27f, s * 0.16f, 0.9f, 0.92f, 0.95f, 1);
-        pc_box(m, vk == 1 ? cx - s * 0.18f : cx, cy - s * 0.29f, vk == 1 ? cx : cx + s * 0.18f, cy - s * 0.02f, s * 0.05f, 0.05f, 0.45f, 0.95f, 1);
+        if (vk < 3) pc_box(m, vk == 1 ? cx - s * 0.18f : cx, cy - s * 0.29f, vk == 1 ? cx : cx + s * 0.18f, cy - s * 0.02f, s * 0.05f, 0.05f, 0.45f, 0.95f, 1);
         pc_line(m, cx - s * 0.2f, cy - s * 0.01f, cx + s * 0.2f, cy - s * 0.01f, th * 0.6f, k, k, k);
         pc_line(m, cx, cy - s * 0.3f, cx, cy - s * 0.02f, th * 0.6f, k, k, k);
         return;
@@ -14533,6 +14784,18 @@ static void pc_pad(PcImg *m, float x0, float y0, float x1, float y1, int p, int 
         pc_box(m, cx - r + rim, cy - a, cx + r - rim, cy + a, s * 0.05f, 0.085f, 0.09f, 0.105f, 1);
         const float hx = cx + dx * s * 0.29f, hy = cy + dy * s * 0.29f, w = dx != 0 ? s * 0.15f : a, h = dx != 0 ? a : s * 0.15f;
         pc_box(m, hx - w, hy - h, hx + w, hy + h, s * 0.05f, L, L, L, 1);
+        return;
+    }
+    if (p == P_STICK_L || p == P_STICK_R) {                /* a stick to move: four arrows around it */
+        pc_dark(m, cx - r, cy - r, cx + r, cy + r, r, s * 0.045f);
+        for (int i = 0; i < 4; i++) {
+            const float dx = i == 0 ? 1 : i == 1 ? -1 : 0, dy = i == 2 ? 1 : i == 3 ? -1 : 0, a = s * 0.40f, b = s * 0.33f, k = s * 0.07f;
+            pc_line(m, cx + dx * a, cy + dy * a, cx + dx * b - dy * k, cy + dy * b + dx * k, s * 0.022f, L, L, L);
+            pc_line(m, cx + dx * a, cy + dy * a, cx + dx * b + dy * k, cy + dy * b - dx * k, s * 0.022f, L, L, L);
+        }
+        pc_box(m, cx - r * 0.54f, cy - r * 0.54f, cx + r * 0.54f, cy + r * 0.54f, r * 0.54f, 0.72f, 0.74f, 0.78f, 1);
+        pc_box(m, cx - r * 0.46f, cy - r * 0.46f, cx + r * 0.46f, cy + r * 0.46f, r * 0.46f, 0.20f, 0.21f, 0.24f, 1);
+        pc_text(m, p == P_STICK_L ? "L" : "R", cx, cy, s * 0.25f, s * 0.04f, L, L, L);
         return;
     }
     const char *word = pad_word(p, style);
@@ -14634,24 +14897,27 @@ static void pc_act(PcImg *m, float x0, float y0, float x1, float y1, int a, int 
 }
 static void pc_glyphs(PcImg *m, int style, int fight)
 {
-    static const struct { int x0, y0, x1, y1; } at[10] = {                  /* - + A C Z 1 2 B, remote swing, Nunchuk swing */
+    /* - + A C Z 1 2 B, remote swing, Nunchuk swing, @. No text of the game needs the -, the swings and the @ as they were: the
+       port's own texts (txt_new) use them for strike, right stick or mouse, Force push and thrust. */
+    static const struct { int x0, y0, x1, y1; } at[11] = {
         {1, 1, 41, 41}, {44, 1, 84, 41}, {87, 1, 127, 41}, {130, 1, 170, 41}, {173, 1, 213, 41}, {216, 1, 256, 41},
-        {259, 1, 299, 41}, {302, 1, 332, 41}, {53, 217, 76, 244}, {79, 217, 104, 244}};
-    for (int i = 0; i < 10; i++) {
+        {259, 1, 299, 41}, {302, 1, 332, 41}, {50, 217, 76, 243}, {79, 217, 105, 243}, {336, 83, 364, 112}};
+    for (int i = 0; i < 11; i++) {
         const float x0 = (float)at[i].x0, y0 = (float)at[i].y0, x1 = (float)at[i].x1, y1 = (float)at[i].y1;
         const int z = (int)m->s;
         for (int y = at[i].y0 * z; y < at[i].y1 * z; y++) memset(m->p + 4 * ((size_t)y * m->w + at[i].x0 * z), 0, sizeof(float) * 4 * (size_t)((at[i].x1 - at[i].x0) * z));
         switch (i) {
-        case 0: pc_act(m, x0, y0, x1, y1, C_MINUS, style); break;
+        case 0: if (style) pc_act(m, x0, y0, x1, y1, C_STRIKE, style); else pc_key(m, x0, y0, x1, y1, 1); break;
         case 1: pc_act(m, x0, y0, x1, y1, C_PLUS, style); break;
         case 2: if (!style && fight && bind[C_OK].k2) pc_key(m, x0, y0, x1, y1, bind[C_OK].k2); else pc_act(m, x0, y0, x1, y1, C_OK, style); break;
         case 3: pc_act(m, x0, y0, x1, y1, C_GRAB, style); break;
         case 4: pc_act(m, x0, y0, x1, y1, style || fight ? C_FORCE : C_BLOCK, style); break;   /* Nunchuk Z */
-        case 5: pc_act(m, x0, y0, x1, y1, C_ONE, style); break;
-        case 6: pc_act(m, x0, y0, x1, y1, C_TWO, style); break;
+        case 5: if (style && fight) pc_pad(m, x0, y0, x1, y1, 4, style); else pc_act(m, x0, y0, x1, y1, C_ONE, style); break;   /* in a fight: D-pad right and left */
+        case 6: if (style && fight) pc_pad(m, x0, y0, x1, y1, 3, style); else pc_act(m, x0, y0, x1, y1, C_TWO, style); break;
         case 7: if (fight && !style) pc_key(m, x0, y0, x1, y1, 2); else pc_act(m, x0, y0, x1, y1, fight ? C_BLOCK : C_BACK, style); break;   /* B: block, or back */
-        case 8: if (style) pc_act(m, x0, y0, x1, y1, C_STRIKE, style); else pc_key(m, x0, y0, x1, y1, 1); break;   /* swing the remote: strike */
-        default: pc_act(m, x0, y0, x1, y1, C_PUSH, style); break;                                            /* swing the Nunchuk: Force push */
+        case 8: if (style) pc_pad(m, x0, y0, x1, y1, P_STICK_R, style); else pc_key(m, x0, y0, x1, y1, 3); break;
+        case 9: pc_act(m, x0, y0, x1, y1, C_PUSH, style); break;
+        default: pc_act(m, x0, y0, x1, y1, C_THRUST, style); break;
         }
     }
 }
@@ -14691,14 +14957,65 @@ static void pc_screen(PcImg *m, int lock, int style)       /* instead of the wri
         pc_line(m, 322, 160, 322, 390, 1.2f, 0.20f, 0.62f, 1.0f);
     }
 }
-static const uint32_t *pc_art(int id, const GxTex *t, int *rw, int *rh)
+static void pc_page(PcImg *m, int style)                   /* the pause menu's page of controls: a sign beside each of the game's words */
+{
+    /* evade, block, move: the game writes only the word there */
+    if (style) pc_act(m, 487, 64, 527, 104, bind[C_DODGE].p1 ? C_DODGE : C_OK, style);
+    else pc_key(m, 487, 64, 527, 104, bind[C_OK].k2 ? bind[C_OK].k2 : bind[C_OK].k1);
+    if (style) pc_act(m, 330, 108, 374, 152, C_BLOCK, style); else pc_key(m, 330, 108, 374, 152, 2);
+    const float cx = 402, cy = 292;
+    if (!style) {                                          /* the four keys that move, and the mouse */
+        static const int k[4] = {C_UP, C_LEFT, C_DOWN, C_RIGHT};
+        static const float at[4][2] = {{-62, -42}, {-104, 0}, {-62, 0}, {-20, 0}};
+        for (int i = 0; i < 4; i++) pc_act(m, cx + at[i][0], cy + at[i][1], cx + at[i][0] + 38, cy + at[i][1] + 38, k[i], 0);
+        pc_box(m, cx + 42, cy - 50, cx + 98, cy + 42, 28, 0.13f, 0.14f, 0.16f, 1);
+        pc_box(m, cx + 45, cy - 47, cx + 95, cy + 39, 25, 0.90f, 0.92f, 0.95f, 1);
+        pc_line(m, cx + 46, cy - 12, cx + 94, cy - 12, 1.3f, 0.13f, 0.14f, 0.16f);
+        pc_line(m, cx + 70, cy - 46, cx + 70, cy - 12, 1.3f, 0.13f, 0.14f, 0.16f);
+        pc_box(m, cx + 66, cy - 36, cx + 74, cy - 20, 4, 0.05f, 0.45f, 0.95f, 1);
+        return;
+    }
+    pc_pad(m, 230, 179, 270, 219, P_STICK_L, style);
+    /* a controller, with its own signs on it */
+    for (int side = -1; side <= 1; side += 2) {
+        pc_box(m, cx + side * 52 - 25, cy - 57, cx + side * 52 + 25, cy - 30, 9, 0.62f, 0.64f, 0.68f, 1);
+        pc_box(m, cx + side * 52 - 23, cy - 55, cx + side * 52 + 23, cy - 30, 8, 0.16f, 0.17f, 0.20f, 1);
+    }
+    for (int in = 0; in < 2; in++) {                       /* its edge, then its body */
+        const float e = in ? 0.0f : 3.0f, r = in ? 0.88f : 0.13f, g = in ? 0.90f : 0.14f, b = in ? 0.94f : 0.17f;
+        for (int side = -1; side <= 1; side += 2) {
+            pc_line(m, cx + side * 62, cy - 4, cx + side * 78, cy + 50, 21 + e, r, g, b);
+            pc_line(m, cx + side * 58, cy - 14, cx + side * 68, cy + 6, 27 + e, r, g, b);
+        }
+        pc_box(m, cx - 74 - e, cy - 44 - e, cx + 74 + e, cy + 28 + e, 24 + e, r, g, b, 1);
+    }
+    const int ps = style == 2;
+    const float fx = cx + 58, fy = cy - 14, d = 14.5f;     /* the four face buttons, where they sit */
+    static const int face[4] = {16, 13, 15, 14};           /* up, down, left, right */
+    for (int i = 0; i < 4; i++) {
+        const float x = fx + (i == 2 ? -d : i == 3 ? d : 0), y = fy + (i == 0 ? -d : i == 1 ? d : 0);
+        pc_pad(m, x - 8.5f, y - 8.5f, x + 8.5f, y + 8.5f, face[i], style);
+    }
+    const float dx = ps ? cx - 58 : cx - 28, dy = ps ? cy - 14 : cy + 14, lx = ps ? cx - 28 : cx - 58, ly = ps ? cy + 14 : cy - 14;
+    pc_box(m, dx - 5, dy - 15, dx + 5, dy + 15, 2, 0.16f, 0.17f, 0.20f, 1);
+    pc_box(m, dx - 15, dy - 5, dx + 15, dy + 5, 2, 0.16f, 0.17f, 0.20f, 1);
+    pc_pad(m, lx - 15, ly - 15, lx + 15, ly + 15, P_STICK_L, style);
+    pc_pad(m, cx + 28 - 15, cy + 14 - 15, cx + 28 + 15, cy + 14 + 15, P_STICK_R, style);
+    pc_pad(m, cx - 24, cy - 32, cx - 10, cy - 18, 6, style);
+    pc_pad(m, cx + 10, cy - 32, cx + 24, cy - 18, 5, style);
+}
+static const uint32_t *pc_art(int at, const GxTex *t, int *rw, int *rh)   /* at: its place in pc_list */
 {
     static uint32_t *made[PC_N][4][2][2], *orig[PC_N];
     static int ver[PC_N][4][2][2];
     if (!bind_ready || icon_set == 3) return NULL;
-    const int big = gpu_want && __atomic_load_n(&gpu_have, __ATOMIC_ACQUIRE) && (id == PC_FONT || id >= PC_REMOTE), z = big ? id >= PC_STRAP1 ? 2 : 4 : 1;
-    const int w = pc_list[id].w, h = pc_list[id].h, W = w * z, H = h * z, style = icon_style();
-    const int fight = id == PC_FONT ? pc_fight : 0;
+    const int w = pc_list[at].w, h = pc_list[at].h, id = pc_list[at].kind;
+    if (id == PC_EMPTY) { static const uint32_t none[4]; *rw = *rh = 2; return none; }
+    if (id == PC_LOCK) { *rw = *rh = QTE_PX; return qte_icon(pc_list[at].arg); }
+    const int hand = id == PC_HAND || id == PC_HAND2;
+    const int big = gpu_want && __atomic_load_n(&gpu_have, __ATOMIC_ACQUIRE) && !hand && id != PC_CONSOLE, z = big ? id >= PC_STRAP1 && id <= PC_CONTROLS ? 2 : 4 : 1;
+    const int W = w * z, H = h * z, style = icon_style();
+    const int fight = id == PC_FONT || id == PC_REMOTE ? pc_fight : 0;
     *rw = W; *rh = H;
     if (made[id][style][fight][big] && ver[id][style][fight][big] == bind_ver) return made[id][style][fight][big];
     if (!orig[id]) {                                       /* the game's own picture, unpacked once */
@@ -14733,7 +15050,7 @@ static const uint32_t *pc_art(int id, const GxTex *t, int *rw, int *rh)
             }
         }
     if (id == PC_FONT) pc_glyphs(&m, style, fight);
-    else if (id == PC_HAND) {                              /* the pointer without its player number */
+    else if (hand) {                              /* the pointer without its player number */
         for (int y = 35; y < 55; y++)
             for (int x = 29; x < 40; x++) memcpy(m.p + 4 * (y * w + x), m.p + 4 * (y * w + 27), 4 * sizeof(float));
     } else if (id == PC_CONSOLE) {                         /* a monitor on the same tile */
@@ -14746,7 +15063,16 @@ static const uint32_t *pc_art(int id, const GxTex *t, int *rw, int *rh)
         pc_box(&m, 28, 64, 56, 69, 2.5f, 0.38f, 0.41f, 0.46f, 1);
     } else if (id == PC_REMOTE) {                          /* the remote to shake: your shake key */
         memset(m.p, 0, (size_t)W * H * 4 * sizeof(float));
-        pc_act(&m, 30, 50, 76, 96, C_Q_SHAKE, style);
+        if (fight) pc_act(&m, 30, 50, 76, 96, C_Q_SHAKE, style);
+        else if (style) pc_pad(&m, 30, 50, 76, 96, P_STICK_R, style);   /* the list of combos: strike that way */
+        else pc_key(&m, 30, 50, 76, 96, 3);
+    } else if (id == PC_BAN) {                             /* "Home isn't possible now" */
+        memset(m.p, 0, (size_t)W * H * 4 * sizeof(float));
+        pc_act(&m, 4, 4, 60, 60, C_HOME, style);
+        pc_line(&m, 13, 51, 51, 13, 2.6f, 0.95f, 0.22f, 0.20f);
+    } else if (id == PC_CONTROLS) {
+        memset(m.p, 0, (size_t)W * H * 4 * sizeof(float));
+        pc_page(&m, style);
     } else pc_screen(&m, id == PC_STRAP2, style);
     for (size_t i = 0; i < (size_t)W * H; i++) {
         const float *c = m.p + 4 * i;
@@ -14944,6 +15270,11 @@ static uint16_t input_read(void)
     fight_look();
     const int front = in_front(), fight = in_fight && !wm_ir_on;
     pc_fight = fight;
+    /* "press start" on the title wants A and B from the game's remote, and so does leaving out a film: Start is both until a
+       fight begins (from there on it pauses), and again once you are back in the menus */
+    static int fought;
+    if (in_fight) fought = 1; else if (wm_ir_on) fought = 0;
+    const int start_ab = !fought && !wm_ir_on;
     if (front) {
         if (front == 2 && gx_pic_w > 0) {   /* the mouse is the pointer */
             int pt[2];
@@ -15010,7 +15341,7 @@ static uint16_t input_read(void)
         if (fight && !lock_on() && (alias(0x09) || held(C_DODGE))) b |= WB_A;   /* Tab: dodge too */
         if (fight && held(C_FORCE)) cz |= 1;                          /* Ctrl: hold the Force */
         if (held(C_ONE)) b |= WB_ONE;    if (held(C_TWO)) b |= WB_TWO;
-        if (held(C_PLUS)) b |= WB_PLUS;                               /* + */
+        if (held(C_PLUS)) b |= start_ab ? WB_A | WB_B : WB_PLUS;      /* + */
         if (held(C_MINUS)) b |= WB_MINUS;                             /* - */
         if (held(C_HOME)) b |= WB_HOME;
         {   /* in a fight: X = Force push, C = pick up and throw, G = strike with the Force. Elsewhere X = A and B together */
@@ -15087,9 +15418,7 @@ static uint16_t input_read(void)
             }
             if (pad_act(C_HOME, st) || (x & 0x0030) == 0x0030) b |= WB_HOME;  /* PS / Home, or Start + Back together */
             else { if (pad_act(C_PLUS, st)) b |= WB_PLUS;  if (pad_act(C_MINUS, st)) b |= WB_MINUS; }
-            static int past_title;                                            /* the title comes before the first menu you point in */
-            if (wm_ir_on || fight) past_title = 1;
-            if (!past_title && pad_act(C_PLUS, st)) b |= WB_A | WB_B;         /* "press A and B" there: Options / Start does it */
+            if (start_ab && pad_act(C_PLUS, st)) b |= WB_A | WB_B;
             if (pad_act(C_OK, st)) b |= WB_A;                                 /* (with a direction: dodge) */
             if (pad_act(C_BACK, st)) {
                 if (!fight) b |= WB_B;
@@ -15102,7 +15431,7 @@ static uint16_t input_read(void)
                 }
             }
             if (!fight) { if (pad_act(C_ONE, st)) b |= WB_ONE;  if (pad_act(C_TWO, st)) b |= WB_TWO; }
-            else if (x & 0x0020) { if (x & 0x4000) b |= WB_ONE;  if (x & 0x8000) b |= WB_TWO; }   /* in a fight: hold Back for 1 and 2 */
+            else if (!lock_on() && !(x & 0x0020)) { if (x & 0x0008) b |= WB_ONE;  if (x & 0x0004) b |= WB_TWO; }   /* in a fight (the tutorial's "go on" and "again"): D-pad right and left */
             int16_t lx = (int16_t)(st[8] | st[9] << 8), ly = (int16_t)(st[10] | st[11] << 8);
             if (lx > 7849 || lx < -7849) sx += lx / 341;                      /* left stick -> Nunchuk stick */
             if (ly > 7849 || ly < -7849) sy += ly / 341;

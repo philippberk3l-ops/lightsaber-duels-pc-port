@@ -17,6 +17,13 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
 - You can choose which button symbols the game shows: Xbox, PlayStation or the original Wii ones. It is in the launcher under
   Settings, General, Button symbols. Automatic, the default, follows the controller you use.
 - With PlayStation chosen, the launcher's Controls page says Cross, Circle, L1, R1 and so on.
+- The symbols are in the menus, the pause menu, the tutorial, the saber lock and the fights. They show the button that really
+  does it: change a button on the Controls page and its symbol changes too.
+- The Wii Remote and Nunchuk are gone: the pause menu's Controls page shows a controller (or keyboard and mouse) with your own
+  buttons, the tutorial no longer holds up a Wii Remote, and its texts say "press" instead of "swing" in English, German,
+  French, Spanish and Italian. "Wii (original)" brings all of that back.
+- In the tutorial the D-pad's right and left go on or repeat the lesson.
+- An HD pack made by the launcher no longer puts the Wii's button pictures back over the symbols. Your own pictures still do.
 
 ## 0.1.6
 
