@@ -3,7 +3,7 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
-## Unreleased
+## 0.1.7
 
 **Controls**
 - The controller has a new layout, like modern PlayStation action games:
@@ -29,6 +29,11 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
 
 **Picture**
 - The fighters are lit properly again when the graphics card draws, with Direct3D 11 and with Vulkan. They were nearly black.
+
+**Cheats**
+- With "All other extras" on, fights show the health bars and the tutorial its texts again. The switch had also set the game's
+  own "Disable HUD" cheat. Concept art and credits stay open, and saves are put right by themselves. If you want the display off,
+  the game's own code for it (Extras, Cheats) still works, until you close the game.
 
 ## 0.1.6
 
