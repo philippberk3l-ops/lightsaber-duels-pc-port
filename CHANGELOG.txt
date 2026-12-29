@@ -10,9 +10,11 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
   body, moves, dodges and deaths.
 - Your PC makes him from the droid that is on your own disc; none of it is in the download. If that doesn't work with your
   disc, the game runs without him.
-- His droid steps are the game's own. If you have the mod Movie Duels and ffmpeg on your PC, he also gets a voice and the
-  staff's own sounds from it. Otherwise he has no voice and the staff sounds like a lightsaber.
-- He is new, so please report what looks wrong. The moves he has no version of are Anakin's.
+- His droid steps and the swings of his staff are the game's own. If you have the mod Movie Duels and ffmpeg on your PC, he
+  also gets a voice and more staff sounds from it. Otherwise he has no voice, and hits, blocks and the hum sound like a
+  lightsaber's.
+- He is new, so please report what looks wrong. His strength and the moves he has no version of are
+  Anakin's, and the loading picture shows his opponent.
 
 **Controls**
 - The controller has a new layout, like modern PlayStation action games:

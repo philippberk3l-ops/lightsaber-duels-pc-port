@@ -11344,6 +11344,22 @@ static void ins_swap_load(void)
    laid over what the game reads, always. The files lie where the archive has pictures that no part of the game asks for.
    mag_can: the file is there and fits this disc. Without it the game is as always. */
 static int mag_can;
+static void ins_fit_user(const InsArc *a, int list, int first)   /* what native_swap.txt changes, by name, in his list too: it covers the disc's */
+{
+    uint8_t *d = ins_swap[list].more;
+    const uint32_t rows = (a->text - ins_swap[list].at) / 20, len = ins_swap[list].len;
+    for (int s = 0; s < first; s++) {
+        if (ins_swap[s].disc != a->disc) continue;
+        const InsFile *w = a->f, *e = a->f + a->n;
+        for (; w < e; w++) if (ins_swap[s].len == 12 ? w->at + 8 == ins_swap[s].at : a->text + w->name + (uint32_t)strlen(a->names + w->name) - 1 == ins_swap[s].at) break;
+        for (uint32_t r = 0; w < e && r < rows; r++) {
+            const uint32_t nm = rows * 20 + ins_u32(d + 20 * r, 0), l = (uint32_t)strlen(a->names + w->name);
+            if (nm + l >= len || _strnicmp((const char *)d + nm, a->names + w->name, l + 1)) continue;
+            if (ins_swap[s].len == 12) memcpy(d + 20 * r + 8, ins_swap[s].b, 12); else d[nm + l - 1] = ins_swap[s].b[0];
+            break;
+        }
+    }
+}
 static void ins_fit_load(void)
 {
     char path[1400];
@@ -11364,12 +11380,17 @@ static void ins_fit_load(void)
         snprintf(ins_swap[s].what, sizeof ins_swap[s].what, "the MagnaGuard: %u bytes at %u", len, at);
     }
     fclose(f);
-    if (n > 0 && k == n) mag_can = 1;
+    if (n > 0 && k == n) {
+        mag_can = 1;
+        const InsArc *a = &ins_arc[arc];
+        const uint32_t rows = 20u * (uint32_t)(a->n + a->odd);
+        for (int s = first; s < ins_swaps; s++) if (ins_swap[s].at + rows == a->text && ins_swap[s].len > rows) ins_fit_user(a, s, first);
+    }
     else while (ins_swaps > first) free(ins_swap[--ins_swaps].more);   /* all of it or nothing */
 }
 
 /* The game knows ten fighters, by number. He is no eleventh: wherever only the number counts (strength, texts, sounds) he is Anakin's, 0.
-   But his button has a code of its own, and his name is MAG_MagnaGuard: by that name the game finds his model, his moves and his weapon.
+   But his button has a code of its own, and his name is MGP_MagnaGuard: by that name the game finds his model, his moves and his weapon.
    rt_roster gets some functions of the character select screen first and puts his name where the number gave Anakin's. */
 #define MAG_BOX 0x80002E00u                               /* a place in the game's memory that it doesn't use: his strings and weapons */
 #define MAG_STATE 0x80585F20u                             /* who fights: name of player p at + 0x40 + 0x28 * p */
@@ -11378,9 +11399,11 @@ static int mag_on[2], mag_code, mag_shown[2], mag_load, mag_box;
 static uint32_t mag_view;
 static void mag_say(uint32_t a, const char *t) { memcpy(mem_ptr(a), t, strlen(t) + 1); }
 static int mag_is(uint32_t a, const char *t) { return a >= 0x80000000u && a < 0x94000000u && !_strnicmp((const char *)mem_ptr(a), t, strlen(t)); }
-static int mag_named(uint32_t p) { return p < 2 && mag_is(MAG_STATE + 0x40 + 0x28 * p, "MAG_"); }
+static int mag_named(uint32_t p) { return p < 2 && mag_is(MAG_STATE + 0x40 + 0x28 * p, "MGP_"); }
 /* His staff hits with all of it. The game draws its two blades between two points on each end of it, and sweeps the same two lines
    through the others to see who is hit: only while it does that, they reach from his fist to where the lightning ends. */
+static int mag_barred(void) { const uint32_t mode = MEM_READ32(MAG_STATE + 0x90); return mode == 1 || mode == 4; }   /* the game sets the fighters itself */
+static uint32_t aud_taped;                                /* tests: samples written so far */
 static int mag_struck, mag_tell = -1, mag_old;
 static float mag_far[2];
 static const char *mag_who(uint32_t f) { uint32_t n = f ? MEM_READ32(MEM_READ32(f)) : 0; return n >= 0x80000000u && n < 0x94000000u ? (const char *)mem_ptr(n) : "?"; }
@@ -11425,14 +11448,42 @@ static uint32_t mag_event(const char *name)               /* a sound event of th
     for (uint32_t i = 0; list && i < n && i < 4096; i++) { uint32_t e = MEM_READ32(list + 4 * i); if (e && !strcmp((const char *)mem_ptr(MEM_READ32(e)), name)) return e; }
     return 0;
 }
+static int mag_alone(const char *event)                   /* a fight with him, and without the fighter this sound belongs to? */
+{
+    int his = 0;
+    for (uint32_t i = 0; i < 2; i++) {
+        const uint32_t f = MEM_READ32(0x80582628u + 0x38 + 0x14 * i);
+        const char *n = f ? mag_who(f) : "?";
+        if (strlen(n) < 10 || !strncmp(n + 4, event, 6)) return 0;
+        his |= !strncmp(n, "MGP_", 4);
+    }
+    return his;
+}
+static int mag_lent(const char *w)                        /* Anakin's or Ahsoka's ... that the moves for two play */
+{
+    static const char *const all[] = {"SaberStrikeHoz", "SaberStrikeVert", "SaberStrikeSpecial", "SaberStab", "SaberOn", "SaberOff", "Jump", "Grunt", "Flinch", "HeavyGrunt"};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+        const size_t n = strlen(all[i]);
+        if (!strncmp(w, all[i], n) && (!w[n] || !strcmp(w + n, "Wii"))) return w[n] ? 2 : 1;
+    }
+    return 0;
+}
 static void mag_sound(CPUContext *ctx, void (*game)(CPUContext *))
 {
     static const char *const no[] = {"LSImpact", "LSBlockAttack", "LSLock1", "LSLock2", "LSDeflect"}, *const his[] = {"MGPImpact", "MGPBlockAttack", "MGPBlockAttack", "MGPBlockAttack", "MGPDeflect"};
     const char *name = (const char *)mem_ptr(MEM_READ32(ctx->r[3]));
     if (name[0] == 'L' && name[1] == 'S' && (mag_named(0) || mag_named(1)))
         for (int i = 0; i < 5; i++) if (!strcmp(name, no[i]) && (i || mag_struck)) { uint32_t e = mag_event(his[i]); if (e) { ctx->r[3] = e; name = his[i]; } break; }
+    /* moves for two (saber locks) come with Anakin's or Ahsoka's sounds, whoever fights: his own if neither is there */
+    if (name[0] == 'A' && (!strncmp(name, "Anakin", 6) || !strncmp(name, "Ahsoka", 6)) && mag_lent(name + 6) && mag_alone(name)) {
+        char want[64];
+        if (mag_lent(name + 6) == 2) { ctx->r[3] = 0xFFFFFFFFu; return; }   /* the saber once more, for a controller's speaker */
+        snprintf(want, sizeof want, "MagGrd%s", name + 6);
+        const uint32_t e = mag_event(want);
+        if (e) { ctx->r[3] = e; name = (const char *)mem_ptr(MEM_READ32(e)); }
+    }
     game(ctx);
-    if (mag_tell > 0) out("Sound: %s%s\n", name, (int32_t)ctx->r[3] < 0 ? " (not played)" : "");
+    if (mag_tell > 0) out("Sound: %s @%u%s\n", name, aud_taped, (int32_t)ctx->r[3] < 0 ? " (not played)" : "");
 }
 void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
 {
@@ -11443,17 +11494,17 @@ void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
     if (fn == 0x802EBF6Cu) { mag_sound(ctx, game); return; }
     if (!mag_box) {
         mag_box = 1;
-        mag_say(MAG_BOX, "mag"); mag_say(MAG_BOX + 0x10, "W022_MagnaGuardStaff"); mag_say(MAG_BOX + 0x30, "MagnaGuard");
+        mag_say(MAG_BOX, "mgp"); mag_say(MAG_BOX + 0x10, "W022_MagnaGuardStaff"); mag_say(MAG_BOX + 0x30, "MagnaGuard");
         MEM_WRITE32(MAG_BOX + 0x50, MAG_BOX);             /* a code "behind" the ten others */
     }
     const uint32_t number = (MAG_BOX + 0x50 - MAG_CODES) >> 2;   /* ... and its number */
     switch (fn) {
     case 0x8042A3D0u:                                     /* (name, word, letters): the game asks "is it ANA?" to choose effects: yes, his are Anakin's */
-        if ((b == 0x80597E68u || b == 0x805987B8u) && mag_is(a, "MAG_")) { ctx->r[3] = 0; return; }
-        if ((a == 0x80597E68u || a == 0x805987B8u) && mag_is(b, "MAG_")) { ctx->r[3] = 0; return; }
+        if ((b == 0x80597E68u || b == 0x805987B8u) && mag_is(a, "MGP_")) { ctx->r[3] = 0; return; }
+        if ((a == 0x80597E68u || a == 0x805987B8u) && mag_is(b, "MGP_")) { ctx->r[3] = 0; return; }
         break;
     case 0x8027E04Cu:                                     /* (list, name) -> number: the same, for whole names */
-        if (mag_is(b, "MAG_")) ctx->r[4] = MEM_READ32(MAG_CODES + 0x28);
+        if (mag_is(b, "MGP_")) ctx->r[4] = MEM_READ32(MAG_CODES + 0x28);
         break;
     case 0x8041CE3Cu: {                                   /* (key) -> text in the player's language; his name is the same in all of them */
         const uint32_t p = from == 0x80143B3Cu || from == 0x80302648u ? 0 : from == 0x80142D28u ? MEM_READ32(ctx->r[29] + 0xE0) : 2;
@@ -11467,7 +11518,7 @@ void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
         }
         break;
     case 0x802719B0u:                                     /* code of a button -> number */
-        mag_code = mag_is(a, "mag");
+        mag_code = mag_is(a, "mgp");
         break;
     case 0x802F7C28u:                                     /* (screen, player, number): somebody chose */
         if (b < 2) mag_on[b] = c == 0 && mag_code;
@@ -11475,8 +11526,7 @@ void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
     case 0x80300D60u: {                                   /* (view, number, clothes, player): show this fighter */
         const uint32_t p = ctx->r[6] & 1, obj = MEM_READ32(a + 0x90);
         if (from >= 0x802F6000u && from < 0x802F7100u) {  /* the screen opens: who was it last time? */
-            const uint32_t mode = MEM_READ32(MAG_STATE + 0x90);
-            mag_on[p] = b == 0 && mag_named(p) && mode != 1 && mode != 4;
+            mag_on[p] = b == 0 && mag_named(p) && !mag_barred();
         }
         if (b != 0) mag_on[p] = 0;
         if (b == 0 && obj && mag_on[p] != mag_shown[p]) MEM_WRITE32(obj + 0xE8, 99);   /* same number, another body */
@@ -11488,13 +11538,13 @@ void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
     }
     case 0x802F95F0u:                                     /* (name of a pack) */
         if (mag_load && mag_is(a, "playerselect_ANA_")) {
-            memcpy(mem_ptr(a + 13), "MAG", 3);
-            mag_say(mag_view + 0x30, "MAG_MagnaGuard_UI");
+            memcpy(mem_ptr(a + 13), "MGP", 3);
+            mag_say(mag_view + 0x30, "MGP_MagnaGuard_UI");
         }
         break;
     case 0x802FDE3Cu: {                                   /* (figure, view + 0x30): build it; his weapon instead of the one of the clothes */
         const uint32_t p = MEM_READ32(b + 88) & 1, was = MEM_READ32(b + 72), mine = MAG_BOX + 0x60 + 0xB0 * p;
-        if (!mag_is(b, "MAG_") || was < 0x80000000u) break;
+        if (!mag_is(b, "MGP_") || was < 0x80000000u) break;
         memcpy(mem_ptr(mine), mem_ptr(was), 0xA8);
         mem_write_f32(mine + 40, 0.6); mem_write_f32(mine + 44, 0.25); mem_write_f32(mine + 48, 1.0);
         MEM_WRITE32(mine + 56, MAG_BOX + 0x10);
@@ -11505,8 +11555,8 @@ void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
     }
     case 0x800D6250u:                                     /* (state, player, name): this one fights */
         game(ctx);
-        if (from >= 0x802F6000u && from < 0x802F9000u && from != 0x802F6B68u && b < 2 && mag_on[b] && mag_named(b) == 0 && mag_is(a + 0x40 + 0x28 * b, "ANA_"))
-            mag_say(a + 0x40 + 0x28 * b, "MAG_MagnaGuard");
+        if (from >= 0x802F6000u && from < 0x802F9000u && from != 0x802F6B68u && b < 2 && mag_on[b] && !mag_barred() && mag_named(b) == 0 && mag_is(a + 0x40 + 0x28 * b, "ANA_"))
+            mag_say(a + 0x40 + 0x28 * b, "MGP_MagnaGuard");
         return;
     case 0x800D6230u:                                     /* (state, player) -> number */
         if ((from == 0x802FBB7Cu || from == 0x802FBB8Cu) && mag_named(b)) { ctx->r[3] = number; return; }   /* which button is it? */
@@ -11514,7 +11564,7 @@ void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
             (mag_named(0) || mag_named(1))) { ctx->r[3] = 11 + b; return; }   /* do both wear the same? never */
         break;
     case 0x802FC854u:                                     /* (buttons, number) -> button: the screen opens */
-        if (b == 0 && ((from == 0x802F6C20u && mag_on[0]) || (from == 0x802F6C80u && mag_named(1)))) ctx->r[4] = number;
+        if (b == 0 && ((from == 0x802F6C20u && mag_named(0) && !mag_barred()) || (from == 0x802F6C80u && mag_named(1)))) ctx->r[4] = number;
         break;
     case 0x802F824Cu: case 0x802F843Cu:                   /* (screen, player): other clothes: he has none */
         if (b < 2 && mag_on[b]) { ctx->r[3] = 0; return; }
@@ -17877,7 +17927,6 @@ static void aud_open(uint32_t rate)
     AudFmt f = {1, 2, rate, rate * 4, 4, 16, 0};
     if (p_waveOutOpen(&aud_dev, 0xFFFFFFFFu, &f, 0, 0, 0)) { aud_state = -1; return; }
     for (int i = 0; i < AUD_N; i++) { memset(&aud_h[i], 0, sizeof aud_h[i]); aud_h[i].data = aud_buf[i]; aud_h[i].len = AUD_PIECE; p_waveOutPrepareHeader(aud_dev, &aud_h[i], sizeof aud_h[i]); aud_h[i].flags |= 1; }
-    if (test_on) { unsigned (__stdcall *vol)(void *, unsigned) = (unsigned (__stdcall *)(void *, unsigned))GetProcAddress(LoadLibraryA("winmm.dll"), "waveOutSetVolume"); if (vol) vol(aud_dev, 0); }
     aud_rate = rate; aud_cur = aud_fill = aud_send = aud_nready = 0; aud_priming = 1;
     memset(aud_ready, 0, sizeof aud_ready);
     aud_state = 1;                                        /* last: from now on the game's sound goes out */
@@ -17918,8 +17967,11 @@ static int32_t spk_next(uint32_t out_rate)
     return v * (int32_t)vol / 0x7F * 3 / 4;
 }
 
+/* Tests: LSD_SOUND_FILE=name also writes what is played there (16 bit, left and right, no header). */
 static void aud_play(uint32_t addr, uint32_t bytes, uint32_t rate)
 {
+    static FILE *tape; static int tape_asked;
+    if (!tape_asked) { tape_asked = 1; if (test_on && getenv("LSD_SOUND_FILE")) { tape = fopen(getenv("LSD_SOUND_FILE"), "wb"); out("Sound file at %u a second\n", rate); } }
     if (aud_state == 0) {
         aud_state = 2;
         if (!CreateThread(NULL, 0, aud_thread, (void *)(uintptr_t)rate, 0, NULL)) aud_state = -1;
@@ -17935,6 +17987,8 @@ static void aud_play(uint32_t addr, uint32_t bytes, uint32_t rate)
         sl += sp; sr += sp;
         sl = sl < -32768 ? -32768 : sl > 32767 ? 32767 : sl; sr = sr < -32768 ? -32768 : sr > 32767 ? 32767 : sr;
         o[0] = (char)sl; o[1] = (char)(sl >> 8); o[2] = (char)sr; o[3] = (char)(sr >> 8);
+        if (tape) { fwrite(o, 4, 1, tape); aud_taped++; }
+        if (test_on) memset(o, 0, 4);                     /* tests are silent; never by the volume: Windows keeps that for the next, normal start */
         aud_fill += 4;
         if (aud_fill == AUD_PIECE) {                      /* a piece is full: into the line */
             aud_fill = 0;

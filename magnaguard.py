@@ -20,6 +20,7 @@ import zipfile
 import zlib
 
 ANA, MAG, WEAPON, STAFFW = "ANA_Anakin", "MAG_MagnaGuard", "W001_AnakinSaber", "W022_MagnaGuardStaff"
+HIS = "MGP_MagnaGuard"                                    # the fighter's files. MAG_... are the game's own: droids standing in an arena and in film scenes use them
 ONE = 16383.0
 
 
@@ -250,6 +251,8 @@ def changes(ana, mag, off):
             acts = [("rSaberOn" if name == "AttackIdle01" else "rSaberOff", 0xFFFE, 0xFFFFFFFE)]
         acts += [(k, x + off, x + off) for k, x in ALSO.get(name, [])]
         sounds = sorted((HEAR[e[0]], e[2] + off) for e in mag.by[his]["sounds"] if e[0] in HEAR and a <= e[2] <= z)
+        if name == "Death":
+            sounds = [("AnakinDeath", a + 1 + off)] + sounds
         out[name] = dict(a=a + off, z=z + off, acts=acts, sounds=sounds)
     return out
 
@@ -491,17 +494,17 @@ class Grow(Bni):
 
 def new_model(g):
     """Him and his staff in the game's list of models: like Anakin, but with files of his own; two purple blades."""
-    me = g.changed(g.section(ANA), **{"alias": ["a001_PCJedi"], "modelName": [MAG], "animScriptName": [MAG], "RightHandWeapon": [STAFFW],
-                                      "jediIniName": [MAG], "characterAIIniName": [MAG], "*KDCloth": None,
+    me = g.changed(g.section(ANA), **{"alias": ["a001_PCJedi"], "modelName": [HIS], "animScriptName": [HIS], "RightHandWeapon": [STAFFW],
+                                      "jediIniName": [HIS], "characterAIIniName": [HIS], "*KDCloth": None,
                                       "FlinchSound": ["MagGrdFlinch"], "GruntSound": ["MagGrdGrunt"], "HeavyGruntSound": ["MagGrdHeavyGrunt"]})
-    g.add_section(MAG, me)
+    g.add_section(HIS, me)
     for c in range(2, 6):                                 # the game asks for five costumes of everybody
-        g.add_section(MAG + str(c), g.changed([], alias=[MAG]))
+        g.add_section(HIS + str(c), g.changed([], alias=[HIS]))
     g.add_section(STAFFW, g.changed(g.section(WEAPON), model=[STAFFW], lightSaberGlowColor=["0.6", "0.25", "1.0", "1.0"], numBlades=["2"],
                                     HumSound=["MagGrdHum"], OnSound=["MagGrdSaberOn"], OffSound=["MagGrdSaberOff"]))
 
 
-CODE, PLACE = "mag", ("409.0", "140.0", "0.0")            # beside the droids and Dooku
+CODE, PLACE = "mgp", ("409.0", "140.0", "0.0")            # beside the droids and Dooku
 
 
 def new_select(g):
@@ -514,10 +517,10 @@ def new_select(g):
             continue
         pic = g.run(g.child(i))
         if g.all(next(k for k in pic if g.key(k) == "texture"))[0].lower() == "ui_player_geg_ca":
-            kids.append(g.setting("UIImage", [], g.put(g.changed(pic, texture=["ui_player_mag_CA"]))))
+            kids.append(g.setting("UIImage", [], g.put(g.changed(pic, texture=["ui_player_MGP_CA"]))))
         else:
             kids.append(g.nodes[i])
-    mine = [n for i, n in zip(geg, g.changed(geg, id=["MAG_Button"], position=PLACE, characterCode=[CODE],
+    mine = [n for i, n in zip(geg, g.changed(geg, id=["MGP_Button"], position=PLACE, characterCode=[CODE],
             unlockableScript=["if (getgamemode multiplayer) (isanyunlocked Char_ANA Char_ANA2 Char_ANA3 Char_ANA4 Char_ANA5) (isunlocked Char_MAG)"]))
             if g.key(i) != "UIImage"]
     button = g.setting("PlayerSelectButton", [], g.put(mine + kids))
@@ -669,14 +672,17 @@ VOICE, POLE = ("MD_Models_PT.pk3", "sound/chars/magnaguard/misc/"), ("MD_Hilts.p
 FROM_MD = {"flinch01": (VOICE, "pushed1"), "flinch02": (VOICE, "pushed2"), "flinch03": (VOICE, "pushed3"), "flinch04": (VOICE, "choke1"),
            "grunt01": (VOICE, "combat1"), "grunt02": (VOICE, "combat2"), "grunt03": (VOICE, "combat3"),
            "heavy01": (VOICE, "anger1"), "heavy02": (VOICE, "anger2"), "death01": (VOICE, "death1"), "death02": (VOICE, "death2"), "death03": (VOICE, "death3"),
-           "jump": (VOICE, "jump1"), "swing01": (POLE, "swing1"), "swing02": (POLE, "swing2"), "spin": (POLE, "spin"), "hit": (POLE, "hit"),
+           "jump": (VOICE, "jump1"), "hit": (POLE, "hit"),
            "block01": (POLE, "block1"), "block02": (POLE, "block2"), "block03": (POLE, "block3"), "block04": (POLE, "block4"),
            "bounce01": (POLE, "bounce1"), "bounce02": (POLE, "bounce2"), "hum": (POLE, "hum")}
 FROM_GAME = {"sfx_GEG_GeneralGrievous.gsb": ("cwfx_batdroid_step1", "cwfx_batdroid_step2", "cwfx_batdroid_step3", "cwfx_batdroid_step4", "cwfx_gonk_droid_frag03"),
              "sfx_B2_Chunk_Env.gsb": ("cwfx_bd_frag02", "cwfx_bd_frag03"),
              "sfx_ANA_Anakin.gsb": ("cwfx_evade_roll_02", "cwfx_evade_roll_03", "cwfx_force_dash_01", "cwfx_force_jump_01")}
 OWN = "cwfx_MGP_"
-SWINGS = ("swing01", "swing02")
+# The game's own list has sounds for him, but only his steps, his falls and three of his staff are on the disc, those three in a film scene's bank;
+# voice, hits and hum are "placeholder" there, and the other swings are missing.
+PIKE = ("media_wi.rkv", "CSDL_01.gsb")
+SWINGS = ("cwfx_MG_pike_spin01", "cwfx_MG_pike_spin02", "cwfx_MG_pike_spin03")
 # event: (loudness, near, far, lowest, highest pitch, sounds); the names are as long as Anakin's, so his list of moves only needs other letters
 EVENTS = {
     "MagGrdStepLeft": (204, 0, 5000, 0.80, 0.85, ("cwfx_batdroid_step1", "cwfx_batdroid_step3")),
@@ -691,10 +697,10 @@ EVENTS = {
     "MagGrdSaberOn": (230, 0, 4000, 1.0, 1.0, ("bounce01",)),
     "MagGrdSaberOff": (200, 0, 4000, 0.8, 0.8, ("bounce02",)),
     "MagGrdSaberStrikeHoz": (255, 5000, 10000, 0.92, 1.08, SWINGS),
-    "MagGrdSaberStrikeVert": (255, 5000, 10000, 0.92, 1.08, ("spin", "swing02")),
+    "MagGrdSaberStrikeVert": (255, 5000, 10000, 0.85, 1.0, SWINGS),
     "MagGrdSaberReturnIdle": (110, 4000, 9000, 0.75, 0.90, SWINGS),
-    "MagGrdSaberStrikeSpecial": (255, 5000, 10000, 0.88, 1.0, ("swing01", "spin")),
-    "MagGrdSaberStab": (255, 5000, 10000, 1.05, 1.15, ("swing01",)),
+    "MagGrdSaberStrikeSpecial": (255, 5000, 10000, 0.78, 0.9, SWINGS),
+    "MagGrdSaberStab": (255, 5000, 10000, 1.05, 1.15, SWINGS),
     "MagGrdSlide": (255, 0, 4000, 0.95, 1.05, ("cwfx_hero_slide",)),
     "MagGrdSpin": (204, 3000, 7000, 0.95, 0.95, ("cwfx_evade_roll_02", "cwfx_evade_roll_03")),
     "MagGrdForceJump": (255, 3000, 7000, 0.95, 1.05, ("cwfx_force_jump_01",)),
@@ -705,7 +711,7 @@ EVENTS = {
     "MGPBlockAttack": (255, 0, 5000, 0.94, 1.06, ("block01", "block02", "block03", "block04")),
     "MGPDeflect": (200, 0, 5500, 0.94, 1.06, ("bounce01", "bounce02")),
 }
-INSTEAD = {"swing01": "cwfx_LS_hoz_strike01", "swing02": "cwfx_LS_hoz_strike02", "spin": "cwfx_LS_special_attk01", "hum": "cwfx_LS_1_lp",
+INSTEAD = {SWINGS[0]: "cwfx_LS_hoz_strike01", SWINGS[1]: "cwfx_LS_hoz_strike02", SWINGS[2]: "cwfx_LS_special_attk01", "hum": "cwfx_LS_1_lp",
            "hit": "cwfx_LS_hit1", "block01": "cwfx_LS_clash_2", "bounce01": "cwfx_LS_deflect_1"}      # without Movie Duels: no voice at all
 
 
@@ -739,7 +745,7 @@ def md_sounds(say):
             info = next(z.by[path + nm + e] for e in (".wav", ".mp3") if path + nm + e in z.by)
             raw = subprocess.run([tool, "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", str(RATE), "pipe:1"], input=z.read(info), capture_output=True,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-        except (OSError, StopIteration, zipfile.BadZipFile) as e:
+        except Exception as e:                            # a sound less, whatever is wrong with that file
             say("without %s: %r" % (nm, e))
             continue
         a = array.array("h", raw[:len(raw) & ~1])
@@ -821,8 +827,18 @@ def sounds_in(b):
     return out
 
 
-def new_bank(r, md):
-    rows = []
+def pikes(files, say):
+    """The three sounds of his staff that are on the disc, as they are."""
+    try:
+        have = sounds_in(Rkv(os.path.join(files, PIKE[0])).get(PIKE[1]))
+        return {n: have[n.lower()] for n in SWINGS}
+    except (OSError, KeyError, ValueError, IndexError, struct.error) as e:
+        say("without the game's own staff sounds: %r" % e)
+        return {}
+
+
+def new_bank(r, md, own):
+    rows = list(own.values())
     for bank, names in FROM_GAME.items():
         have = sounds_in(r.get(bank))
         rows += [have[n.lower()] for n in names]
@@ -838,14 +854,14 @@ def new_bank(r, md):
     return struct.pack(">4sII", b"SB01", len(rows), len(body)).ljust(32, b"\0") + head + bytes(body)
 
 
-def new_sounds(md):
+def new_sounds(md, own):
     """The game reads this file from its first event to its end: his come last, without a gap."""
     def more(g):
         g.nodes.pop()
         out = []
         for name, (loud, near, far, low, high, what) in EVENTS.items():
             what = [(w.split(":") + [""])[:2] for w in what]
-            what = [(w if w.startswith("cwfx_") else OWN + w if w in md else INSTEAD.get(w), c) for w, c in what]
+            what = [(w if w in own or w.startswith("cwfx_") and w not in INSTEAD else OWN + w if w in md else INSTEAD.get(w), c) for w, c in what]
             what = [(w, c) for w, c in what if w] or [("silencio", "1")]
             out += [g.setting("SoundEvent", [name]), g.setting("Volume", [str(loud)])] + ([g.setting("MinRange", [str(near)])] if near else [])
             out += [g.setting("Range", [str(far)]), g.setting("Material", ["0", "MID_None"]), g.setting("MinPitch", ["%.2f" % low]), g.setting("MaxPitch", ["%.2f" % high])]
@@ -928,6 +944,18 @@ SHOW = {"SelectionIdle01": IDLE_ON, "AttackIdle01": IDLE_ON, "AttackIdle_to_Sele
         "SelectionIdle02": ("Victory_Pose", 2430, 2525), "Skin_Selection": ("Victory_Pose", 2430, 2525), "Intro_SaberOn_03": ("Victory_Pose", 2430, 2525)}
 
 
+def made_of(files):
+    """What the finished file depends on, as one line: another disc, another version of this, or Movie Duels put on the PC later make it anew."""
+    seen, where = [open(os.path.abspath(__file__), "rb").read()], md_folder()
+    with open(os.path.join(files, "data_wi.rkv"), "rb") as f:
+        head = f.read(32)
+        f.seek(struct.unpack_from("<I", head, 20)[0])
+        seen += [head, f.read(1 << 20)]
+    seen.append(repr([shutil.which("ffmpeg") is not None and where, [os.path.getsize(os.path.join(where, x)) for x in (VOICE[0], POLE[0])
+                      if os.path.isfile(os.path.join(where, x))] if where else 0, os.path.isfile(os.path.join(files, PIKE[0]))]).encode())
+    return "%08x" % zlib.crc32(b"".join(seen))
+
+
 def make(files, out, say=print):
     r = Rkv(os.path.join(files, "data_wi.rkv"))
     ana, mag = Anim(r.get(ANA + ".anm"), r.get(ANA + ".ang")), Anim(r.get(MAG + ".anm"), r.get(MAG + ".ang"))
@@ -936,13 +964,13 @@ def make(files, out, say=print):
     bones, frames, off = merge(ana, mag, spans)
     nm = u32(mag.raw, 0x14)
     anm, ang = write_anim(bones, frames, mag.raw[nm:], len(ana.raw))
-    bbi = his_words(write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off), MAG))
+    bbi = his_words(write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off), HIS))
     p = mag.by["z_A000_R_Prop1"]["head"]
     mdl, mdg = body(r.get(MAG + ".mdl"), p[:3]), r.get(MAG + ".mdg")
     say("moves %d + %d bytes (Anakin %d + %d), %d frames; list %d" % (len(anm), len(ang), len(r.get(ANA + ".anm")), len(r.get(ANA + ".ang")), frames, len(bbi)))
     wm, wg = weapon(r.get(WEAPON + ".mdl"), r.get(WEAPON + ".mdg"), staff_line(mdl, mdg, p[:3]))
     show = Bbi(r.get(ANA + "_UI.bbi"))
-    show = write_bbi(show, {k: dict(a=a, z=z, acts=[("rSaberOn", 0xFFFE, 0xFFFFFFFE)], sounds=[]) for k, (_, a, z) in SHOW.items()}, MAG + "_UI")
+    show = write_bbi(show, {k: dict(a=a, z=z, acts=[("rSaberOn", 0xFFFE, 0xFFFFFFFE)], sounds=[]) for k, (_, a, z) in SHOW.items()}, HIS + "_UI")
 
     tab, lists = u32(mdl, 0x68), struct.unpack_from(">H", mdl, 0x0C)[0]
     parts = [o for o in (u32(mdl, tab + 4 * i) for i in range(STAFF + 1, 2 * lists)) if o]      # his body: all but the staff
@@ -951,32 +979,33 @@ def make(files, out, say=print):
     small = tex_ca(framed(face, 256, 120, 112, True, 59.0, 4.0, (120, 132, 160)), 120, 112)
     face = bust(mdg, parts, look, 256, 7.4, (0, 184), math.pi - 0.3)
     big = tex_full(framed(face, 256, 128, 128, False, 62.0, 1.5, (96, 60, 150)), 128, 128, 4)
-    old, new = b"ui_ana_anakin\0", b"UI_%s\0" % MAG.encode()
+    old, new = b"ui_ana_anakin\0", b"UI_%s\0" % HIS.encode()
     sign = r.get("UI_ANA_Anakin.min")                      # how the game draws it: with the other picture's name in it
     sign = sign[4:].replace(old + bytes(len(new) - len(old)), new)
     sign = struct.pack("<I", zlib.crc32(sign)) + sign
 
     skin = [(n, r.get(n)) for n in ("A_MagnaGuard_C.tex", "a_MagnaGuard_G.min", "A_MagnaGuardStaff_C.tex")]
     rod = [(STAFFW + ".mdl", wm), (STAFFW + ".mdg", wg)]
-    own = [(MAG + ".mdl", mdl), (MAG + ".mdg", mdg), (MAG + ".anm", anm), (MAG + ".ang", ang), (MAG + ".bbi", bbi),
-           (MAG + ".ini.bni", r.get(ANA + ".ini.bni")), (MAG + ".cai.bni", r.get(ANA + ".cai.bni")),
-           ("UI_%s.min" % MAG, sign), ("UI_%s.tex" % MAG, big)] + rod
+    own = [(HIS + ".mdl", mdl), (HIS + ".mdg", mdg), (HIS + ".anm", anm), (HIS + ".ang", ang), (HIS + ".bbi", bbi),
+           (HIS + ".ini.bni", r.get(ANA + ".ini.bni")), (HIS + ".cai.bni", r.get(ANA + ".cai.bni")),
+           ("UI_%s.min" % HIS, sign), ("UI_%s.tex" % HIS, big)] + rod
     fight = new_pack(r.get(ANA + ".BPK"), own + skin + [(n, r.get(n)) for n in ("ANA_FootPrint.min", "ANA_Footprint.tex")])
     flag = lambda n: ("+" if n.endswith(".min") else "#" if n.endswith((".tex", ".bni", "W022_MagnaGuardStaff.mdg")) else "") + n + "\r\n"
     lines = lambda q: "".join(flag(n) for n, _ in q).encode()
     new = {n: d for n, d in own}
-    new.update({MAG + ".BPK": fight, MAG + "2.BPK": fight, MAG + ".pkg": lines(own + skin), MAG + "2.pkg": lines(own + skin), "ui_player_MAG_CA.tex": small})
+    new.update({HIS + ".BPK": fight, HIS + "2.BPK": fight, HIS + ".pkg": lines(own + skin), HIS + "2.pkg": lines(own + skin), "ui_player_MGP_CA.tex": small})
     for k, end in ((1, "_UI"), (2, "_UI2")):
-        me = [(MAG + end + ".mdl", mdl), (MAG + end + ".mdg", mdg), (MAG + end + ".anm", mag.raw), (MAG + end + ".ang", r.get(MAG + ".ang")), (MAG + "_UI.bbi", show)]
+        me = [(HIS + end + ".mdl", mdl), (HIS + end + ".mdg", mdg), (HIS + end + ".anm", mag.raw), (HIS + end + ".ang", r.get(MAG + ".ang")), (HIS + "_UI.bbi", show)]
         new.update(me)
-        new["playerselect_MAG_%d.BPK" % k] = new_pack(r.get("playerselect_ANA_%d.BPK" % k), me + skin + rod)
-        new["playerselect_MAG_%d.pkg" % k] = "".join("+%s\r\n" % n for n, _ in me + skin + rod).encode()
+        new["playerselect_MGP_%d.BPK" % k] = new_pack(r.get("playerselect_ANA_%d.BPK" % k), me + skin + rod)
+        new["playerselect_MGP_%d.pkg" % k] = "".join("+%s\r\n" % n for n, _ in me + skin + rod).encode()
     new["global.model.bni"] = grown(r.get("global.model.bni"), new_model)
     new["playerselect.ui.bni"] = grown(r.get("playerselect.ui.bni"), new_select)
     md = md_sounds(say)
-    bank = new_bank(r, md)
-    new.update({"sfx_%s.gsb" % MAG: bank, "sfx_%s2.gsb" % MAG: bank, "global.sound.bni": grown(r.get("global.sound.bni"), new_sounds(md))})
-    say("%d sounds of his own from Movie Duels, bank %d bytes (Anakin's %d)" % (len(md), len(bank), len(r.get("sfx_%s.gsb" % ANA))))
+    own_staff = pikes(files, say)
+    bank = new_bank(r, md, own_staff)
+    new.update({"sfx_%s.gsb" % HIS: bank, "sfx_%s2.gsb" % HIS: bank, "global.sound.bni": grown(r.get("global.sound.bni"), new_sounds(md, own_staff))})
+    say("%d staff sounds from the game, %d sounds from Movie Duels, bank %d bytes (Anakin's %d)" % (len(own_staff), len(md), len(bank), len(r.get("sfx_%s.gsb" % ANA))))
     same = {}
     writes, used, room = new_table(r, new, same)
     say("%d new files; %d bytes of room left; his pack %d bytes" % (len(new) + len(same), room - used, len(fight)))

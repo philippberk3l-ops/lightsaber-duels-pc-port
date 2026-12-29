@@ -41,6 +41,7 @@ native_modules/
 *.o
 native_*.txt
 native_*.bin
+native_*.key
 
 # the game writes this next to the translator
 *.seen
