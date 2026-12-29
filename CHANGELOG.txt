@@ -23,6 +23,8 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
   buttons, the tutorial no longer holds up a Wii Remote, and its texts say "press" instead of "swing" in English, German,
   French, Spanish and Italian. "Wii (original)" brings all of that back.
 - In the tutorial the D-pad's right and left go on or repeat the lesson.
+- The tutorial's lessons take the fight's buttons now. Before, the port sometimes took them for a menu, and the buttons did
+  something else than the lesson asked for.
 - An HD pack made by the launcher no longer puts the Wii's button pictures back over the symbols. Your own pictures still do.
 
 ## 0.1.6
