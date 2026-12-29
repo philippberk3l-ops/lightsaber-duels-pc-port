@@ -77,22 +77,25 @@ The first start builds the game on your PC. That takes about 10 minutes or more.
 
 ## Controls
 
-Press **F1** in the game for the help bar. You can change every key and button on the launcher's Controls page. The controller buttons sit where the [TFU2 port](https://github.com/philippberk3l-ops/tfu2-wii-pc-port) has them: its layout, by [Wastelander121](https://github.com/Wastelander121/tfu2-wii-pc-port), is like the Xbox 360 version.
+Press **F1** in the game for the help bar. You can change every key and button on the launcher's Controls page. The controller layout follows modern PlayStation action games. The idea of giving each move its own controller button came from the [TFU2 port](https://github.com/philippberk3l-ops/tfu2-wii-pc-port) and its layout by [Wastelander121](https://github.com/Wastelander121/tfu2-wii-pc-port), which this port used up to 0.1.6.
+
+The game can show Xbox, PlayStation or the original Wii **button symbols**: Settings, General, Button symbols. Automatic follows the controller you use.
 
 | Action | Keyboard and mouse | Xbox | PlayStation |
 |---|---|---|---|
 | Move | WASD | Left stick | Left stick |
 | Strike | Left click | X | Square |
 | Strike in a direction | Left click and move the mouse | Right stick | Right stick |
-| Block | Right click | LT | L2 |
-| Dodge | Space | A or LB | Cross or L1 |
+| Block | Right click | LB | L1 |
+| Dodge | Space | B or A | Circle or Cross |
 | Thrust | R | Right stick click | R3 |
 | Force strike | F | Y | Triangle |
-| Force push | 2 or Q | B | Circle |
-| Grab and throw | 3 or E | RT | R2 |
+| Force push | 2 or Q | RT | R2 |
+| Grab and throw | 3 or E | LT | L2 |
 | Hold the Force | Ctrl | RB | R1 |
+| Pause, and "press start" on the title screen | + | Start | Options |
 
-**Two players:** whoever presses first is player 1. Player 2 joins with **Back + Start** together on a second controller, or with **left click + Space** if the keyboard and mouse are free. Playing alone, you can change between keyboard and controller at any time.
+**Two players:** whoever presses first is player 1. Player 2 joins with **Back + Start** (Create + Options on PlayStation) together on a second controller, or with **left click + Space** if the keyboard and mouse are free. Playing alone, you can change between keyboard and controller at any time.
 
 **In a saber lock**, press the direction the game shows (WASD, arrows, D-pad, sticks or face buttons), and Space for shake.
 
@@ -182,7 +185,7 @@ It builds the game, starts it, and builds again whenever the game learns new cod
 
 ## Credits
 
-- **[Wastelander121](https://github.com/Wastelander121/tfu2-wii-pc-port)**: made for the TFU2 port and used here too: the Vulkan renderer, anti-aliasing (with TAA), faster drawing, running new code without a restart, many of the launcher's settings with the idea of the Cheats page, the controller layout, and several players on one PC.
+- **[Wastelander121](https://github.com/Wastelander121/tfu2-wii-pc-port)**: made for the TFU2 port and used here too: the Vulkan renderer, anti-aliasing (with TAA), faster drawing, running new code without a restart, many of the launcher's settings with the idea of the Cheats page, the idea of a controller button for each move (and the layout used up to 0.1.6), and several players on one PC.
 - **SMAA** (one of the anti-aliasing choices) by Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro and Diego Gutierrez, MIT licence. Its text is in `dol2c.py`.
 - **[xbenjames](https://github.com/xbenjames/SWBF3-PC)**: the launcher's look, the release layout and the version numbers follow their Star Wars Battlefront III PC port. No code from it is used.
 - **The Dolphin emulator project**: the documentation of the Wii hardware.

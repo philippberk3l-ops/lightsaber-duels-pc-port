@@ -66,6 +66,7 @@ static int stab;                          /* settings: 0 General, 1 Graphics, 2 
 static int ov_fps = 1, ov_cpu = 1, ov_gpu = 1;   /* Debug: what F3 shows in the game (native_overlay.txt) */
 static int autopress_sel;
 static int ptrhide_sel;                         /* General (TFU2): no Wii Remote pointer in play (native_pointer.txt) */
+static int icons_sel;                           /* General (Lightsaber Duels): the button symbols, 0 automatic, 1 Xbox, 2 PlayStation, 3 Wii (native_icons.txt) */
 static int aa_sel, aniso_sel = 2;                /* Graphics: anti-aliasing (0 none, 1 FXAA, 2 SMAA, 3-5 MSAA 2x 4x 8x, 6 TAA); anisotropic 4x 8x 16x
                                                     (native_graphics.txt) */
 static int kbcam_off, padcam_off;                /* Experimental (TFU2): the game's own story camera instead of the port's (native_camera.txt) */
@@ -154,6 +155,7 @@ static void write_debug(int on);
 static void write_strap(int skip);
 static void write_pointer(int hide);
 static void write_help(int hide);
+static void write_icons(int v);
 static void save_menu(void);
 static void write_overlay(void);
 static void write_autopress(int on);
@@ -169,6 +171,7 @@ static int og_strap(void) { return strap_sel; }          static void os_strap(in
 static int og_ptr(void) { return ptrhide_sel; }          static void os_ptr(int v) { ptrhide_sel = v; write_pointer(v); }
 static int og_bots(void) { return bots_sel; }            static void os_bots(int v) { bots_sel = v; write_bots(v); }
 static int og_help(void) { return help_sel; }            static void os_help(int v) { help_sel = v; write_help(v); }
+static int og_icons(void) { return icons_sel; }          static void os_icons(int v) { icons_sel = v; write_icons(v); }
 static int og_menu(void) { return !menu_sel; }           static void os_menu(int v) { menu_sel = !v; save_menu(); }
 static int og_gpu(void) { return gpu_sel; }
 static int card_sel;                      /* the card that drew last (1 Intel, 2 NVIDIA or AMD; 0 not known): kept for going back to Direct3D */
@@ -236,6 +239,7 @@ static const struct { int tab, only; const wchar_t *label; int n; const wchar_t 
     {1, TFU, L"Wii strap screen at the start", 2, {L"Show", L"Skip"}, og_strap, os_strap},
     {1, TFU, L"Wii pointer while playing", 2, {L"Show", L"Hide"}, og_ptr, os_ptr},
     {1, 0, L"Help bar in the game", 2, {L"Show", L"Hide"}, og_help, os_help},
+    {1, LSD, L"Button symbols", 4, {L"Automatic", L"Xbox", L"PlayStation", L"Wii (original)"}, og_icons, os_icons},
     {1, 0, L"This launcher at every start", 2, {L"Show", L"Skip"}, og_menu, os_menu},
     {2, 0, L"Renderer", 3, {L"Direct3D 11", L"Vulkan (Experimental)", L"Software (CPU)"}, og_rend3, os_rend3},
     {2, 0, L"Drawn by", 3, {L"CPU", L"Intel graphics", L"NVIDIA / AMD"}, og_gpu, os_gpu},
@@ -362,7 +366,8 @@ static int write_text(const wchar_t *name, const char *text)
 
 /* ---- your own controls (Lightsaber Duels): native_controls.txt, lines "action key key2 button button2" ----
    Keys are Windows key numbers; buttons 1..16 are the bits of XInput's button word, 17 LT, 18 RT, 0 nothing.
-   The defaults here are the game's (dol2c.py, bind_default). */
+   The defaults here are the game's (dol2c.py, bind_default). The controller's are laid out like a modern PlayStation action game:
+   Square strike, Triangle Force strike, Circle (and Cross) dodge, L1 block, R1 hold the Force, L2 grab, R2 Force push, R3 thrust. */
 enum { C_UP, C_DOWN, C_LEFT, C_RIGHT, C_OK, C_BACK, C_ONE, C_TWO, C_PLUS, C_MINUS, C_HOME,
        C_STRIKE, C_SW_L, C_SW_R, C_SW_U, C_SW_D, C_THRUST, C_BLOCK, C_FSTRIKE, C_PUSH, C_GRAB, C_FORCE, C_DODGE,
        C_Q_UP, C_Q_DOWN, C_Q_LEFT, C_Q_RIGHT, C_Q_SHAKE, C_N };
@@ -372,8 +377,8 @@ static const struct { const char *id; BYTE def[4]; } acts[C_N] = {
     {"ok", {0x0D, 0x20, 13, 0}}, {"back", {0x1B, 0x08, 14, 0}}, {"one", {'1', 0, 15, 0}}, {"two", {'4', 0, 16, 0}},
     {"plus", {0xBB, 0x6B, 5, 0}}, {"minus", {0xBD, 0x6D, 6, 0}}, {"home", {'H', 0, 11, 0}},
     {"strike", {0, 0, 15, 0}}, {"swing_left", {'X', 0, 0, 0}}, {"swing_right", {'C', 0, 0, 0}}, {"swing_up", {'T', 0, 0, 0}},
-    {"swing_down", {'G', 0, 0, 0}}, {"thrust", {'R', 0, 8, 0}}, {"block", {'Z', 0, P_LT, 0}}, {"force_strike", {'F', 0, 16, 0}},
-    {"force_push", {'2', 'Q', 14, 0}}, {"grab", {'3', 'E', P_RT, 0}}, {"force_hold", {0x11, 0, 10, 0}}, {"dodge", {0, 0, 9, 0}},
+    {"swing_down", {'G', 0, 0, 0}}, {"thrust", {'R', 0, 8, 0}}, {"block", {'Z', 0, 9, 0}}, {"force_strike", {'F', 0, 16, 0}},
+    {"force_push", {'2', 'Q', P_RT, 0}}, {"grab", {'3', 'E', P_LT, 0}}, {"force_hold", {0x11, 0, 10, 0}}, {"dodge", {0, 0, 14, 0}},
     {"qte_up", {'W', 0x26, 16, 0}}, {"qte_down", {'S', 0x28, 13, 0}}, {"qte_left", {'A', 0x25, 15, 0}}, {"qte_right", {'D', 0x27, 14, 0}},
     {"qte_shake", {0x20, 0, P_RT, 0}}};
 typedef struct { int act; const wchar_t *label; } Row;
@@ -432,7 +437,9 @@ static const wchar_t *pad_word(int p)
 {
     static const wchar_t *const n[P_N] = {L"", L"D-pad up", L"D-pad down", L"D-pad left", L"D-pad right", L"Start", L"Back", L"Left stick", L"Right stick",
                                           L"LB", L"RB", L"Guide", L"Touchpad", L"A", L"B", L"X", L"Y", L"LT", L"RT"};
-    return p > 0 && p < P_N ? n[p] : L"";
+    static const wchar_t *const ps[P_N] = {L"", L"D-pad up", L"D-pad down", L"D-pad left", L"D-pad right", L"Options", L"Create", L"L3", L"R3",
+                                           L"L1", L"R1", L"PS", L"Touchpad", L"Cross", L"Circle", L"Square", L"Triangle", L"L2", L"R2"};
+    return p > 0 && p < P_N ? (icons_sel == 2 ? ps : n)[p] : L"";   /* (Button symbols: PlayStation) */
 }
 
 /* ---- controllers (XInput): the menu itself, and waiting for a button on the Controls page ---- */
@@ -608,6 +615,15 @@ static void write_help(int hide)
     write_text(L"native_help.txt", t);
 }
 
+static const char *const icon_word[4] = {"auto", "xbox", "playstation", "wii"};
+static void write_icons(int v)
+{
+    char t[600];
+    snprintf(t, sizeof t, "%s\n\nThis file belongs to %ls: the button symbols the game shows.\nauto = they follow the controller you use; xbox = A, B, X, Y;\n"
+             "playstation = Cross, Circle, Square, Triangle; wii = the game's own pictures of the Wii Remote and Nunchuk.\n", icon_word[v < 0 || v > 3 ? 0 : v], G_TITLE);
+    write_text(L"native_icons.txt", t);
+}
+
 static void write_logos(int skip)
 {
     char t[400];
@@ -647,6 +663,9 @@ static void load_settings(void)
                                                                                               unless asked (a bot is Wii Remote 2, and the story listens to it) */
     logos_sel = !(read_text(L"native_logos.txt", b, sizeof b) && !strncmp(b, "play", 4));   /* skipped unless asked for */
     help_sel = read_text(L"native_help.txt", b, sizeof b) && !strncmp(b, "hide", 4);
+    icons_sel = 0;                                        /* no file: automatic */
+    if (THIS_GAME == LSD && read_text(L"native_icons.txt", b, sizeof b))
+        for (int i = 1; i < 4; i++) if (!strncmp(b, icon_word[i], strlen(icon_word[i]))) icons_sel = i;
     strap_sel = read_text(L"native_strap.txt", b, sizeof b) && !strncmp(b, "skip", 4);
     debug_sel = read_text(L"native_debug.txt", b, sizeof b) && !strncmp(b, "on", 2);
     autopress_sel = read_text(L"native_autopress.txt", b, sizeof b) && !strncmp(b, "on", 2);
@@ -1564,10 +1583,11 @@ static void page_controls(HDC dc)
     }
     if (tab == 1) ONE(MX, ROW_Y + r * ROW_H + 8, L"The right stick always strikes the way you push it; the left mouse button strikes too.", 13, 400, DIM);
     if (tab == 2) ONE(MX, ROW_Y + r * ROW_H + 8, L"During a saber lock the game shows these keys or buttons itself. D-pad and both sticks work too.", 13, 400, DIM);
+    if (tab == 3) ONE(MX, ROW_Y + r * ROW_H + 8, icons_sel == 2 ? L"Options is also \"press start\" on the title screen." : L"Start is also \"press start\" on the title screen.", 13, 400, DIM);
     button(dc, B_RESET, L"Reset all to defaults", 0, 14);
     const int pad_wait = cap_act >= 0 && cap_col >= 2;
     ONE(MX + 226, 508, pad_wait ? L"PlayStation pad: turn the mouse wheel to pick the button." : L"Click a box, then press. Right-click empties it.", 13, 400, MID);
-    ONE(MX + 226, 528, cap_act >= 0 ? L"Esc: cancel    Del: empty" : tab == 0 ? L"Player 2 joins with Back + Start (keyboard: left click + Space)." : L"In the game: F1 all keys, F7 picture shape, F9 sharpness, F11 full screen.", 13, 400, DIM);
+    ONE(MX + 226, 528, cap_act >= 0 ? L"Esc: cancel    Del: empty" : tab == 0 ? (icons_sel == 2 ? L"Player 2 joins with Create + Options (keyboard: left click + Space)." : L"Player 2 joins with Back + Start (keyboard: left click + Space).") : L"In the game: F1 all keys, F7 picture shape, F9 sharpness, F11 full screen.", 13, 400, DIM);
 }
 
 /* the controller hints at the bottom: A Select  B Back  LB RB Page  START Launch */
@@ -1600,10 +1620,11 @@ static void hints(HDC dc)
 {
     int x = MX;
     const int y = H0 - 44;
-    hint_round(dc, x, y, L"A", RGB(84, 170, 70)); x += 26; x += hint_word(dc, x, y, L"Select") + 22;
-    hint_round(dc, x, y, L"B", RGB(214, 60, 60)); x += 26; x += hint_word(dc, x, y, L"Back") + 22;
-    x += hint_pill(dc, x, y, L"LB RB") + 6; x += hint_word(dc, x, y, L"Page") + 22;
-    x += hint_pill(dc, x, y, L"START") + 6; hint_word(dc, x, y, L"Launch");
+    const int ps = HAS_CONTROLS && icons_sel == 2;                /* Button symbols: PlayStation */
+    hint_round(dc, x, y, ps ? L"\x2715" : L"A", ps ? RGB(62, 98, 160) : RGB(84, 170, 70)); x += 26; x += hint_word(dc, x, y, L"Select") + 22;
+    hint_round(dc, x, y, ps ? L"\x25CB" : L"B", ps ? RGB(176, 58, 66) : RGB(214, 60, 60)); x += 26; x += hint_word(dc, x, y, L"Back") + 22;
+    x += hint_pill(dc, x, y, ps ? L"L1 R1" : L"LB RB") + 6; x += hint_word(dc, x, y, L"Page") + 22;
+    x += hint_pill(dc, x, y, ps ? L"OPTIONS" : L"START") + 6; hint_word(dc, x, y, L"Launch");
 }
 
 static void od_paint(HDC dc)                            /* a setting's open list: drawn last, over everything */

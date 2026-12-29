@@ -28,12 +28,14 @@ changed in each version. A newer LightsaberDuelsPC.exe puts its newer translator
 CONTROLS: keyboard and mouse (WASD move, left click strike, right click block), or an Xbox, PlayStation or Switch-style
 controller. The game's prompts and the help bar show your keys or buttons. The console window lists every key when the
 game starts. Some of them:
-  Controller (Xbox / PlayStation), placed as in the TFU2 port:
-    A / Cross or LB / L1 = dodge     X / Square = strike            B / Circle = Force push
-    Y / Triangle = Force strike      RT / R2 = grab and throw       LT / L2 = block
-    RB / R1 = hold the Force         right stick = strike that way  right stick click = thrust
-  TWO PLAYERS: whoever presses first is player 1. Player 2 joins with Back + Start together on another controller, or
-  left click + Space if the keyboard and mouse are free. Then choose Multiplayer in the menu.
+  Controller (Xbox / PlayStation), laid out like modern PlayStation action games:
+    X / Square = strike              Y / Triangle = Force strike    B / Circle or A / Cross = dodge
+    LB / L1 = block                  RB / R1 = hold the Force       right stick = strike that way
+    LT / L2 = grab and throw         RT / R2 = Force push           right stick click / R3 = thrust
+    Start / Options = pause, and "press start" on the title screen
+  The launcher's Controls page changes every key and button. "Reset all to defaults" there gives this layout.
+  TWO PLAYERS: whoever presses first is player 1. Player 2 joins with Back + Start (Create + Options) together on another
+  controller, or left click + Space if the keyboard and mouse are free. Then choose Multiplayer in the menu.
   F1 = the help bar: by itself / always / never
   F3 = frame rate, and how busy the processor and graphics card are
   F5 = all lightsabers one colour (the colours are in native_sabers.txt)
@@ -42,6 +44,9 @@ game starts. Some of them:
 
 SETTINGS: the launcher has the picture settings (resolution, anti-aliasing, Direct3D 11 or Vulkan) and a Cheats page: what is
 open without earning it. The first start with Vulkan takes several minutes longer. If it can't work, Direct3D 11 draws.
+
+BUTTON SYMBOLS: Settings, General, Button symbols in the launcher: Xbox, PlayStation or the original Wii ones. Automatic
+follows the controller you use.
 
 BUTTON PICTURES (optional): the game draws its own button icons. To use other pictures, put 32-bit TGA files named
 cus_button_a.tga, _b, _x, _y (and _aps, _bps, _xps, _yps for PlayStation) in a LightsaberDuelsPC_buttons folder.
@@ -53,8 +58,9 @@ are never changed.
 
 CREDITS: the launcher window's look (side bar, LAUNCH button, controller hints), the release layout (one exe to download, README.txt, CHANGELOG.txt and VERSION.txt beside it) and the 0.x.y
 version numbers follow xbenjames' Star Wars Battlefront III PC port (github.com/xbenjames/SWBF3-PC); no code from it is
-used. The controller layout follows the one Wastelander121 (github.com/Wastelander121/tfu2-wii-pc-port) made for the TFU2
-port, and so do two players and joining. The Vulkan renderer, anti-aliasing (with TAA), faster drawing, running new code without a
+used. The idea of a controller button for each move came from the layout Wastelander121
+(github.com/Wastelander121/tfu2-wii-pc-port) made for the TFU2 port, which this port used up to 0.1.6. Two players and joining
+follow their work there too. The Vulkan renderer, anti-aliasing (with TAA), faster drawing, running new code without a
 restart and many of the launcher's settings, with the idea of the Cheats page, are Wastelander121's work for the TFU2 port too.
 Thanks also to the Dolphin emulator project (the Wii hardware notes), SMAA (anti-aliasing, by Jorge Jimenez and others, MIT
 licence, text in dol2c.py), Zig (the C compiler the exe carries, MIT licence: ZIG_LICENSE.txt), glslang (the Khronos Group's

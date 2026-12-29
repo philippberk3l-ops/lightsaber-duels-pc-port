@@ -6473,7 +6473,8 @@ static void gx_window_open(void);
 static void hint_say(int which, int press);
 enum { HINT_NONE, HINT_CLICK, HINT_POINT, HINT_MENU, HINT_FIGHT, HINT_PAD_POINT, HINT_PAD_MENU, HINT_PAD_FIGHT,
        HINT_PS_POINT, HINT_PS_MENU, HINT_PS_FIGHT, HINT_SW_POINT, HINT_SW_MENU, HINT_SW_FIGHT,
-       HINT_Q_DIR, HINT_Q_SHAKE, HINT_Q_PRS, HINT_QP_DIR, HINT_QP_SHAKE, HINT_QP_PRS,
+       HINT_Q_DIR, HINT_Q_SHAKE, HINT_Q_PRS, HINT_QP_DIR, HINT_QP_SHAKE, HINT_QP_PRS,   /* (QP: Xbox names; then PlayStation's and Switch's) */
+       HINT_QS_DIR, HINT_QS_SHAKE, HINT_QS_PRS, HINT_QN_DIR, HINT_QN_SHAKE, HINT_QN_PRS,
        HINT_F6_OFF, HINT_F6_BODY, HINT_F6_ALL, HINT_F6_NO, HINT_P2_IN, HINT_P2_OUT, HINT_N };
 static int hint_mode;                                     /* help bar: 0 by itself, 1 always, 2 never (F1) */
 static void stats_key(void);                               /* F3 (below, with the picture code) */
@@ -11488,8 +11489,13 @@ static unsigned long long disc_new_bytes;
    as plain letters or as 2-byte letters either way round. Both are 10 letters long, so no
    text moves. (Packed text isn't seen: then nothing changes.) */
 static unsigned long long txt_fixed;
+static int icon_set;
+static void icon_load(void);
 static void txt_fix(uint8_t *m, size_t n)
 {
+    static int asked;
+    if (!asked++) icon_load();
+    if (icon_set == 3) return;                            /* the Wii's own signs: its own words too */
     static const char *const from[3] = {"Wii Remote", "Wii remote", "WII REMOTE"}, *const to[3] = {"Controller", "controller", "CONTROLLER"};
     for (int w = 0; w < 3; w++)
         for (int kind = 0; kind < 3; kind++) {                /* 0 plain, 1 two bytes high first, 2 low first */
@@ -13298,7 +13304,7 @@ static const char *hint_texts[HINT_N] = {
     "[Stick] or [D-pad] point   [A] choose   [B] back   [F1] help on/off",
     "[A] OK   [A + B] together = start   [D-pad] move   [B] back   [F1] help on/off",
     "[Y] strike   [ZL] block   [A] dodge   [X] Force strike   [B] Force push   [ZR] grab + throw   [Right stick] strike that way",
-    "", "", "", "", "", "",                              /* saber locks: written from your controls */
+    "", "", "", "", "", "", "", "", "", "", "", "",      /* saber locks: written from your controls */
     "[F6] MagnaGuard test off: Anakin is himself again from the next fight on",
     "[F6] Test 1: Anakin gets the body of a MagnaGuard from the next fight on",
     "[F6] Test 2: Anakin gets body and moves of a MagnaGuard from the next fight on",
@@ -13312,7 +13318,7 @@ static void hint_say(int which, int press)                /* from the game's thr
 {
     uint64_t t = host_us();
     if (which != hint_now) {
-        const int after_lock = hint_now >= HINT_Q_DIR && hint_now <= HINT_QP_PRS && (which < HINT_Q_DIR || which > HINT_QP_PRS);
+        const int after_lock = hint_now >= HINT_Q_DIR && hint_now <= HINT_QN_PRS && (which < HINT_Q_DIR || which > HINT_QN_PRS);
         __atomic_store_n(&hint_now, which, __ATOMIC_RELEASE); hint_from = t; hint_until = after_lock ? t : t + 9000000u;
     }
     else if (which == HINT_CLICK) hint_until = t + 1000000u;   /* as long as it is true */
@@ -13346,8 +13352,9 @@ static struct { uint32_t *px; int w, h, which, for_w; void *dc, *bmp; } hint_bar
    (Cross, Circle, Square, Triangle), 5-8 Xbox A B X Y in their colours, 9 a dark pill with the name. */
 static int hint_icon(int which, const char *t, int n)
 {
-    const int ps = which >= HINT_PS_POINT && which <= HINT_PS_FIGHT, xb = which >= HINT_PAD_POINT && which <= HINT_PAD_FIGHT,
-              sw = which >= HINT_SW_POINT && which <= HINT_SW_FIGHT;
+    const int ps = (which >= HINT_PS_POINT && which <= HINT_PS_FIGHT) || (which >= HINT_QS_DIR && which <= HINT_QS_PRS),
+              xb = (which >= HINT_PAD_POINT && which <= HINT_PAD_FIGHT) || (which >= HINT_QP_DIR && which <= HINT_QP_PRS),
+              sw = (which >= HINT_SW_POINT && which <= HINT_SW_FIGHT) || (which >= HINT_QN_DIR && which <= HINT_QN_PRS);
     if (!ps && !xb && !sw) return 0;
     static const char *const face[4] = {"Cross", "Circle", "Square", "Triangle"}, *const abxy[4] = {"A", "B", "X", "Y"};
     for (int i = 0; i < 4; i++) {
@@ -13902,15 +13909,16 @@ enum { C_UP, C_DOWN, C_LEFT, C_RIGHT, C_OK, C_BACK, C_ONE, C_TWO, C_PLUS, C_MINU
        C_Q_UP, C_Q_DOWN, C_Q_LEFT, C_Q_RIGHT, C_Q_SHAKE, C_N };
 enum { P_LT = 17, P_RT, P_N };
 typedef struct { const char *id; uint8_t k1, k2, p1, p2; } Bind;
-/* The controller buttons sit where the TFU2 port has them (its layout, by Wastelander121, is like the Xbox 360 version):
-   A dodge (TFU2: jump), X strike, B Force push, Y Force strike (lightning), RT grab and throw (grip), LT block, LB dodge (dash). */
+/* The controller's layout is that of today's PlayStation action games: Square strikes, Triangle strikes with the Force,
+   Circle dodges (Cross too: it is the Wii's A), L1 blocks, R1 held = every strike uses the Force, R2 Force push, L2 grab and
+   throw, R3 thrust, Options pauses. One button for each move, instead of the Wii's swings, is Wastelander121's idea (TFU2 port). */
 static const Bind bind_default[C_N] = {
     {"move_up", 'W', 0, 0, 0}, {"move_down", 'S', 0, 0, 0}, {"move_left", 'A', 0, 0, 0}, {"move_right", 'D', 0, 0, 0},
     {"ok", 0x0D, 0x20, 13, 0}, {"back", 0x1B, 0x08, 14, 0}, {"one", '1', 0, 15, 0}, {"two", '4', 0, 16, 0},
     {"plus", 0xBB, 0x6B, 5, 0}, {"minus", 0xBD, 0x6D, 6, 0}, {"home", 'H', 0, 11, 0},
     {"strike", 0, 0, 15, 0}, {"swing_left", 'X', 0, 0, 0}, {"swing_right", 'C', 0, 0, 0}, {"swing_up", 'T', 0, 0, 0},
-    {"swing_down", 'G', 0, 0, 0}, {"thrust", 'R', 0, 8, 0}, {"block", 'Z', 0, P_LT, 0}, {"force_strike", 'F', 0, 16, 0},
-    {"force_push", '2', 'Q', 14, 0}, {"grab", '3', 'E', P_RT, 0}, {"force_hold", 0x11, 0, 10, 0}, {"dodge", 0, 0, 9, 0},
+    {"swing_down", 'G', 0, 0, 0}, {"thrust", 'R', 0, 8, 0}, {"block", 'Z', 0, 9, 0}, {"force_strike", 'F', 0, 16, 0},
+    {"force_push", '2', 'Q', P_RT, 0}, {"grab", '3', 'E', P_LT, 0}, {"force_hold", 0x11, 0, 10, 0}, {"dodge", 0, 0, 14, 0},
     {"qte_up", 'W', 0x26, 16, 0}, {"qte_down", 'S', 0x28, 13, 0}, {"qte_left", 'A', 0x25, 15, 0}, {"qte_right", 'D', 0x27, 14, 0},
     {"qte_shake", 0x20, 0, P_RT, 0}};
 static Bind bind[C_N];
@@ -14066,11 +14074,24 @@ static int bound(int vk) { for (int a = 0; a < C_N; a++) if (bind[a].k1 == vk ||
 static int alias(int vk) { return !bound(vk) && key(vk); }   /* a second key that always worked, unless you gave it something else */
 
 static int used_pad = -1;                                  /* what you touched last: 1 controller, 0 keyboard */
-static int icon_style(void)                                /* 0 keyboard, 1 Xbox, 2 PlayStation, 3 Switch */
+static int icon_set;                                       /* the launcher's "Button symbols" (native_icons.txt): 0 by itself, 1 Xbox, 2 PlayStation, 3 the Wii's own */
+static void icon_load(void)
+{
+    char path[1100], w[16] = {0};
+    cfg_path(path, sizeof path, "native_icons.txt");
+    FILE *f = fopen(path, "r");
+    if (f) { if (!fgets(w, sizeof w, f)) w[0] = 0; fclose(f); }
+    icon_set = !strncmp(w, "xbox", 4) ? 1 : !strncmp(w, "playstation", 11) ? 2 : !strncmp(w, "wii", 3) ? 3 : 0;
+}
+static int pad_kind(void)                                  /* whose signs a controller gets: 1 Xbox, 2 PlayStation, 3 Switch */
+{
+    if (icon_set == 1 || icon_set == 2) return icon_set;
+    return pad_slot != 4 ? 1 : hid.kind == HP_SWITCH ? 3 : 2;
+}
+static int icon_style(void)                                /* 0 keyboard, or pad_kind */
 {
     int pad = used_pad < 0 ? pad_slot >= 0 : used_pad;
-    if (!pad || pad_slot < 0) return 0;
-    return pad_slot != 4 ? 1 : hid.kind == HP_SWITCH ? 3 : 2;
+    return !pad || pad_slot < 0 ? 0 : pad_kind();
 }
 static const char *key_word(int vk, char *o)
 {
@@ -14112,12 +14133,13 @@ static void bind_hints(void)                               /* the help bar names
     snprintf(h[HINT_Q_SHAKE], 400, "SABER LOCK:   press [%s] or any direction again and again", KW(C_Q_SHAKE, 0));
     snprintf(h[HINT_Q_PRS], 400, "SABER LOCK:   [%s] [%s] [%s] attack   [%s] stab   [%s] Force",
              KW(C_Q_LEFT, 0), KW(C_Q_DOWN, 1), KW(C_Q_RIGHT, 2), KW(C_Q_UP, 3), KW(C_Q_SHAKE, 4));
-    snprintf(h[HINT_QP_DIR], 400, "SABER LOCK:   [%s] up   [%s] left   [%s] down   [%s] right   (D-pad and sticks work too)",
-             pad_word(bind[C_Q_UP].p1, 1), pad_word(bind[C_Q_LEFT].p1, 1), pad_word(bind[C_Q_DOWN].p1, 1), pad_word(bind[C_Q_RIGHT].p1, 1));
-    snprintf(h[HINT_QP_SHAKE], 400, "SABER LOCK:   press [%s] or any direction again and again", pad_word(bind[C_Q_SHAKE].p1, 1));
-    snprintf(h[HINT_QP_PRS], 400, "SABER LOCK:   [%s] [%s] [%s] attack   [%s] stab   [%s] Force",
-             pad_word(bind[C_Q_LEFT].p1, 1), pad_word(bind[C_Q_DOWN].p1, 1), pad_word(bind[C_Q_RIGHT].p1, 1), pad_word(bind[C_Q_UP].p1, 1), pad_word(bind[C_Q_SHAKE].p1, 1));
-    for (int i = HINT_Q_DIR; i <= HINT_QP_PRS; i++) hint_texts[i] = h[i];
+    for (int st = 1; st <= 3; st++) {
+        const int q = HINT_QP_DIR + 3 * (st - 1);
+        snprintf(h[q], 400, "SABER LOCK:   [%s] up   [%s] left   [%s] down   [%s] right   (D-pad and sticks work too)", PW(C_Q_UP), PW(C_Q_LEFT), PW(C_Q_DOWN), PW(C_Q_RIGHT));
+        snprintf(h[q + 1], 400, "SABER LOCK:   press [%s] or any direction again and again", PW(C_Q_SHAKE));
+        snprintf(h[q + 2], 400, "SABER LOCK:   [%s] [%s] [%s] attack   [%s] stab   [%s] Force", PW(C_Q_LEFT), PW(C_Q_DOWN), PW(C_Q_RIGHT), PW(C_Q_UP), PW(C_Q_SHAKE));
+    }
+    for (int i = HINT_Q_DIR; i <= HINT_QN_PRS; i++) hint_texts[i] = h[i];
 #undef KW
 #undef PW
     hint_bar.which = -1;                                   /* paint it again */
@@ -14157,6 +14179,7 @@ static void bind_load(void)                                /* at the start, then
     if (t < next && bind_ready) return;
     next = t + 3000000u;
     saber_load();
+    icon_load();
     Bind fresh[C_N];
     memcpy(fresh, bind_default, sizeof fresh);
     char path[1200], line[128], id[32];
@@ -14308,7 +14331,7 @@ static const struct { uint64_t hash; int faded; } qte_art[7] = {
     {0xB98B4382F0FDE9BBull, 0}, {0x1E49D274660BB1E8ull, 1}, {0x22CB0C005B7833E7ull, 1}};   /* up down left right stab, stab faint, all four faint */
 #define QTE_PX 256
 static unsigned long long qte_icons_made;
-/* KOTOR 2's own button pictures, if they were copied to DATA/LightsaberDuelsPC_buttons: 32-bit TGA.
+/* Your own button pictures, if there are any in LightsaberDuelsPC_buttons: 32-bit TGA.
    Asked for by the XInput code A 13, B 14, X 15, Y 16; "ps" files hold the PlayStation signs. */
 typedef struct { uint8_t *px; int w, h, tried; } QteArt;
 static const QteArt *qte_button(int p, int ps)
@@ -14338,38 +14361,12 @@ static const QteArt *qte_button(int p, int ps)
     fclose(f);
     return a->px ? a : NULL;
 }
-/* the picture instead of the medallion, the lit chevron around it stays. cx, cy, size in the game's 128 px */
-static void qte_stamp(float *img, int S, float cx, float cy, float size, const QteArt *a)
-{
-    const float sc = (float)S / 128.0f;
-    const int x0 = (int)((cx - size / 2) * sc), x1 = (int)((cx + size / 2) * sc), y0 = (int)((cy - size / 2) * sc), y1 = (int)((cy + size / 2) * sc);
-    for (int y = y0 < 0 ? 0 : y0; y < y1 && y < S; y++)
-        for (int x = x0 < 0 ? 0 : x0; x < x1 && x < S; x++) {
-            float r = 0, g = 0, b = 0, al = 0;
-            for (int j = 0; j < 2; j++)                                    /* four samples, each between four pixels */
-                for (int i = 0; i < 2; i++) {
-                    float u = ((x + 0.25f + 0.5f * i) / sc - cx + size / 2) / size * a->w - 0.5f;
-                    float v = ((y + 0.25f + 0.5f * j) / sc - cy + size / 2) / size * a->h - 0.5f;
-                    u = u < 0 ? 0 : u > a->w - 1 ? a->w - 1 : u;  v = v < 0 ? 0 : v > a->h - 1 ? a->h - 1 : v;
-                    const int iu = (int)u, iv = (int)v, iu1 = iu + 1 < a->w ? iu + 1 : iu, iv1 = iv + 1 < a->h ? iv + 1 : iv;
-                    const float fu = u - iu, fv = v - iv;
-                    const float wt[4] = {(1 - fu) * (1 - fv), fu * (1 - fv), (1 - fu) * fv, fu * fv};
-                    const uint8_t *q[4] = {a->px + 4 * ((size_t)iv * a->w + iu), a->px + 4 * ((size_t)iv * a->w + iu1),
-                                           a->px + 4 * ((size_t)iv1 * a->w + iu), a->px + 4 * ((size_t)iv1 * a->w + iu1)};
-                    for (int k = 0; k < 4; k++) {
-                        const float w = wt[k] * q[k][3] / 255.0f / 4;
-                        b += w * q[k][0] / 255.0f; g += w * q[k][1] / 255.0f; r += w * q[k][2] / 255.0f; al += w;
-                    }
-                }
-            float *c = img + 4 * ((size_t)y * S + x);
-            c[0] = r + c[0] * (1 - al); c[1] = g + c[1] * (1 - al); c[2] = b + c[2] * (1 - al); c[3] = al + c[3] * (1 - al);
-        }
-}
+static void pc_medal(float *img, int S, float cx, float cy, float size, int p, int style);
 static const uint32_t *qte_icon(int idx)
 {
     static uint32_t *made[4][7];
     static int ver[4][7];
-    if (!bind_ready) return NULL;
+    if (!bind_ready || icon_set == 3) return NULL;
     const int style = icon_style();
     if (made[style][idx] && ver[style][idx] == bind_ver) return made[style][idx];
     float *img = calloc((size_t)QTE_PX * QTE_PX, 4 * sizeof(float));
@@ -14383,14 +14380,10 @@ static const uint32_t *qte_icon(int idx)
         const int a = act[d];
         const int p = bind[a].p1 ? bind[a].p1 : bind[a].p2, vk = bind[a].k1 ? bind[a].k1 : bind[a].k2;
         int sign = 0;
-        if (style == 2 && p >= 13 && p <= 16) sign = p == 13 ? 2 : p == 14 ? 4 : p == 15 ? 3 : 1;
         if (!style) sign = vk == 0x26 ? 5 : vk == 0x28 ? 6 : vk == 0x25 ? 7 : vk == 0x27 ? 8 : 0;
-        else if (p >= 1 && p <= 4) sign = p + 4;
         char tmp[12];
-        const char *word = sign ? NULL : style ? pad_word(p, style) : key_word(vk, tmp);
-        qi_plate(img, QTE_PX, at[d][0], at[d][1], d, blue, word, sign);
-        const QteArt *pic = style == 1 || style == 2 ? qte_button(p, style == 2) : NULL;
-        if (pic) qte_stamp(img, QTE_PX, at[d][0], at[d][1], 33.0f, pic);
+        qi_plate(img, QTE_PX, at[d][0], at[d][1], d, blue, style || sign ? NULL : key_word(vk, tmp), sign);
+        if (style) pc_medal(img, QTE_PX, at[d][0], at[d][1], 33.0f, p, style);
     }
     for (int i = 0; i < QTE_PX * QTE_PX; i++) {
         const float *c = img + 4 * i;
@@ -14406,7 +14399,8 @@ static const uint32_t *qte_icon(int idx)
 /* ---- the Wii's other pictures, in PC form ----
    The text font carries Wii button glyphs ("press A"), and a few pictures show the Wii itself. Each
    is redrawn from the game's own picture with your key or your controller's button in its place.
-   Drawn at the picture's own size: the processor's drawing would only skip pixels of a bigger one. */
+   Four times as big when a graphics card draws; at the picture's own size for the processor, which would only skip
+   pixels of a bigger one. */
 enum { PC_FONT, PC_HAND, PC_CONSOLE, PC_REMOTE, PC_STRAP1, PC_STRAP2, PC_N };
 static const struct { uint64_t hash; int w, h, fmt; } pc_list[PC_N] = {
     {0x798F65C420553A4Full, 512, 256, 14}, {0xF94D8BCD618E2CA3ull, 68, 68, 6}, {0x75FFD2697AFDFB2Aull, 84, 84, 6},
@@ -14417,9 +14411,10 @@ static uint64_t pc_hash(int id, int w, int h, int fmt)
 }
 static int pc_fight;                                       /* in a fight some Wii buttons mean something else */
 static unsigned long long pc_made;
-typedef struct { float *p; int w, h; } PcImg;              /* premultiplied r g b a */
+typedef struct { float *p; int w, h; float s; } PcImg;     /* premultiplied r g b a; s: pixels for each of the game's */
 static void pc_box(PcImg *m, float x0, float y0, float x1, float y1, float rad, float r, float g, float b, float a)
 {
+    x0 *= m->s; y0 *= m->s; x1 *= m->s; y1 *= m->s; rad *= m->s;
     for (int y = (int)y0 - 1; y <= (int)y1 + 1; y++)
         for (int x = (int)x0 - 1; x <= (int)x1 + 1; x++) {
             if (x < 0 || y < 0 || x >= m->w || y >= m->h) continue;
@@ -14431,6 +14426,7 @@ static void pc_box(PcImg *m, float x0, float y0, float x1, float y1, float rad, 
 }
 static void pc_line(PcImg *m, float ax, float ay, float bx, float by, float th, float r, float g, float b)
 {
+    ax *= m->s; ay *= m->s; bx *= m->s; by *= m->s; th *= m->s;
     const int x0 = (int)((ax < bx ? ax : bx) - th - 1), x1 = (int)((ax > bx ? ax : bx) + th + 1);
     const int y0 = (int)((ay < by ? ay : by) - th - 1), y1 = (int)((ay > by ? ay : by) + th + 1);
     for (int y = y0 < 0 ? 0 : y0; y <= y1 && y < m->h; y++)
@@ -14496,8 +14492,9 @@ static void pc_key(PcImg *m, float x0, float y0, float x1, float y1, int vk)
     const float h = s * (len <= 1 ? 0.52f : len == 2 ? 0.40f : len == 3 ? 0.30f : 0.23f);
     pc_text(m, word, cx, cy, h, len > 2 ? th * 0.72f : th, k, k, k);
 }
-static void pc_stamp(PcImg *m, float cx, float cy, float size, const QteArt *a)   /* KOTOR 2's button picture, averaged down */
+static void pc_stamp(PcImg *m, float cx, float cy, float size, const QteArt *a)   /* your own button picture, averaged down */
 {
+    cx *= m->s; cy *= m->s; size *= m->s;
     for (int y = (int)(cy - size / 2); y < cy + size / 2; y++)
         for (int x = (int)(cx - size / 2); x < cx + size / 2; x++) {
             if (x < 0 || y < 0 || x >= m->w || y >= m->h) continue;
@@ -14514,50 +14511,119 @@ static void pc_stamp(PcImg *m, float cx, float cy, float size, const QteArt *a) 
             c[0] = r + c[0] * (1 - al); c[1] = g + c[1] * (1 - al); c[2] = b + c[2] * (1 - al); c[3] = al + c[3] * (1 - al);
         }
 }
-/* a controller button (XInput code, see bind); style 1 Xbox, 2 PlayStation, 3 Switch */
+/* A controller's symbol (XInput code, see bind); style 1 Xbox, 2 PlayStation, 3 Switch. All drawn here from boxes and
+   lines, in the shape of the real thing: round face buttons, flat bumpers, triggers with a round top, sticks as a disc
+   in a ring, the D-pad with the pressed arm lit. */
+static void pc_dark(PcImg *m, float x0, float y0, float x1, float y1, float rad, float rim)   /* a dark button with a grey rim */
+{
+    pc_box(m, x0, y0, x1, y1, rad, 0.62f, 0.64f, 0.68f, 1);
+    pc_box(m, x0 + rim, y0 + rim, x1 - rim, y1 - rim, rad > rim ? rad - rim : 0, 0.085f, 0.09f, 0.105f, 1);
+}
 static void pc_pad(PcImg *m, float x0, float y0, float x1, float y1, int p, int style)
 {
-    const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, s = (x1 - x0 < y1 - y0 ? x1 - x0 : y1 - y0), th = s * 0.052f + 0.2f, k = 0.1f;
+    const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, s = (x1 - x0 < y1 - y0 ? x1 - x0 : y1 - y0), r = s * 0.49f, rim = s * 0.05f, L = 0.95f;
     const QteArt *art = style == 1 || style == 2 ? qte_button(p, style == 2) : NULL;
     if (art) { pc_stamp(m, cx, cy, s * 1.06f, art); return; }
-    if (style == 2) {                                      /* PlayStation: a dark round button with a light sign, like the face buttons */
-        const float r = s * 0.5f, L = 0.92f;
-        pc_box(m, cx - r, cy - r, cx + r, cy + r, r, 0.51f, 0.51f, 0.53f, 1);                       /* grey rim */
-        pc_box(m, cx - r * 0.88f, cy - r * 0.88f, cx + r * 0.88f, cy + r * 0.88f, r * 0.88f, 0.094f, 0.094f, 0.10f, 1);
-        if (p == 5) {                                      /* Options: three bars */
-            for (int i = -1; i <= 1; i++) pc_box(m, cx - s * 0.2f, cy + i * s * 0.15f - s * 0.04f, cx + s * 0.2f, cy + i * s * 0.15f + s * 0.04f, s * 0.04f, L, L, L, 1);
-            return;
-        }
-        if (p == 6) {                                      /* Create: three rays over a ring */
-            pc_line(m, cx, cy - s * 0.22f, cx, cy - s * 0.05f, th, L, L, L);
-            pc_line(m, cx - s * 0.2f, cy - s * 0.12f, cx - s * 0.1f, cy - s * 0.02f, th, L, L, L);
-            pc_line(m, cx + s * 0.2f, cy - s * 0.12f, cx + s * 0.1f, cy - s * 0.02f, th, L, L, L);
-            pc_box(m, cx - s * 0.1f, cy, cx + s * 0.1f, cy + s * 0.2f, s * 0.1f, L, L, L, 1);
-            pc_box(m, cx - s * 0.05f, cy + s * 0.05f, cx + s * 0.05f, cy + s * 0.15f, s * 0.05f, 0.094f, 0.094f, 0.10f, 1);
-            return;
-        }
-        char word[5];
-        snprintf(word, sizeof word, "%.4s", pad_word(p, style));
-        const int len = (int)strlen(word);
-        const float c = p == 11 ? 0.0f : L;                /* PS: in blue */
-        pc_text(m, word, cx, cy, s * (len <= 1 ? 0.46f : len == 2 ? 0.34f : 0.25f), len > 2 ? th * 0.72f : th, c, p == 11 ? 0.55f : L, L);
+    if (p >= 1 && p <= 4) {                                /* D-pad: all four arms, the one meant in white */
+        static const float way[4][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+        const float a = s * 0.17f, dx = way[p - 1][0], dy = way[p - 1][1];
+        pc_box(m, cx - a - rim, cy - r, cx + a + rim, cy + r, s * 0.08f, 0.62f, 0.64f, 0.68f, 1);
+        pc_box(m, cx - r, cy - a - rim, cx + r, cy + a + rim, s * 0.08f, 0.62f, 0.64f, 0.68f, 1);
+        pc_box(m, cx - a, cy - r + rim, cx + a, cy + r - rim, s * 0.05f, 0.085f, 0.09f, 0.105f, 1);
+        pc_box(m, cx - r + rim, cy - a, cx + r - rim, cy + a, s * 0.05f, 0.085f, 0.09f, 0.105f, 1);
+        const float hx = cx + dx * s * 0.29f, hy = cy + dy * s * 0.29f, w = dx != 0 ? s * 0.15f : a, h = dx != 0 ? a : s * 0.15f;
+        pc_box(m, hx - w, hy - h, hx + w, hy + h, s * 0.05f, L, L, L, 1);
         return;
     }
-    pc_cap(m, x0, y0, x1, y1);
-    if (p == 5) { for (int i = -1; i <= 1; i++) pc_line(m, cx - s * 0.22f, cy + i * s * 0.16f, cx + s * 0.22f, cy + i * s * 0.16f, th, k, k, k); return; }   /* Start / Options */
-    if (p == 6) {                                          /* Back / Create: two windows */
-        pc_box(m, cx - s * 0.27f, cy - s * 0.23f, cx + s * 0.1f, cy + s * 0.07f, s * 0.05f, k, k, k, 1);
-        pc_box(m, cx - s * 0.08f, cy - s * 0.05f, cx + s * 0.29f, cy + s * 0.25f, s * 0.05f, 0.97f, 0.98f, 1.0f, 1);
-        pc_line(m, cx - s * 0.08f, cy - s * 0.04f, cx + s * 0.28f, cy - s * 0.04f, th * 0.7f, k, k, k);
-        pc_line(m, cx + s * 0.28f, cy - s * 0.04f, cx + s * 0.28f, cy + s * 0.24f, th * 0.7f, k, k, k);
-        pc_line(m, cx + s * 0.28f, cy + s * 0.24f, cx - s * 0.08f, cy + s * 0.24f, th * 0.7f, k, k, k);
-        pc_line(m, cx - s * 0.08f, cy + s * 0.24f, cx - s * 0.08f, cy - s * 0.04f, th * 0.7f, k, k, k);
-        return;
-    }
-    char word[5];
-    snprintf(word, sizeof word, "%.4s", pad_word(p, style));
+    const char *word = pad_word(p, style);
     const int len = (int)strlen(word);
-    pc_text(m, word, cx, cy, s * (len <= 1 ? 0.52f : len == 2 ? 0.38f : 0.27f), len > 2 ? th * 0.72f : th, k, k, k);
+    if (p == 9 || p == 10) {                               /* a bumper: wide and flat */
+        pc_dark(m, cx - r, cy - s * 0.31f, cx + r, cy + s * 0.31f, s * 0.17f, rim);
+        pc_text(m, word, cx, cy, s * 0.33f, s * 0.045f, L, L, L);
+        return;
+    }
+    if (p == P_LT || p == P_RT) {                          /* a trigger: a round top on a straight foot */
+        const float k = s * 0.44f, in = k - rim, D = 0.085f;
+        pc_box(m, cx - k, cy - r, cx + k, cy + r * 0.75f, s * 0.36f, 0.62f, 0.64f, 0.68f, 1);
+        pc_box(m, cx - k, cy, cx + k, cy + r, s * 0.10f, 0.62f, 0.64f, 0.68f, 1);
+        pc_box(m, cx - in, cy - r + rim, cx + in, cy + r * 0.75f - rim, s * 0.31f, D, 0.09f, 0.105f, 1);
+        pc_box(m, cx - in, cy + rim * 0.2f, cx + in, cy + r - rim, s * 0.06f, D, 0.09f, 0.105f, 1);
+        pc_text(m, word, cx, cy + s * 0.02f, s * 0.35f, s * 0.045f, L, L, L);
+        return;
+    }
+    if (p == 7 || p == 8) {                                /* a stick, pressed in: a disc in a ring */
+        pc_dark(m, cx - r, cy - r, cx + r, cy + r, r, s * 0.045f);
+        pc_box(m, cx - r * 0.78f, cy - r * 0.78f, cx + r * 0.78f, cy + r * 0.78f, r * 0.78f, 0.72f, 0.74f, 0.78f, 1);
+        pc_box(m, cx - r * 0.68f, cy - r * 0.68f, cx + r * 0.68f, cy + r * 0.68f, r * 0.68f, 0.20f, 0.21f, 0.24f, 1);
+        pc_text(m, word, cx, cy, s * 0.28f, s * 0.038f, L, L, L);
+        return;
+    }
+    if (p == 12) {                                         /* the touchpad */
+        pc_dark(m, cx - r, cy - s * 0.3f, cx + r, cy + s * 0.3f, s * 0.09f, rim);
+        pc_line(m, cx, cy - s * 0.1f, cx, cy + s * 0.12f, s * 0.035f, L, L, L);
+        pc_line(m, cx, cy + s * 0.12f, cx - s * 0.09f, cy + s * 0.03f, s * 0.035f, L, L, L);
+        pc_line(m, cx, cy + s * 0.12f, cx + s * 0.09f, cy + s * 0.03f, s * 0.035f, L, L, L);
+        return;
+    }
+    pc_dark(m, cx - r, cy - r, cx + r, cy + r, r, rim);
+    if (p >= 13 && p <= 16) {
+        if (style == 2) {                                  /* cross, circle, square, triangle */
+            static const float col[4][3] = {{0.49f, 0.70f, 0.95f}, {1.0f, 0.42f, 0.42f}, {0.96f, 0.56f, 0.86f}, {0.27f, 0.88f, 0.66f}};
+            const float *c = col[p - 13], th = s * 0.048f, u = s * 0.19f;
+            if (p == 13) { pc_line(m, cx - u, cy - u, cx + u, cy + u, th, c[0], c[1], c[2]); pc_line(m, cx + u, cy - u, cx - u, cy + u, th, c[0], c[1], c[2]); }
+            else if (p == 14)
+                for (int i = 0; i < 24; i++) {
+                    const float a = i * 0.2617994f, b = (i + 1) * 0.2617994f, q = s * 0.22f;
+                    pc_line(m, cx + q * cosf(a), cy + q * sinf(a), cx + q * cosf(b), cy + q * sinf(b), th, c[0], c[1], c[2]);
+                }
+            else {
+                const float v = s * 0.18f, sq[4][2] = {{-v, -v}, {v, -v}, {v, v}, {-v, v}}, tr[3][2] = {{0, -s * 0.25f}, {s * 0.23f, s * 0.15f}, {-s * 0.23f, s * 0.15f}};
+                const int n = p == 15 ? 4 : 3;
+                const float (*q)[2] = p == 15 ? sq : tr;
+                for (int i = 0; i < n; i++) pc_line(m, cx + q[i][0], cy + q[i][1], cx + q[(i + 1) % n][0], cy + q[(i + 1) % n][1], th, c[0], c[1], c[2]);
+            }
+            return;
+        }
+        static const float col[4][3] = {{0.45f, 0.84f, 0.27f}, {1.0f, 0.34f, 0.30f}, {0.28f, 0.62f, 1.0f}, {1.0f, 0.80f, 0.18f}};   /* A green, B red, X blue, Y yellow */
+        const float *c = col[p - 13];
+        pc_text(m, word, cx, cy, s * 0.46f, s * 0.062f, style == 1 ? c[0] : L, style == 1 ? c[1] : L, style == 1 ? c[2] : L);
+        return;
+    }
+    const float th = s * 0.04f;
+    if (style == 3 && (p == 5 || p == 6)) {                /* Switch: + and - */
+        pc_line(m, cx - s * 0.2f, cy, cx + s * 0.2f, cy, th * 1.3f, L, L, L);
+        if (p == 5) pc_line(m, cx, cy - s * 0.2f, cx, cy + s * 0.2f, th * 1.3f, L, L, L);
+        return;
+    }
+    if (p == 5) { for (int i = -1; i <= 1; i++) pc_line(m, cx - s * 0.2f, cy + i * s * 0.14f, cx + s * 0.2f, cy + i * s * 0.14f, th, L, L, L); return; }   /* Start / Options: three bars */
+    if (p == 6 && style == 2) {                            /* Create: three rays over a ring */
+        pc_line(m, cx, cy - s * 0.25f, cx, cy - s * 0.1f, th, L, L, L);
+        pc_line(m, cx - s * 0.22f, cy - s * 0.15f, cx - s * 0.13f, cy - s * 0.04f, th, L, L, L);
+        pc_line(m, cx + s * 0.22f, cy - s * 0.15f, cx + s * 0.13f, cy - s * 0.04f, th, L, L, L);
+        pc_box(m, cx - s * 0.11f, cy + s * 0.01f, cx + s * 0.11f, cy + s * 0.23f, s * 0.11f, L, L, L, 1);
+        pc_box(m, cx - s * 0.05f, cy + s * 0.07f, cx + s * 0.05f, cy + s * 0.17f, s * 0.05f, 0.085f, 0.09f, 0.105f, 1);
+        return;
+    }
+    if (p == 6) {                                          /* Back / View: two windows */
+        pc_box(m, cx - s * 0.24f, cy - s * 0.21f, cx + s * 0.08f, cy + s * 0.06f, s * 0.04f, L, L, L, 1);
+        pc_box(m, cx - s * 0.12f, cy - s * 0.09f, cx + s * 0.26f, cy + s * 0.23f, s * 0.05f, 0.085f, 0.09f, 0.105f, 1);
+        pc_box(m, cx - s * 0.08f, cy - s * 0.05f, cx + s * 0.22f, cy + s * 0.19f, s * 0.04f, L, L, L, 1);
+        pc_box(m, cx - s * 0.03f, cy, cx + s * 0.17f, cy + s * 0.14f, s * 0.02f, 0.085f, 0.09f, 0.105f, 1);
+        return;
+    }
+    if (p == 11) {                                         /* Guide / PS / Home: a house */
+        pc_line(m, cx - s * 0.22f, cy - s * 0.01f, cx, cy - s * 0.21f, th, L, L, L);
+        pc_line(m, cx, cy - s * 0.21f, cx + s * 0.22f, cy - s * 0.01f, th, L, L, L);
+        pc_box(m, cx - s * 0.14f, cy - s * 0.02f, cx + s * 0.14f, cy + s * 0.2f, s * 0.02f, L, L, L, 1);
+        pc_box(m, cx - s * 0.04f, cy + s * 0.07f, cx + s * 0.04f, cy + s * 0.2f, 0, 0.085f, 0.09f, 0.105f, 1);
+        return;
+    }
+    pc_text(m, word, cx, cy, s * (len <= 1 ? 0.46f : 0.3f), th, L, L, L);   /* (no button: a dash) */
+}
+static void pc_medal(float *img, int S, float cx, float cy, float size, int p, int style)   /* the saber lock's button, the lit chevron around it stays */
+{
+    PcImg m = {img, S, S, (float)S / 128.0f};
+    pc_pad(&m, cx - size / 2, cy - size / 2, cx + size / 2, cy + size / 2, p, style);
 }
 static int pc_vk(int a) { return bind[a].k1 ? bind[a].k1 : bind[a].k2; }
 /* the key or button that does action a, in the box */
@@ -14573,7 +14639,8 @@ static void pc_glyphs(PcImg *m, int style, int fight)
         {259, 1, 299, 41}, {302, 1, 332, 41}, {53, 217, 76, 244}, {79, 217, 104, 244}};
     for (int i = 0; i < 10; i++) {
         const float x0 = (float)at[i].x0, y0 = (float)at[i].y0, x1 = (float)at[i].x1, y1 = (float)at[i].y1;
-        for (int y = at[i].y0; y < at[i].y1; y++) memset(m->p + 4 * ((size_t)y * m->w + at[i].x0), 0, sizeof(float) * 4 * (size_t)(at[i].x1 - at[i].x0));
+        const int z = (int)m->s;
+        for (int y = at[i].y0 * z; y < at[i].y1 * z; y++) memset(m->p + 4 * ((size_t)y * m->w + at[i].x0 * z), 0, sizeof(float) * 4 * (size_t)((at[i].x1 - at[i].x0) * z));
         switch (i) {
         case 0: pc_act(m, x0, y0, x1, y1, C_MINUS, style); break;
         case 1: pc_act(m, x0, y0, x1, y1, C_PLUS, style); break;
@@ -14590,8 +14657,8 @@ static void pc_glyphs(PcImg *m, int style, int fight)
 }
 static void pc_screen(PcImg *m, int lock, int style)       /* instead of the wrist strap warnings */
 {
-    const float W = (float)m->w;
-    pc_box(m, 0, 0, W, (float)m->h, 0, 0.02f, 0.05f, 0.11f, 1);
+    const float W = (float)m->w / m->s;
+    pc_box(m, 0, 0, W, (float)m->h / m->s, 0, 0.02f, 0.05f, 0.11f, 1);
     pc_box(m, 24, 24, W - 24, 456, 18, 0.05f, 0.11f, 0.22f, 1);
     pc_text(m, "LIGHTSABER DUELS", W / 2, 62, 30, 2.6f, 1.0f, 0.82f, 0.35f);
     pc_text(m, lock ? "SABER LOCK" : "CONTROLS", W / 2, 102, 18, 1.6f, 0.75f, 0.88f, 1.0f);
@@ -14610,7 +14677,7 @@ static void pc_screen(PcImg *m, int lock, int style)       /* instead of the wri
             const float th = 12.0f;
             pc_text(m, row[i].name, x + 60 + (float)strlen(row[i].name) * 5.4f * th / 12.0f - 1.4f * th / 12.0f, y + 23, th, 1.25f, 0.95f, 0.97f, 1.0f);
         }
-        pc_text(m, style ? "LEFT STICK MOVES" : "W A S D MOVES", W / 2, 424, 14, 1.3f, 0.55f, 0.75f, 1.0f);
+        pc_text(m, style ? "LEFT STICK MOVES - RIGHT STICK STRIKES" : "W A S D MOVES", W / 2, 424, 14, 1.3f, 0.55f, 0.75f, 1.0f);
     } else {
         static const int dir[4] = {C_Q_UP, C_Q_LEFT, C_Q_DOWN, C_Q_RIGHT};
         static const float at[4][2] = {{150, 156}, {92, 214}, {150, 272}, {208, 214}};
@@ -14626,13 +14693,14 @@ static void pc_screen(PcImg *m, int lock, int style)       /* instead of the wri
 }
 static const uint32_t *pc_art(int id, const GxTex *t, int *rw, int *rh)
 {
-    static uint32_t *made[PC_N][4][2], *orig[PC_N];
-    static int ver[PC_N][4][2];
-    if (!bind_ready) return NULL;
-    const int w = pc_list[id].w, h = pc_list[id].h, style = icon_style();
+    static uint32_t *made[PC_N][4][2][2], *orig[PC_N];
+    static int ver[PC_N][4][2][2];
+    if (!bind_ready || icon_set == 3) return NULL;
+    const int big = gpu_want && __atomic_load_n(&gpu_have, __ATOMIC_ACQUIRE) && (id == PC_FONT || id >= PC_REMOTE), z = big ? id >= PC_STRAP1 ? 2 : 4 : 1;
+    const int w = pc_list[id].w, h = pc_list[id].h, W = w * z, H = h * z, style = icon_style();
     const int fight = id == PC_FONT ? pc_fight : 0;
-    *rw = w; *rh = h;
-    if (made[id][style][fight] && ver[id][style][fight] == bind_ver) return made[id][style][fight];
+    *rw = W; *rh = H;
+    if (made[id][style][fight][big] && ver[id][style][fight][big] == bind_ver) return made[id][style][fight][big];
     if (!orig[id]) {                                       /* the game's own picture, unpacked once */
         GxTex plain = *t;
         plain.rep = NULL;
@@ -14645,15 +14713,25 @@ static const uint32_t *pc_art(int id, const GxTex *t, int *rw, int *rh)
                 orig[id][(size_t)y * w + x] = (uint32_t)c[3] << 24 | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | (uint32_t)c[2];
             }
     }
-    PcImg m = {malloc((size_t)w * h * 4 * sizeof(float)), w, h};
-    uint32_t *out = m.p ? malloc((size_t)w * h * 4) : NULL;    /* (old ones stay: a drawing thread may still read them) */
+    PcImg m = {malloc((size_t)W * H * 4 * sizeof(float)), W, H, (float)z};
+    uint32_t *out = m.p ? malloc((size_t)W * H * 4) : NULL;    /* (old ones stay: a drawing thread may still read them) */
     if (!out) { free(m.p); return NULL; }
-    for (size_t i = 0; i < (size_t)w * h; i++) {
-        const uint32_t p = orig[id][i];
-        const float a = (p >> 24) / 255.0f;
-        m.p[4 * i] = a * ((p >> 16) & 255) / 255.0f; m.p[4 * i + 1] = a * ((p >> 8) & 255) / 255.0f;
-        m.p[4 * i + 2] = a * (p & 255) / 255.0f; m.p[4 * i + 3] = a;
-    }
+    for (int y = 0; y < H; y++)                            /* the game's picture, softly enlarged */
+        for (int x = 0; x < W; x++) {
+            const float u = (x + 0.5f) / z - 0.5f, v = (y + 0.5f) / z - 0.5f;
+            const int iu = (int)floorf(u), iv = (int)floorf(v);
+            float *c = m.p + 4 * ((size_t)y * W + x);
+            c[0] = c[1] = c[2] = c[3] = 0;
+            for (int k = 0; k < 4; k++) {
+                int px = iu + (k & 1), py = iv + (k >> 1);
+                const float wt = ((k & 1) ? u - iu : 1 - (u - iu)) * ((k >> 1) ? v - iv : 1 - (v - iv));
+                if (wt <= 0) continue;
+                px = px < 0 ? 0 : px >= w ? w - 1 : px; py = py < 0 ? 0 : py >= h ? h - 1 : py;
+                const uint32_t p = orig[id][(size_t)py * w + px];
+                const float a = wt * (p >> 24) / 255.0f;
+                c[0] += a * ((p >> 16) & 255) / 255.0f; c[1] += a * ((p >> 8) & 255) / 255.0f; c[2] += a * (p & 255) / 255.0f; c[3] += a;
+            }
+        }
     if (id == PC_FONT) pc_glyphs(&m, style, fight);
     else if (id == PC_HAND) {                              /* the pointer without its player number */
         for (int y = 35; y < 55; y++)
@@ -14667,17 +14745,17 @@ static const uint32_t *pc_art(int id, const GxTex *t, int *rw, int *rh)
         pc_box(&m, 37, 56, 47, 65, 1, 0.55f, 0.58f, 0.63f, 1);
         pc_box(&m, 28, 64, 56, 69, 2.5f, 0.38f, 0.41f, 0.46f, 1);
     } else if (id == PC_REMOTE) {                          /* the remote to shake: your shake key */
-        memset(m.p, 0, (size_t)w * h * 4 * sizeof(float));
+        memset(m.p, 0, (size_t)W * H * 4 * sizeof(float));
         pc_act(&m, 30, 50, 76, 96, C_Q_SHAKE, style);
     } else pc_screen(&m, id == PC_STRAP2, style);
-    for (size_t i = 0; i < (size_t)w * h; i++) {
+    for (size_t i = 0; i < (size_t)W * H; i++) {
         const float *c = m.p + 4 * i;
         const float al = qi_01(c[3]), k = al > 0.001f ? 1.0f / c[3] : 0.0f;
         out[i] = (uint32_t)(al * 255.0f + 0.5f) << 24 | (uint32_t)(qi_01(c[0] * k) * 255.0f + 0.5f) << 16 |
                  (uint32_t)(qi_01(c[1] * k) * 255.0f + 0.5f) << 8 | (uint32_t)(qi_01(c[2] * k) * 255.0f + 0.5f);
     }
     free(m.p);
-    made[id][style][fight] = out; ver[id][style][fight] = bind_ver; pc_made++;
+    made[id][style][fight][big] = out; ver[id][style][fight][big] = bind_ver; pc_made++;
     return out;
 }
 static int in_front(void)
@@ -14761,13 +14839,14 @@ static void input_help(void)
            "    left stick = move, right stick = strike that way; in menus both sticks and the D-pad move the pointer\n"
            "    In a fight     Xbox    PlayStation  Switch       In menus\n"
            "    strike         X       Square       Y            1\n"
-           "    block          LT      L2           ZL           back\n"
-           "    dodge          A, LB   Cross, L1    A, L         OK (not LB / L1 / L)\n"
+           "    block          LB      L1           L            back\n"
+           "    dodge          B, A    Circle,Cross B, A         back, OK\n"
            "    Force strike   Y       Triangle     X            2\n"
-           "    Force push     B       Circle       B            back\n"
-           "    grab + throw   RT      R2           ZR\n"
+           "    Force push     RT      R2           ZR\n"
+           "    grab + throw   LT      L2           ZL\n"
            "    the Force      RB      R1           R            (hold it: every strike uses the Force)\n"
            "    thrust         right stick click\n"
+           "    pause          Start   Options      +            (on the title screen: start)\n"
            "    + and -        Start, Back / Options, Create / +, -;  both together = the Wii's Home button\n"
            "  Player 1 is whoever presses first; keyboard and controller can change over at any time.\n"
            "  Player 2: press Back + Start together on a second controller (or left click + Space if the keyboard is free)\n"
@@ -15008,6 +15087,9 @@ static uint16_t input_read(void)
             }
             if (pad_act(C_HOME, st) || (x & 0x0030) == 0x0030) b |= WB_HOME;  /* PS / Home, or Start + Back together */
             else { if (pad_act(C_PLUS, st)) b |= WB_PLUS;  if (pad_act(C_MINUS, st)) b |= WB_MINUS; }
+            static int past_title;                                            /* the title comes before the first menu you point in */
+            if (wm_ir_on || fight) past_title = 1;
+            if (!past_title && pad_act(C_PLUS, st)) b |= WB_A | WB_B;         /* "press A and B" there: Options / Start does it */
             if (pad_act(C_OK, st)) b |= WB_A;                                 /* (with a direction: dodge) */
             if (pad_act(C_BACK, st)) {
                 if (!fight) b |= WB_B;
@@ -15024,10 +15106,10 @@ static uint16_t input_read(void)
             int16_t lx = (int16_t)(st[8] | st[9] << 8), ly = (int16_t)(st[10] | st[11] << 8);
             if (lx > 7849 || lx < -7849) sx += lx / 341;                      /* left stick -> Nunchuk stick */
             if (ly > 7849 || ly < -7849) sy += ly / 341;
-            if (fight && !lock_on() && pad_act(C_DODGE, st)) b |= WB_A;       /* L1 / LB = dodge, in a fight only */
-            if (pad_act(C_BLOCK, st)) b |= WB_B;                              /* L2 / LT = block */
+            if (fight && !lock_on() && pad_act(C_DODGE, st)) b |= WB_A;       /* Circle / B = dodge, in a fight only */
+            if (pad_act(C_BLOCK, st)) b |= WB_B;                              /* L1 / LB = block */
             if (pad_act(C_FORCE, st)) cz |= 1;                                /* R1 / RB = the Force (Nunchuk Z): every strike meanwhile uses it */
-            if (pad_act(C_GRAB, st)) cz |= 2;                                 /* R2 / RT = Nunchuk C */
+            if (pad_act(C_GRAB, st)) cz |= 2;                                 /* L2 / LT = Nunchuk C */
             int rx = (int16_t)(st[12] | st[13] << 8), ry = (int16_t)(st[14] | st[15] << 8), hit = 0;
             static int flick_was, pad_was;
             static uint64_t pad_t;
@@ -15179,9 +15261,9 @@ static uint16_t input_read(void)
         uint64_t tn = tb_now();
         int pad = pad_slot >= 0, any = b != 0 || sx || sy || cz || (front && (key(0x25) || key(0x26) || key(0x27) || key(0x28))), which;
         which = !front && !pad && gx_hwnd ? HINT_CLICK : wm_ir_on ? (pad ? HINT_PAD_POINT : HINT_POINT) : fight ? (pad ? HINT_PAD_FIGHT : HINT_FIGHT) : pad ? HINT_PAD_MENU : HINT_MENU;
-        if (which >= HINT_PAD_POINT && pad_slot == 4) which += hid.kind == HP_SWITCH ? 6 : 3;   /* its own button names */
+        if (which >= HINT_PAD_POINT) which += 3 * (pad_kind() - 1);   /* its own button names */
         const int lk = lock_on();
-        if (lk) which = (icon_style() ? HINT_QP_DIR : HINT_Q_DIR) + (lk == 2 ? 1 : lk == 4 ? 2 : 0);
+        if (lk) which = HINT_Q_DIR + 3 * (icon_style()) + (lk == 2 ? 1 : lk == 4 ? 2 : 0);
         if (host_us() < ins_key_until) which = ins_can ? HINT_F6_OFF + ins_mode : HINT_F6_NO;
         if (host_us() < p2_say_until) which = ply_dev[1] >= 0 ? HINT_P2_IN : HINT_P2_OUT;
         if (which != was) { was = which; since = tn; }

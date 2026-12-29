@@ -3,6 +3,21 @@
 Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0). Each release raises the last number
 (0.1.1, 0.1.2 ...); the middle one goes up only for a big step (0.2.0).
 
+## Unreleased
+
+**Controls**
+- The controller has a new layout, like modern PlayStation action games:
+  X / Square strikes, Y / Triangle is Force strike, B / Circle dodges (A / Cross still does too), LB / L1 blocks,
+  RB / R1 holds the Force, LT / L2 grabs and throws, RT / R2 is Force push, and a click on the right stick (R3) thrusts.
+- Start / Options pauses, and it is "press start" on the title screen now.
+- If you changed a key or button yourself, your own layout stays. "Reset all to defaults" on the launcher's Controls page
+  gives you the new one. The keyboard and mouse are as they were.
+
+**Button symbols**
+- You can choose which button symbols the game shows: Xbox, PlayStation or the original Wii ones. It is in the launcher under
+  Settings, General, Button symbols. Automatic, the default, follows the controller you use.
+- With PlayStation chosen, the launcher's Controls page says Cross, Circle, L1, R1 and so on.
+
 ## 0.1.6
 
 Most of this is Wastelander121's work for the TFU2 port, brought over to this one. Thank you!
