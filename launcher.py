@@ -166,7 +166,7 @@ STATE, LEARNED, MODULES = os.path.join(BUILD, "state.json"), J("native_learned.t
 
 
 GLSLANG_SOURCE = "glslang-16.0.0-source.tar.xz"
-UPDATE_FILES = ("dol2c.py", "VERSION.txt", GLSLANG_SOURCE, "GLSLANG_LICENSE.txt", "VULKAN_LICENSE.txt")   # (they belong in the update folder)
+UPDATE_FILES = ("dol2c.py", "magnaguard.py", "VERSION.txt", GLSLANG_SOURCE, "GLSLANG_LICENSE.txt", "VULKAN_LICENSE.txt")   # (they belong in the update folder)
 
 
 def unpack_bundled():
@@ -293,18 +293,24 @@ def bar(done, total, what, t0):
 
 
 def magnaguard():
-    """The MagnaGuard's files (he has his own place in the character select screen), made from your own disc. Only when they are missing or their maker is newer."""
+    """The MagnaGuard's files (he has his own place in the character select screen), made from your own disc. Only when they are missing or something they are made of changed."""
     maker, out = os.path.join(os.path.dirname(TRANSLATOR), "magnaguard.py"), J("native_magnaguard.bin")
     if not os.path.isfile(maker) or not os.path.isfile(os.path.join(DISC, "files", "data_wi.rkv")):
         return
-    if os.path.isfile(out) and os.path.getmtime(out) > os.path.getmtime(maker):
-        return
-    say("Making the MagnaGuard's fighter packs...")
+    key, now = out[:-4] + ".key", ""
     try:
         spec = importlib.util.spec_from_file_location("magnaguard", maker)
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
+        now = m.made_of(os.path.join(DISC, "files"))
+        if os.path.isfile(out) and os.path.isfile(key) and open(key).read() == now:
+            return
+        say("Making the MagnaGuard's fighter packs...")
+        if os.path.isfile(key):
+            os.remove(key)
         m.make(os.path.join(DISC, "files"), out, say)
+        with open(key, "w") as f:
+            f.write(now)
     except Exception as e:                   # (the game works without them)
         say(f"    That didn't work ({e}). The game runs without the MagnaGuard.")
 

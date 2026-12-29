@@ -20,6 +20,7 @@ import zipfile
 import zlib
 
 ANA, MAG, WEAPON, STAFFW = "ANA_Anakin", "MAG_MagnaGuard", "W001_AnakinSaber", "W022_MagnaGuardStaff"
+HIS = "MGP_MagnaGuard"                                    # the fighter's files. MAG_... are the game's own: droids standing in an arena and in film scenes use them
 ONE = 16383.0
 
 
@@ -493,17 +494,17 @@ class Grow(Bni):
 
 def new_model(g):
     """Him and his staff in the game's list of models: like Anakin, but with files of his own; two purple blades."""
-    me = g.changed(g.section(ANA), **{"alias": ["a001_PCJedi"], "modelName": [MAG], "animScriptName": [MAG], "RightHandWeapon": [STAFFW],
-                                      "jediIniName": [MAG], "characterAIIniName": [MAG], "*KDCloth": None,
+    me = g.changed(g.section(ANA), **{"alias": ["a001_PCJedi"], "modelName": [HIS], "animScriptName": [HIS], "RightHandWeapon": [STAFFW],
+                                      "jediIniName": [HIS], "characterAIIniName": [HIS], "*KDCloth": None,
                                       "FlinchSound": ["MagGrdFlinch"], "GruntSound": ["MagGrdGrunt"], "HeavyGruntSound": ["MagGrdHeavyGrunt"]})
-    g.add_section(MAG, me)
+    g.add_section(HIS, me)
     for c in range(2, 6):                                 # the game asks for five costumes of everybody
-        g.add_section(MAG + str(c), g.changed([], alias=[MAG]))
+        g.add_section(HIS + str(c), g.changed([], alias=[HIS]))
     g.add_section(STAFFW, g.changed(g.section(WEAPON), model=[STAFFW], lightSaberGlowColor=["0.6", "0.25", "1.0", "1.0"], numBlades=["2"],
                                     HumSound=["MagGrdHum"], OnSound=["MagGrdSaberOn"], OffSound=["MagGrdSaberOff"]))
 
 
-CODE, PLACE = "mag", ("409.0", "140.0", "0.0")            # beside the droids and Dooku
+CODE, PLACE = "mgp", ("409.0", "140.0", "0.0")            # beside the droids and Dooku
 
 
 def new_select(g):
@@ -516,10 +517,10 @@ def new_select(g):
             continue
         pic = g.run(g.child(i))
         if g.all(next(k for k in pic if g.key(k) == "texture"))[0].lower() == "ui_player_geg_ca":
-            kids.append(g.setting("UIImage", [], g.put(g.changed(pic, texture=["ui_player_mag_CA"]))))
+            kids.append(g.setting("UIImage", [], g.put(g.changed(pic, texture=["ui_player_MGP_CA"]))))
         else:
             kids.append(g.nodes[i])
-    mine = [n for i, n in zip(geg, g.changed(geg, id=["MAG_Button"], position=PLACE, characterCode=[CODE],
+    mine = [n for i, n in zip(geg, g.changed(geg, id=["MGP_Button"], position=PLACE, characterCode=[CODE],
             unlockableScript=["if (getgamemode multiplayer) (isanyunlocked Char_ANA Char_ANA2 Char_ANA3 Char_ANA4 Char_ANA5) (isunlocked Char_MAG)"]))
             if g.key(i) != "UIImage"]
     button = g.setting("PlayerSelectButton", [], g.put(mine + kids))
@@ -744,7 +745,7 @@ def md_sounds(say):
             info = next(z.by[path + nm + e] for e in (".wav", ".mp3") if path + nm + e in z.by)
             raw = subprocess.run([tool, "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", str(RATE), "pipe:1"], input=z.read(info), capture_output=True,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-        except (OSError, StopIteration, zipfile.BadZipFile) as e:
+        except Exception as e:                            # a sound less, whatever is wrong with that file
             say("without %s: %r" % (nm, e))
             continue
         a = array.array("h", raw[:len(raw) & ~1])
@@ -943,6 +944,18 @@ SHOW = {"SelectionIdle01": IDLE_ON, "AttackIdle01": IDLE_ON, "AttackIdle_to_Sele
         "SelectionIdle02": ("Victory_Pose", 2430, 2525), "Skin_Selection": ("Victory_Pose", 2430, 2525), "Intro_SaberOn_03": ("Victory_Pose", 2430, 2525)}
 
 
+def made_of(files):
+    """What the finished file depends on, as one line: another disc, another version of this, or Movie Duels put on the PC later make it anew."""
+    seen, where = [open(os.path.abspath(__file__), "rb").read()], md_folder()
+    with open(os.path.join(files, "data_wi.rkv"), "rb") as f:
+        head = f.read(32)
+        f.seek(struct.unpack_from("<I", head, 20)[0])
+        seen += [head, f.read(1 << 20)]
+    seen.append(repr([shutil.which("ffmpeg") is not None and where, [os.path.getsize(os.path.join(where, x)) for x in (VOICE[0], POLE[0])
+                      if os.path.isfile(os.path.join(where, x))] if where else 0, os.path.isfile(os.path.join(files, PIKE[0]))]).encode())
+    return "%08x" % zlib.crc32(b"".join(seen))
+
+
 def make(files, out, say=print):
     r = Rkv(os.path.join(files, "data_wi.rkv"))
     ana, mag = Anim(r.get(ANA + ".anm"), r.get(ANA + ".ang")), Anim(r.get(MAG + ".anm"), r.get(MAG + ".ang"))
@@ -951,13 +964,13 @@ def make(files, out, say=print):
     bones, frames, off = merge(ana, mag, spans)
     nm = u32(mag.raw, 0x14)
     anm, ang = write_anim(bones, frames, mag.raw[nm:], len(ana.raw))
-    bbi = his_words(write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off), MAG))
+    bbi = his_words(write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off), HIS))
     p = mag.by["z_A000_R_Prop1"]["head"]
     mdl, mdg = body(r.get(MAG + ".mdl"), p[:3]), r.get(MAG + ".mdg")
     say("moves %d + %d bytes (Anakin %d + %d), %d frames; list %d" % (len(anm), len(ang), len(r.get(ANA + ".anm")), len(r.get(ANA + ".ang")), frames, len(bbi)))
     wm, wg = weapon(r.get(WEAPON + ".mdl"), r.get(WEAPON + ".mdg"), staff_line(mdl, mdg, p[:3]))
     show = Bbi(r.get(ANA + "_UI.bbi"))
-    show = write_bbi(show, {k: dict(a=a, z=z, acts=[("rSaberOn", 0xFFFE, 0xFFFFFFFE)], sounds=[]) for k, (_, a, z) in SHOW.items()}, MAG + "_UI")
+    show = write_bbi(show, {k: dict(a=a, z=z, acts=[("rSaberOn", 0xFFFE, 0xFFFFFFFE)], sounds=[]) for k, (_, a, z) in SHOW.items()}, HIS + "_UI")
 
     tab, lists = u32(mdl, 0x68), struct.unpack_from(">H", mdl, 0x0C)[0]
     parts = [o for o in (u32(mdl, tab + 4 * i) for i in range(STAFF + 1, 2 * lists)) if o]      # his body: all but the staff
@@ -966,32 +979,32 @@ def make(files, out, say=print):
     small = tex_ca(framed(face, 256, 120, 112, True, 59.0, 4.0, (120, 132, 160)), 120, 112)
     face = bust(mdg, parts, look, 256, 7.4, (0, 184), math.pi - 0.3)
     big = tex_full(framed(face, 256, 128, 128, False, 62.0, 1.5, (96, 60, 150)), 128, 128, 4)
-    old, new = b"ui_ana_anakin\0", b"UI_%s\0" % MAG.encode()
+    old, new = b"ui_ana_anakin\0", b"UI_%s\0" % HIS.encode()
     sign = r.get("UI_ANA_Anakin.min")                      # how the game draws it: with the other picture's name in it
     sign = sign[4:].replace(old + bytes(len(new) - len(old)), new)
     sign = struct.pack("<I", zlib.crc32(sign)) + sign
 
     skin = [(n, r.get(n)) for n in ("A_MagnaGuard_C.tex", "a_MagnaGuard_G.min", "A_MagnaGuardStaff_C.tex")]
     rod = [(STAFFW + ".mdl", wm), (STAFFW + ".mdg", wg)]
-    own = [(MAG + ".mdl", mdl), (MAG + ".mdg", mdg), (MAG + ".anm", anm), (MAG + ".ang", ang), (MAG + ".bbi", bbi),
-           (MAG + ".ini.bni", r.get(ANA + ".ini.bni")), (MAG + ".cai.bni", r.get(ANA + ".cai.bni")),
-           ("UI_%s.min" % MAG, sign), ("UI_%s.tex" % MAG, big)] + rod
+    own = [(HIS + ".mdl", mdl), (HIS + ".mdg", mdg), (HIS + ".anm", anm), (HIS + ".ang", ang), (HIS + ".bbi", bbi),
+           (HIS + ".ini.bni", r.get(ANA + ".ini.bni")), (HIS + ".cai.bni", r.get(ANA + ".cai.bni")),
+           ("UI_%s.min" % HIS, sign), ("UI_%s.tex" % HIS, big)] + rod
     fight = new_pack(r.get(ANA + ".BPK"), own + skin + [(n, r.get(n)) for n in ("ANA_FootPrint.min", "ANA_Footprint.tex")])
     flag = lambda n: ("+" if n.endswith(".min") else "#" if n.endswith((".tex", ".bni", "W022_MagnaGuardStaff.mdg")) else "") + n + "\r\n"
     lines = lambda q: "".join(flag(n) for n, _ in q).encode()
     new = {n: d for n, d in own}
-    new.update({MAG + ".BPK": fight, MAG + "2.BPK": fight, MAG + ".pkg": lines(own + skin), MAG + "2.pkg": lines(own + skin), "ui_player_MAG_CA.tex": small})
+    new.update({HIS + ".BPK": fight, HIS + "2.BPK": fight, HIS + ".pkg": lines(own + skin), HIS + "2.pkg": lines(own + skin), "ui_player_MGP_CA.tex": small})
     for k, end in ((1, "_UI"), (2, "_UI2")):
-        me = [(MAG + end + ".mdl", mdl), (MAG + end + ".mdg", mdg), (MAG + end + ".anm", mag.raw), (MAG + end + ".ang", r.get(MAG + ".ang")), (MAG + "_UI.bbi", show)]
+        me = [(HIS + end + ".mdl", mdl), (HIS + end + ".mdg", mdg), (HIS + end + ".anm", mag.raw), (HIS + end + ".ang", r.get(MAG + ".ang")), (HIS + "_UI.bbi", show)]
         new.update(me)
-        new["playerselect_MAG_%d.BPK" % k] = new_pack(r.get("playerselect_ANA_%d.BPK" % k), me + skin + rod)
-        new["playerselect_MAG_%d.pkg" % k] = "".join("+%s\r\n" % n for n, _ in me + skin + rod).encode()
+        new["playerselect_MGP_%d.BPK" % k] = new_pack(r.get("playerselect_ANA_%d.BPK" % k), me + skin + rod)
+        new["playerselect_MGP_%d.pkg" % k] = "".join("+%s\r\n" % n for n, _ in me + skin + rod).encode()
     new["global.model.bni"] = grown(r.get("global.model.bni"), new_model)
     new["playerselect.ui.bni"] = grown(r.get("playerselect.ui.bni"), new_select)
     md = md_sounds(say)
     own_staff = pikes(files, say)
     bank = new_bank(r, md, own_staff)
-    new.update({"sfx_%s.gsb" % MAG: bank, "sfx_%s2.gsb" % MAG: bank, "global.sound.bni": grown(r.get("global.sound.bni"), new_sounds(md, own_staff))})
+    new.update({"sfx_%s.gsb" % HIS: bank, "sfx_%s2.gsb" % HIS: bank, "global.sound.bni": grown(r.get("global.sound.bni"), new_sounds(md, own_staff))})
     say("%d staff sounds from the game, %d sounds from Movie Duels, bank %d bytes (Anakin's %d)" % (len(own_staff), len(md), len(bank), len(r.get("sfx_%s.gsb" % ANA))))
     same = {}
     writes, used, room = new_table(r, new, same)
