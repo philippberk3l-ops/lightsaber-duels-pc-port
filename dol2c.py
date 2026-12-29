@@ -11487,21 +11487,25 @@ static void mag_sound(CPUContext *ctx, void (*game)(CPUContext *))
 }
 /* (fighter's voice, kind of sentence, -, one sentence): what the fighters say to each other. The files are made for pairs of the ten, and his
    number is Anakin's: he would talk with Anakin's voice, and the others would call him Anakin. He has droid talk of his own (Movie Duels), and
-   whoever fights him says nothing. Win and intro always, the rest not more often than every six seconds. */
+   whoever fights him says nothing. Win and intro always, the rest not more often than every six seconds; the
+   game asks for the win twice, 2.4 s apart: once is enough. */
 static void (*mag_play)(CPUContext *);
 static void mag_talk(CPUContext *ctx, void (*game)(CPUContext *))
 {
     static const char *const kinds[] = {"int", "los", "win", "sll", "slw", "flo", "fwi", "amb"}, *const says[] = {"Intro", NULL, "Win", "Talk", "Talk", NULL, "Win", "Talk"};
-    static uint64_t last;
+    static uint64_t last, won;
+    const uint64_t now = tb_now(), second = 60750000u;
     const uint32_t p = MEM_READ32(ctx->r[3] + 20) - 1, kind = ctx->r[4] & 7, lr = ctx->lr;
     const int me = mag_named(p);
     if (!me && !(p < 2 && mag_named(p ^ 1))) { game(ctx); return; }
     char say[32] = "";
     uint32_t e = 0;
-    if (me && says[kind] && mag_play && (kind == 0 || kind == 2 || kind == 6 || tb_now() - last > 6u * 60750000u)) { snprintf(say, sizeof say, "MagGrd%s", says[kind]); e = mag_event(say); }
+    const int win = kind == 2 || kind == 6;
+    if (me && says[kind] && mag_play && (kind == 0 || (win ? now - won > 6 * second : now - last > 6 * second))) { snprintf(say, sizeof say, "MagGrd%s", says[kind]); e = mag_event(say); }
     if (mag_tell > 0) out("Talk: player %u, %s: %s\n", p + 1, kinds[kind], e ? say : "nothing");
     if (!e) return;
-    last = tb_now();
+    last = now;
+    if (win) won = now;
     ctx->r[3] = e; ctx->r[4] = ctx->r[5] = ctx->r[6] = 0; ctx->f[1] = ctx->ps1[1] = 1.0;
     mag_sound(ctx, mag_play);
     ctx->lr = lr;
