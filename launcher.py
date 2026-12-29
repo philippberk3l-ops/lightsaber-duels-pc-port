@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 import zipfile, lzma
-import argparse, bisect, collections, marshal, re, struct, types, base64, zlib   # (for the translator, which is loaded from its file)
+import argparse, array, bisect, collections, marshal, math, re, struct, types, base64, zlib   # (for the translator and magnaguard.py, which are loaded from their files)
 
 try:
     import make_glslang                      # (TFU2: the compiler for the Vulkan shaders)
@@ -166,7 +166,7 @@ STATE, LEARNED, MODULES = os.path.join(BUILD, "state.json"), J("native_learned.t
 
 
 GLSLANG_SOURCE = "glslang-16.0.0-source.tar.xz"
-UPDATE_FILES = ("dol2c.py", "VERSION.txt", GLSLANG_SOURCE, "GLSLANG_LICENSE.txt", "VULKAN_LICENSE.txt")   # (they belong in the update folder)
+UPDATE_FILES = ("dol2c.py", "magnaguard.py", "VERSION.txt", GLSLANG_SOURCE, "GLSLANG_LICENSE.txt", "VULKAN_LICENSE.txt")   # (they belong in the update folder)
 
 
 def unpack_bundled():
@@ -292,10 +292,28 @@ def bar(done, total, what, t0):
     sys.stdout.flush()
 
 
+def magnaguard():
+    """The MagnaGuard's files (he has his own place in the character select screen), made from your own disc. Only when they are missing or their maker is newer."""
+    maker, out = os.path.join(os.path.dirname(TRANSLATOR), "magnaguard.py"), J("native_magnaguard.bin")
+    if not os.path.isfile(maker) or not os.path.isfile(os.path.join(DISC, "files", "data_wi.rkv")):
+        return
+    if os.path.isfile(out) and os.path.getmtime(out) > os.path.getmtime(maker):
+        return
+    say("Making the MagnaGuard's fighter packs...")
+    try:
+        spec = importlib.util.spec_from_file_location("magnaguard", maker)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        m.make(os.path.join(DISC, "files"), out, say)
+    except Exception as e:                   # (the game works without them)
+        say(f"    That didn't work ({e}). The game runs without the MagnaGuard.")
+
+
 def build(clean=False):
     """Translate (if anything changed), compile what changed, link. True: the game exe is up to date."""
     t0 = time.time()
     st = {} if clean else load_state()
+    magnaguard()
     dol, learned, mods, know = what_it_knows()
     exe = J(EXE)
     os.makedirs(BUILD, exist_ok=True)

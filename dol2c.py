@@ -1036,6 +1036,23 @@ def emit_with_locals(tr, start, end, words, labels, extra, stats):
 GAME_HOOKS = {0x80203BEC: None, 0x8029D4CC: 1, 0x8029FD3C: 2, 0x802A10E8: 3, 0x802F8904: 4}
 
 
+# ... and those of the character select screen: rt_roster gets them first, so that the MagnaGuard has a place of his own there.
+ROSTER_HOOKS = (0x802719B0, 0x800D6230, 0x800D6250, 0x802F7C28, 0x802F7E5C, 0x802F824C, 0x802F843C, 0x802F95F0, 0x802FC854, 0x802FDE3C, 0x80300D60, 0x8042A3D0,
+                0x8027E04C, 0x8041CE3C, 0x800D6240, 0x80107290, 0x802EBF6C)
+
+
+def hook_roster(text, start, log=print):
+    call = "{ rt_roster(ctx, 0x%08Xu, game_%08X); }\n" % (start, start)
+    head = "void fn_%08X(CPUContext *ctx)\n{" % start
+    one = "void fn_%08X(CPUContext *ctx) { body_%08X(ctx, 0x%08Xu); }" % (start, start, start)
+    if one in text:
+        return text.replace(one, "static " + one.replace("fn_", "game_", 1), 1) + "void fn_%08X(CPUContext *ctx) " % start + call
+    if head not in text:
+        log("Note: couldn't watch function %08X (character select)" % start)
+        return text
+    return text.replace(head, "static void game_%08X(CPUContext *ctx)\n{" % start, 1) + "void fn_%08X(CPUContext *ctx) " % start + call
+
+
 def hook_game(text, start, log=print):
     head = "void fn_%08X(CPUContext *ctx)\n{" % start
     kind = GAME_HOOKS[start]
@@ -1229,7 +1246,7 @@ def write_output(dol, outdir, per_file=400, log=print, extra=(), progress=None, 
              "recomp_vk.c": VK_C.replace("@@GPU_API@@", GPU_API).replace("@@VK_CODE@@", vk_code_c())}
 
     funcs_h = ['#pragma once\n#include "runtime.h"\n\n'
-               'void rt_gestures(CPUContext *ctx, uint32_t dev);\nvoid rt_lock_update(int kind);\n']
+               'void rt_gestures(CPUContext *ctx, uint32_t dev);\nvoid rt_lock_update(int kind);\nvoid rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *));\n']
     funcs_h += [f"void fn_{start:08X}(CPUContext *ctx);\n" for start in entries]
     table = [(start, f"fn_{start:08X}", -1) for start in entries]
     chk = []
@@ -1283,6 +1300,8 @@ def write_output(dol, outdir, per_file=400, log=print, extra=(), progress=None, 
             text = emit_function(tr, start, end, sec, stats, ex)
             if m is None and start in GAME_HOOKS and ours:
                 text = hook_game(text, start, log)
+            if m is None and start in ROSTER_HOOKS and ours:
+                text = hook_roster(text, start, log)
             parts.append(text)
             parts.append("\n")
         tr.suffix, tr.region, tr.region_starts = "", None, set()
@@ -6543,7 +6562,7 @@ enum { HINT_NONE, HINT_CLICK, HINT_POINT, HINT_MENU, HINT_FIGHT, HINT_PAD_POINT,
        HINT_PS_POINT, HINT_PS_MENU, HINT_PS_FIGHT, HINT_SW_POINT, HINT_SW_MENU, HINT_SW_FIGHT,
        HINT_Q_DIR, HINT_Q_SHAKE, HINT_Q_PRS, HINT_QP_DIR, HINT_QP_SHAKE, HINT_QP_PRS,   /* (QP: Xbox names; then PlayStation's and Switch's) */
        HINT_QS_DIR, HINT_QS_SHAKE, HINT_QS_PRS, HINT_QN_DIR, HINT_QN_SHAKE, HINT_QN_PRS,
-       HINT_F6_OFF, HINT_F6_BODY, HINT_F6_ALL, HINT_F6_NO, HINT_P2_IN, HINT_P2_OUT, HINT_N };
+       HINT_P2_IN, HINT_P2_OUT, HINT_N };
 static int hint_mode;                                     /* help bar: 0 by itself, 1 always, 2 never (F1) */
 static void stats_key(void);                               /* F3 (below, with the picture code) */
 static int hint_off = -1;                                 /* the launcher's "Help bar in the game: Hide": never at all, F1 included (-1: not read yet) */
@@ -11121,7 +11140,7 @@ static int ins_arcs;
 #define INS_LOG 20000
 static struct { int16_t arc; uint8_t start; int32_t f; uint32_t sec; } ins_log[INS_LOG];   /* arc -1: a 3D scene began (f 1) or ended */
 static int ins_logs;
-static struct { int disc, n; uint32_t at, len; int mode, pack; uint8_t *more; uint8_t b[12]; char what[140]; } ins_swap[256];   /* mode 0: always, else only with F6 (1, 2, 3 = both) */
+static struct { int disc, n; uint32_t at, len; uint8_t *more; uint8_t b[12]; char what[140]; } ins_swap[256];
 static int ins_swaps, ins_listed;                         /* ins_listed: how many come from native_swap.txt */
 static char ins_swap_bad[1200];
 static int ins_cmp(const void *a, const void *b)
@@ -11295,7 +11314,7 @@ static void ins_swap_load(void)
             if (!_stricmp(give, "none")) {                /* its name gets another last letter */
                 for (InsFile *w = NULL; (w = ins_find(&ins_arc[a], want, w)) && ins_swaps < 64; did++) {
                     int s = ins_swaps++;
-                    ins_swap[s].mode = 0; ins_swap[s].more = NULL;
+                    ins_swap[s].more = NULL;
                     ins_swap[s].disc = ins_arc[a].disc; ins_swap[s].n = 0; ins_swap[s].len = 1; ins_swap[s].b[0] = '~';
                     ins_swap[s].at = ins_arc[a].text + w->name + (uint32_t)strlen(want) - 1;
                     snprintf(ins_swap[s].what, sizeof ins_swap[s].what, "%s (%u bytes) is hidden", want, w->size);
@@ -11309,7 +11328,7 @@ static void ins_swap_load(void)
                 int s = ins_swaps;
                 if (!d) break;
                 if (!_fseeki64(d, (long long)g->at + 8, SEEK_SET) && fread(ins_swap[s].b, 1, 12, d) == 12) {   /* size, place, checksum */
-                    ins_swap[s].disc = ins_arc[a].disc; ins_swap[s].at = w->at + 8; ins_swap[s].n = 0; ins_swap[s].len = 12; ins_swap[s].mode = 0; ins_swap[s].more = NULL;
+                    ins_swap[s].disc = ins_arc[a].disc; ins_swap[s].at = w->at + 8; ins_swap[s].n = 0; ins_swap[s].len = 12; ins_swap[s].more = NULL;
                     snprintf(ins_swap[s].what, sizeof ins_swap[s].what, "%s (%u bytes) instead of %s (%u bytes)", give, g->size, want, w->size);
                     ins_swaps++;
                 }
@@ -11320,83 +11339,192 @@ static void ins_swap_load(void)
     }
     fclose(f);
 }
-/* ---- F6: another character in Anakin's place ----
-   The game loads a fighter from one pack. At its start a table says how big each part is and where it lies (size, place, checksum).
-   For a test the parts of the MagnaGuard are laid over Anakin's while the pack is on its way into the game's memory; every one must fit
-   into the old one's place, the rest is filled with zeros. The table stays as it is: with other sizes and checksums in it the game threw
-   the parts away and fetched the real ones as single files (seen on 2026-12-13). Those are covered in the same way, in case it still does.
-   The key counts from the next time the pack is read from its start, never in the middle. Off at every start. */
-static volatile int ins_mode;                             /* what F6 chose: 0 off, 1 the body, 2 body and moves */
-static int ins_can;                                       /* 1: the test is possible with this disc */
-static struct { int disc, can, now; uint32_t at; char name[24]; } ins_cos[16];   /* Anakin's packs, one per costume; can: 1 the body fits, 2 the moves too; now: what it was last read with */
-static int ins_cosn, ins_last;                            /* ins_last: the costume loaded last, the single files follow it (pack -1) */
-static int ins_add(int d, uint32_t at, const uint8_t *b, uint32_t len, int mode)
-{
-    if (ins_swaps >= 256) return -1;
-    int s = ins_swaps;
-    uint8_t *c = malloc(len ? len : 1);
-    if (!c) return -1;
-    memcpy(c, b, len);
-    ins_swap[s].disc = d; ins_swap[s].at = at; ins_swap[s].len = len; ins_swap[s].n = 0; ins_swap[s].mode = mode; ins_swap[s].pack = ins_cosn; ins_swap[s].more = c; ins_swap[s].what[0] = 0;
-    return ins_swaps++;
-}
-static int ins_fit(const InsArc *a, const InsFile *p, const uint8_t *pk, const char *want, const char *give, int mode)   /* 1: give can lie where want lies in pack p */
-{
-    InsFile *w = ins_find(a, want, NULL), *g = ins_find(a, give, NULL);
-    if (!w || !g || !w->size || !g->size || g->size > w->size) return 0;
-    uint8_t *wb = ins_get(a, w, 32u << 20), *gb = ins_get(a, g, 32u << 20);
-    uint8_t *full = calloc(w->size, 1);                   /* his part, then zeros up to the old size */
-    int ok = 0;
-    if (full && gb) memcpy(full, gb, g->size);
-    for (uint32_t k = 0; wb && gb && full && k + 12 <= p->size && k < 65536; k += 4) {
-        uint32_t at = ins_u32(pk + k + 4, 0);
-        if (ins_u32(pk + k, 0) != w->size || at < k + 12 || (uint64_t)at + w->size > p->size || memcmp(pk + at, wb, w->size)) continue;
-        int s = ins_add(a->disc, p->off + at, full, w->size, mode), twice = 0;
-        ok = s >= 0;
-        if (ok) snprintf(ins_swap[s].what, sizeof ins_swap[s].what, "F6 test %s: %s (%u bytes) in the place of %s (%u bytes)", mode == 3 ? "1 and 2" : "2", give, g->size, want, w->size);
-        for (int j = 0; j < ins_swaps; j++) twice |= ins_swap[j].mode && ins_swap[j].pack < 0 && ins_swap[j].disc == a->disc && ins_swap[j].at == w->off;
-        if (ok && !twice && (s = ins_add(a->disc, w->off, full, w->size, mode)) >= 0) {
-            ins_swap[s].pack = -1;
-            snprintf(ins_swap[s].what, sizeof ins_swap[s].what, "F6 test %s: %s over the single file %s (read only when the game doesn't take the pack's)", mode == 3 ? "1 and 2" : "2", give, want);
-        }
-        break;
-    }
-    free(full);
-    free(wb); free(gb);
-    return ok;
-}
+/* ---- the MagnaGuard: a fighter of his own ----
+   magnaguard.py (the launcher runs it) writes native_magnaguard.bin: his files, and a new list of the big archive that names them. Both are
+   laid over what the game reads, always. The files lie where the archive has pictures that no part of the game asks for.
+   mag_can: the file is there and fits this disc. Without it the game is as always. */
+static int mag_can;
 static void ins_fit_load(void)
 {
-    static const struct { const char *end; int mode; } part[] = {{"mdl", 3}, {"mdg", 3}, {"anm", 2}, {"ang", 2}, {"bbi", 2}};
-    ins_can = 0; ins_mode = 0; ins_cosn = 0; ins_last = 0;
-    for (int a = 0; a < ins_arcs; a++)
-        for (int c = 1; c <= 5 && ins_cosn < 16; c++) {
-            char who[24], nm[40], g[40];
-            snprintf(who, sizeof who, c == 1 ? "ANA_Anakin" : "ANA_Anakin%d", c); snprintf(nm, sizeof nm, "%s.BPK", who);
-            InsFile *p = ins_find(&ins_arc[a], nm, NULL);
-            uint8_t *pk = p && p->size ? ins_get(&ins_arc[a], p, 64u << 20) : NULL;
-            if (!pk) continue;
-            int from = ins_swaps, body = ins_swaps, k = 0;
-            for (; k < 5; k++) {
-                snprintf(nm, sizeof nm, "%s.%s", who, part[k].end); snprintf(g, sizeof g, "MAG_MagnaGuard.%s", part[k].end);
-                int ok = ins_fit(&ins_arc[a], p, pk, nm, g, part[k].mode);
-                if (!ok && c > 1) { snprintf(nm, sizeof nm, "ANA_Anakin.%s", part[k].end); ok = ins_fit(&ins_arc[a], p, pk, nm, g, part[k].mode); }   /* some parts are shared with the first costume */
-                if (!ok) break;
-                if (k == 1) body = ins_swaps;
-            }
-            free(pk);
-            if (k < 5) ins_swaps = k >= 2 ? body : from;  /* the whole body or nothing, all moves or none */
-            if (k < 2) continue;
-            ins_cos[ins_cosn].disc = ins_arc[a].disc; ins_cos[ins_cosn].at = p->off; ins_cos[ins_cosn].can = k < 5 ? 1 : 2; ins_cos[ins_cosn].now = 0;
-            snprintf(ins_cos[ins_cosn].name, sizeof ins_cos[ins_cosn].name, "%s", who);
-            ins_cosn++; ins_can = 1;
-        }
+    char path[1400];
+    uint8_t h[16];
+    mag_can = 0;
+    un_path(path, sizeof path, "native_magnaguard.bin");
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    int n = fread(h, 1, 16, f) == 16 && !memcmp(h, "MAG3", 4) ? (int)ins_u32(h + 12, 0) : 0, arc = -1, first = ins_swaps, k = 0;
+    for (int a = 0; a < ins_arcs; a++) if (ins_arc[a].text == ins_u32(h + 4, 0) && (uint32_t)(ins_arc[a].n + ins_arc[a].odd) == ins_u32(h + 8, 0)) arc = a;
+    for (; arc >= 0 && k < n && ins_swaps < 256 && fread(h, 1, 8, f) == 8; k++) {
+        uint32_t at = ins_u32(h, 0), len = ins_u32(h + 4, 0);
+        uint8_t *d = len && len < (64u << 20) ? malloc(len) : NULL;
+        if (!d) break;
+        if (fread(d, 1, len, f) != len) { free(d); break; }
+        int s = ins_swaps++;
+        ins_swap[s].disc = ins_arc[arc].disc; ins_swap[s].at = at; ins_swap[s].len = len; ins_swap[s].n = 0; ins_swap[s].more = d;
+        snprintf(ins_swap[s].what, sizeof ins_swap[s].what, "the MagnaGuard: %u bytes at %u", len, at);
+    }
+    fclose(f);
+    if (n > 0 && k == n) mag_can = 1;
+    else while (ins_swaps > first) free(ins_swap[--ins_swaps].more);   /* all of it or nothing */
 }
-static uint64_t ins_key_until;                            /* host_us: so long the bar says what F6 did */
-static void ins_key(void)
+
+/* The game knows ten fighters, by number. He is no eleventh: wherever only the number counts (strength, texts, sounds) he is Anakin's, 0.
+   But his button has a code of its own, and his name is MAG_MagnaGuard: by that name the game finds his model, his moves and his weapon.
+   rt_roster gets some functions of the character select screen first and puts his name where the number gave Anakin's. */
+#define MAG_BOX 0x80002E00u                               /* a place in the game's memory that it doesn't use: his strings and weapons */
+#define MAG_STATE 0x80585F20u                             /* who fights: name of player p at + 0x40 + 0x28 * p */
+#define MAG_CODES 0x80487FC8u                             /* the game's ten codes */
+static int mag_on[2], mag_code, mag_shown[2], mag_load, mag_box;
+static uint32_t mag_view;
+static void mag_say(uint32_t a, const char *t) { memcpy(mem_ptr(a), t, strlen(t) + 1); }
+static int mag_is(uint32_t a, const char *t) { return a >= 0x80000000u && a < 0x94000000u && !_strnicmp((const char *)mem_ptr(a), t, strlen(t)); }
+static int mag_named(uint32_t p) { return p < 2 && mag_is(MAG_STATE + 0x40 + 0x28 * p, "MAG_"); }
+/* His staff hits with all of it. The game draws its two blades between two points on each end of it, and sweeps the same two lines
+   through the others to see who is hit: only while it does that, they reach from his fist to where the lightning ends. */
+static int mag_struck, mag_tell = -1, mag_old;
+static float mag_far[2];
+static const char *mag_who(uint32_t f) { uint32_t n = f ? MEM_READ32(MEM_READ32(f)) : 0; return n >= 0x80000000u && n < 0x94000000u ? (const char *)mem_ptr(n) : "?"; }
+static float mag_way(uint32_t a, uint32_t b, int up)      /* between two places */
 {
-    if (ins_can) ins_mode = (ins_mode + 1) % 3;
-    ins_key_until = host_us() + 7000000u;
+    float d = 0;
+    for (int i = 0; i < 3; i++) if (up || i != 1) { float q = (float)mem_read_f32(a + 4 * i) - (float)mem_read_f32(b + 4 * i); d += q * q; }
+    return sqrtf(d);
+}
+static void mag_sweep(CPUContext *ctx, void (*game)(CPUContext *))
+{
+    static const float from[2] = {-56.0f / 24.0f, -62.0f / 25.0f}, to[2] = {33.0f / 24.0f, 34.0f / 25.0f};
+    const uint32_t w = ctx->r[3], hits = ctx->r[4], me = ctx->r[20], bl = MEM_READ32(w + 0x2C0), n = MEM_READ32(MEM_READ32(w) + 0x174);
+    uint8_t keep[2 * 0x68];
+    mag_struck = n == 2;
+    if (n == 2) {
+        memcpy(keep, mem_ptr(bl), sizeof keep);
+        if (!mag_old) for (int k = 0; k < 2; k++) for (int t = 0x28; t <= 0x48; t += 0x20) for (int i = 0; i < 3; i++) {
+            const uint32_t q = bl + 0x68 * k + t + 4 * i;
+            const float b = (float)mem_read_f32(q), d = (float)mem_read_f32(q + 0x10) - b;
+            mem_write_f32(q, b + d * from[k]); mem_write_f32(q + 0x10, b + d * to[k]);
+        }
+    }
+    game(ctx);
+    if (mag_tell > 0) {                                   /* tests: how far did it reach? */
+        static uint32_t last; static uint64_t when;
+        for (uint32_t k = 0; k < n && k < 2; k++) { float d = mag_way(bl + 0x68 * k + 0x58, MEM_READ32(me + 8) + 0x30, 0); if (d > mag_far[n == 2]) { mag_far[n == 2] = d; out("Reach: tip of %s %.1f from the middle\n", mag_who(me), d); } }
+        for (uint32_t k = 0; k < ctx->r[3] && k < 8; k++) {
+            const uint32_t e = hits + 0x68 * k, h = MEM_READ32(e + 0x48), v = MEM_READ8(e + 0x50) && h ? MEM_READ32(h + 8) : 0;
+            int fighter = 0;
+            for (uint32_t i = 0; i < 2; i++) fighter |= v && MEM_READ32(0x80582628u + 0x38 + 0x14 * i) == v;
+            if (!fighter || v == me || (last == v && tb_now() - when < 18000000u)) continue;
+            last = v; when = tb_now();
+            out("Hit: %s hits %s, %.1f apart, %.1f from the fist\n", mag_who(me), mag_who(v), mag_way(MEM_READ32(me + 8) + 0x30, MEM_READ32(v + 8) + 0x30, 0), mag_way(e, w + 0x220, 1));
+        }
+    }
+    if (n == 2) memcpy(mem_ptr(bl), keep, sizeof keep);
+}
+static uint32_t mag_event(const char *name)               /* a sound event of that name */
+{
+    const uint32_t list = MEM_READ32(0x8058D9A4u), n = MEM_READ32(0x8058D9A8u);
+    for (uint32_t i = 0; list && i < n && i < 4096; i++) { uint32_t e = MEM_READ32(list + 4 * i); if (e && !strcmp((const char *)mem_ptr(MEM_READ32(e)), name)) return e; }
+    return 0;
+}
+static void mag_sound(CPUContext *ctx, void (*game)(CPUContext *))
+{
+    static const char *const no[] = {"LSImpact", "LSBlockAttack", "LSLock1", "LSLock2", "LSDeflect"}, *const his[] = {"MGPImpact", "MGPBlockAttack", "MGPBlockAttack", "MGPBlockAttack", "MGPDeflect"};
+    const char *name = (const char *)mem_ptr(MEM_READ32(ctx->r[3]));
+    if (name[0] == 'L' && name[1] == 'S' && (mag_named(0) || mag_named(1)))
+        for (int i = 0; i < 5; i++) if (!strcmp(name, no[i]) && (i || mag_struck)) { uint32_t e = mag_event(his[i]); if (e) { ctx->r[3] = e; name = his[i]; } break; }
+    game(ctx);
+    if (mag_tell > 0) out("Sound: %s%s\n", name, (int32_t)ctx->r[3] < 0 ? " (not played)" : "");
+}
+void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
+{
+    const uint32_t a = ctx->r[3], b = ctx->r[4], c = ctx->r[5], from = ctx->lr;
+    if (!mag_can) { game(ctx); return; }
+    if (mag_tell < 0) { mag_tell = getenv("LSD_TEST") != NULL; mag_old = mag_tell && getenv("LSD_SHORT_STAFF") != NULL; }
+    if (fn == 0x80107290u) { mag_sweep(ctx, game); return; }
+    if (fn == 0x802EBF6Cu) { mag_sound(ctx, game); return; }
+    if (!mag_box) {
+        mag_box = 1;
+        mag_say(MAG_BOX, "mag"); mag_say(MAG_BOX + 0x10, "W022_MagnaGuardStaff"); mag_say(MAG_BOX + 0x30, "MagnaGuard");
+        MEM_WRITE32(MAG_BOX + 0x50, MAG_BOX);             /* a code "behind" the ten others */
+    }
+    const uint32_t number = (MAG_BOX + 0x50 - MAG_CODES) >> 2;   /* ... and its number */
+    switch (fn) {
+    case 0x8042A3D0u:                                     /* (name, word, letters): the game asks "is it ANA?" to choose effects: yes, his are Anakin's */
+        if ((b == 0x80597E68u || b == 0x805987B8u) && mag_is(a, "MAG_")) { ctx->r[3] = 0; return; }
+        if ((a == 0x80597E68u || a == 0x805987B8u) && mag_is(b, "MAG_")) { ctx->r[3] = 0; return; }
+        break;
+    case 0x8027E04Cu:                                     /* (list, name) -> number: the same, for whole names */
+        if (mag_is(b, "MAG_")) ctx->r[4] = MEM_READ32(MAG_CODES + 0x28);
+        break;
+    case 0x8041CE3Cu: {                                   /* (key) -> text in the player's language; his name is the same in all of them */
+        const uint32_t p = from == 0x80143B3Cu || from == 0x80302648u ? 0 : from == 0x80142D28u ? MEM_READ32(ctx->r[29] + 0xE0) : 2;
+        if (mag_named(p)) { ctx->r[3] = MAG_BOX + 0x30; return; }
+        break;
+    }
+    case 0x800D6240u:                                     /* (state, player) -> name. The loading screen shows one of the two; it has no picture of him: the other one, else his general */
+        if (from == 0x800E54C0u && mag_named(b)) {
+            if (mag_named(b ^ 1) || !MEM_READ8(a + 0x40 + 0x28 * (b ^ 1))) { ctx->r[3] = MEM_READ32(MAG_CODES + 0x28 + 4 * 3); return; }
+            ctx->r[4] = b ^ 1;
+        }
+        break;
+    case 0x802719B0u:                                     /* code of a button -> number */
+        mag_code = mag_is(a, "mag");
+        break;
+    case 0x802F7C28u:                                     /* (screen, player, number): somebody chose */
+        if (b < 2) mag_on[b] = c == 0 && mag_code;
+        break;
+    case 0x80300D60u: {                                   /* (view, number, clothes, player): show this fighter */
+        const uint32_t p = ctx->r[6] & 1, obj = MEM_READ32(a + 0x90);
+        if (from >= 0x802F6000u && from < 0x802F7100u) {  /* the screen opens: who was it last time? */
+            const uint32_t mode = MEM_READ32(MAG_STATE + 0x90);
+            mag_on[p] = b == 0 && mag_named(p) && mode != 1 && mode != 4;
+        }
+        if (b != 0) mag_on[p] = 0;
+        if (b == 0 && obj && mag_on[p] != mag_shown[p]) MEM_WRITE32(obj + 0xE8, 99);   /* same number, another body */
+        mag_shown[p] = mag_on[p];
+        mag_load = mag_on[p]; mag_view = a;
+        game(ctx);
+        mag_load = 0;
+        return;
+    }
+    case 0x802F95F0u:                                     /* (name of a pack) */
+        if (mag_load && mag_is(a, "playerselect_ANA_")) {
+            memcpy(mem_ptr(a + 13), "MAG", 3);
+            mag_say(mag_view + 0x30, "MAG_MagnaGuard_UI");
+        }
+        break;
+    case 0x802FDE3Cu: {                                   /* (figure, view + 0x30): build it; his weapon instead of the one of the clothes */
+        const uint32_t p = MEM_READ32(b + 88) & 1, was = MEM_READ32(b + 72), mine = MAG_BOX + 0x60 + 0xB0 * p;
+        if (!mag_is(b, "MAG_") || was < 0x80000000u) break;
+        memcpy(mem_ptr(mine), mem_ptr(was), 0xA8);
+        mem_write_f32(mine + 40, 0.6); mem_write_f32(mine + 44, 0.25); mem_write_f32(mine + 48, 1.0);
+        MEM_WRITE32(mine + 56, MAG_BOX + 0x10);
+        MEM_WRITE32(b + 72, mine);
+        game(ctx);
+        MEM_WRITE32(b + 72, was);
+        return;
+    }
+    case 0x800D6250u:                                     /* (state, player, name): this one fights */
+        game(ctx);
+        if (from >= 0x802F6000u && from < 0x802F9000u && from != 0x802F6B68u && b < 2 && mag_on[b] && mag_named(b) == 0 && mag_is(a + 0x40 + 0x28 * b, "ANA_"))
+            mag_say(a + 0x40 + 0x28 * b, "MAG_MagnaGuard");
+        return;
+    case 0x800D6230u:                                     /* (state, player) -> number */
+        if ((from == 0x802FBB7Cu || from == 0x802FBB8Cu) && mag_named(b)) { ctx->r[3] = number; return; }   /* which button is it? */
+        if ((from == 0x802F7174u || from == 0x802F72A8u || from == 0x802F82F4u || from == 0x802F830Cu || from == 0x802F84E4u || from == 0x802F84FCu) &&
+            (mag_named(0) || mag_named(1))) { ctx->r[3] = 11 + b; return; }   /* do both wear the same? never */
+        break;
+    case 0x802FC854u:                                     /* (buttons, number) -> button: the screen opens */
+        if (b == 0 && ((from == 0x802F6C20u && mag_on[0]) || (from == 0x802F6C80u && mag_named(1)))) ctx->r[4] = number;
+        break;
+    case 0x802F824Cu: case 0x802F843Cu:                   /* (screen, player): other clothes: he has none */
+        if (b < 2 && mag_on[b]) { ctx->r[3] = 0; return; }
+        break;
+    case 0x802F7E5Cu:                                     /* (screen, player, number): the name below */
+        game(ctx);
+        if (b < 2 && mag_on[b] && c == 0) MEM_WRITE32(MEM_READ32(a + 0x13C + 4 * b) + 0x68, MAG_BOX + 0x30);
+        return;
+    }
+    game(ctx);
 }
 
 static void ins_load(void)
@@ -11424,10 +11552,8 @@ static void ins_scene(int on) { ins_note(-1, on, 0); }    /* a big 3D scene begi
 /* the game read bytes from..to (counted from the start of the archive) of disc file i; they are at m now */
 static void ins_seen(int i, uint64_t from, uint64_t to, uint8_t *m)
 {
-    for (int k = 0; k < ins_cosn; k++)                      /* a pack from its start: now F6 counts */
-        if (ins_cos[k].disc == i && from <= ins_cos[k].at && to > ins_cos[k].at) { ins_cos[k].now = ins_mode < ins_cos[k].can ? ins_mode : ins_cos[k].can; ins_last = k; }
     for (int s = 0; s < ins_swaps; s++) {
-        if (ins_swap[s].disc != i || (ins_swap[s].mode && !(ins_swap[s].mode & ins_cos[ins_swap[s].pack < 0 ? ins_last : ins_swap[s].pack].now))) continue;
+        if (ins_swap[s].disc != i) continue;
         uint64_t x = ins_swap[s].at, y = x + ins_swap[s].len;
         const uint8_t *b = ins_swap[s].more ? ins_swap[s].more : ins_swap[s].b;
         if (from >= y || to <= x) continue;
@@ -13263,7 +13389,15 @@ static void input_init(void)
     atexit(pad_quiet);
 }
 
-static int key_ask(int vk) { return p_GetAsyncKeyState && ((uintptr_t)p_GetAsyncKeyState(vk) & 0x8000u) != 0; }
+/* ---- Tests without hands: LSD_TEST=1 and native_test_cmd.txt beside the game ----
+   Then the real keyboard, mouse and controllers are not read, the sound is off, and a thread does what the file says, line by line:
+   down 41 / up 41 / tap 41 80 (key code in hex, ms), ptr x y (-1..1), wait 500, shot name, burst name count ms, f6, peek 80001234 40, dump name 80000000 1800000, quit. */
+static int test_on;
+static volatile uint8_t test_key[256];
+static volatile float test_px, test_py;
+static volatile int test_ptr, test_f6;
+static void test_begin(void);
+static int key_ask(int vk) { if (test_on) return test_key[vk & 255]; return p_GetAsyncKeyState && ((uintptr_t)p_GetAsyncKeyState(vk) & 0x8000u) != 0; }
 
 /* ---- the game window (user32/gdi32 are loaded by name, like the input functions) ---- */
 typedef struct { unsigned style; intptr_t (__stdcall *proc)(void *, unsigned, uintptr_t, intptr_t); int cls, wnd;
@@ -13327,7 +13461,6 @@ static intptr_t __stdcall gx_wndproc(void *h, unsigned m, uintptr_t w, intptr_t 
     if (m == 0x0100 && w == 0x70) { if (!(l >> 30 & 1) && hint_off != 1) hint_mode = (hint_mode + 1) % 3; return 0; }   /* F1 (not when hidden in the launcher) */
     if (m == 0x0100 && w == 0x72) { if (!(l >> 30 & 1)) stats_key(); return 0; }
     if (m == 0x0100 && w == 0x71) { if (!(l >> 30 & 1)) bar_key(); return 0; }
-    if (m == 0x0100 && w == 0x75) { if (!(l >> 30 & 1)) ins_key(); return 0; }   /* F6 */
     if (m == 0x0100 && w == 0x76) { if (!(l >> 30 & 1)) { shape_mode = (shape_mode + 1) % 3; gx_dirty = 1; } return 0; }   /* F7 */
     if (m == 0x0100 && w == 0x78) { if (!(l >> 30 & 1)) pic_nice = !pic_nice; return 0; }   /* F9 */
     if (m == 0x0100 && w == 0x74) { if (!(l >> 30 & 1)) { saber_all = saber_all + 1 >= SC_N ? -1 : saber_all + 1; gx_dirty = 1; } return 0; }   /* F5: saber colour */
@@ -13382,7 +13515,7 @@ static void gx_window_open(void)
     int (__stdcall *fore)(void *) = (int (__stdcall *)(void *))GetProcAddress(u, "SetForegroundWindow");
     int dark = 1;
     if (attr && gx_hwnd) attr(gx_hwnd, 20, &dark, 4);     /* a dark title bar */
-    if (fore && gx_hwnd) fore(gx_hwnd);                   /* so the keyboard works at once (if Windows allows it) */
+    if (fore && gx_hwnd && !test_on) fore(gx_hwnd);                   /* so the keyboard works at once (if Windows allows it) */
     const char *full = getenv("LSD_FULL");                /* the start menu asked for full screen */
     if (gx_hwnd && full && full[0] == '1') gx_toggle_full(gx_hwnd);
 }
@@ -13598,10 +13731,6 @@ static const char *hint_texts[HINT_N] = {
     "[A] OK   [A + B] together = start   [D-pad] move   [B] back   [F1] help on/off",
     "[Y] strike   [ZL] block   [A] dodge   [X] Force strike   [B] Force push   [ZR] grab + throw   [Right stick] strike that way",
     "", "", "", "", "", "", "", "", "", "", "", "",      /* saber locks: written from your controls */
-    "[F6] MagnaGuard test off: Anakin is himself again from the next fight on",
-    "[F6] Test 1: Anakin gets the body of a MagnaGuard from the next fight on",
-    "[F6] Test 2: Anakin gets body and moves of a MagnaGuard from the next fight on",
-    "[F6] The MagnaGuard test isn't possible with this disc",
     "Player 2 is in: their own Wii Remote connects now",
     "Player 2's controller is gone: press [Back + Start] on one to join again",
 };
@@ -13632,7 +13761,7 @@ static int hint_alpha(uint64_t t)                         /* 0..256: how clearly
 {
     if (hint_off < 0) hint_off = help_hidden();           /* the launcher's "Help bar in the game: Hide" (native_help.txt) */
     if (hint_off) return 0;                               /* hidden there: never shows, and F1 can't bring it back */
-    if (hint_mode == 2 && hint_now != HINT_CLICK && hint_now < HINT_F6_OFF) return 0;
+    if (hint_mode == 2 && hint_now != HINT_CLICK && hint_now < HINT_P2_IN) return 0;
     if (!hint_now) return 0;
     if (hint_mode == 1) return 256;
     if (t >= hint_until || t < hint_from) return 0;
@@ -14138,6 +14267,52 @@ static void pic_show(const uint32_t *px, int w, int h, int ready)   /* Windows a
     w_ReleaseDC(gx_hwnd, dc);
     (void)done;
 }
+static void gx_save_screen_as(const char *name);
+static void test_line(char *l)
+{
+    char a[64] = "", b[64] = "", c[64] = "", d[64] = "", p[1400];
+    if (sscanf(l, "%63s %63s %63s %63s", a, b, c, d) < 1) return;
+    if (!strcmp(a, "down")) test_key[strtoul(b, NULL, 16) & 255] = 1;
+    else if (!strcmp(a, "up")) test_key[strtoul(b, NULL, 16) & 255] = 0;
+    else if (!strcmp(a, "tap")) { int k = (int)strtoul(b, NULL, 16) & 255; test_key[k] = 1; Sleep((unsigned)(c[0] ? atoi(c) : 80)); test_key[k] = 0; Sleep(60); }
+    else if (!strcmp(a, "ptr")) { test_px = (float)atof(b); test_py = (float)atof(c); test_ptr = 1; }
+    else if (!strcmp(a, "wait")) Sleep((unsigned)atoi(b));
+    else if (!strcmp(a, "shot")) { snprintf(p, sizeof p, "test_%s.bmp", b); gx_save_screen_as(p); }
+    else if (!strcmp(a, "burst")) for (int k = 0; k < atoi(c); k++) { snprintf(p, sizeof p, "test_%s_%02d.bmp", b, k); gx_save_screen_as(p); Sleep((unsigned)atoi(d)); }
+    else if (!strcmp(a, "peek") || !strcmp(a, "dump")) {
+        int whole = a[0] == 'd';
+        uint32_t at = (uint32_t)strtoul(whole ? c : b, NULL, 16), n = (uint32_t)strtoul(whole ? d : c, NULL, 16);
+        char q[80];
+        snprintf(q, sizeof q, whole ? "test_%s.bin" : "native_test_peek.txt", b); un_path(p, sizeof p, q);
+        FILE *f = fopen(p, whole ? "wb" : "a");
+        if (!f) return;
+        if (whole) fwrite(mem_ptr(at), 1, n, f);
+        else { fprintf(f, "%08X:", at); for (uint32_t k = 0; k + 4 <= n; k += 4) fprintf(f, " %08X", MEM_READ32(at + k)); fprintf(f, "\n"); }
+        fclose(f);
+    }
+    else if (!strcmp(a, "quit")) gx_closed = 1;
+}
+static unsigned long __stdcall test_thread(void *arg)
+{
+    char p[1400], q[1400], l[200];
+    (void)arg;
+    un_path(p, sizeof p, "native_test_cmd.txt"); un_path(q, sizeof q, "native_test_run.txt");
+    for (;; Sleep(20)) {
+        if (!MoveFileExA(p, q, 1)) continue;
+        FILE *f = fopen(q, "r");
+        if (!f) continue;
+        while (fgets(l, sizeof l, f)) test_line(l);
+        fclose(f);
+        remove(q);                                        /* gone = done */
+    }
+    return 0;
+}
+static void test_begin(void)
+{
+    if (!getenv("LSD_TEST")) return;
+    test_on = 1;
+    CreateThread(NULL, 0, test_thread, NULL, 0, NULL);
+}
 static void gx_put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 static void gx_save_screen(void) { gx_save_screen_as("native_screen.bmp"); }
 static void gx_save_screen_as(const char *name)          /* native_screen.bmp next to the report */
@@ -14237,19 +14412,19 @@ static void in_ask(InSnap *o)
                                    'H', 0x09, 'Q', 'R', 'S', 'T', 'V', 'W', 'X', 'Z', 'B', 'I', 'J', 'K', 'L', 'Y', 0x11, 0x6B, 0x6D, 0xBB, 0xBD};
     memset(o, 0, sizeof *o);
     void *f = p_GetForegroundWindow ? p_GetForegroundWindow() : NULL;
-    o->front = f && gx_hwnd && f == gx_hwnd ? 2 : f && f == GetConsoleWindow() ? 1 : 0;
+    o->front = test_on ? 2 : f && gx_hwnd && f == gx_hwnd ? 2 : f && f == GetConsoleWindow() ? 1 : 0;
     if (o->front) {
         for (size_t i = 0; i < sizeof keys; i++) o->key[keys[i]] = (uint8_t)key_ask(keys[i]);
         for (int a = 0; a < C_N; a++) {                    /* and whatever you have chosen yourself */
             if (bind[a].k1) o->key[bind[a].k1] = (uint8_t)key_ask(bind[a].k1);
             if (bind[a].k2) o->key[bind[a].k2] = (uint8_t)key_ask(bind[a].k2);
         }
-        o->cur_ok = w_GetCursorPos && w_GetCursorPos(o->cur);
+        o->cur_ok = !test_on && w_GetCursorPos && w_GetCursorPos(o->cur);
         if (o->cur_ok && o->front == 2) { o->cli[0] = o->cur[0]; o->cli[1] = o->cur[1]; o->cli_ok = w_ScreenToClient(gx_hwnd, o->cli) != 0; }
     }
     /* every controller, and who is which player */
     int ok = 0;
-    if (p_XInputGetState) {
+    if (p_XInputGetState && !test_on) {
         const int xm = pad_x_mask;
         for (int d = 0; d < 4; d++) if ((xm >> d & 1) && p_XInputGetState((unsigned)d, o->pads[d]) == 0) ok |= 1 << d;
         if (hid_there() && p_XInputGetState(4, o->pads[4]) == 0) ok |= 16;
@@ -15256,7 +15431,6 @@ static void input_help(void)
            "  Swing with the mouse: hold Shift (or the middle button) and flick the mouse the way to swing\n"
            "  F11 or Alt+Enter = full screen, F9 = smooth and sharp picture off/on (to compare)\n"
            "  F5 = all lightsabers one colour (red, orange, yellow, green, cyan, blue, purple, pink, white, then as set in native_sabers.txt)\n"
-           "  F6 = a test: Anakin gets the body (1) or body and moves (2) of a MagnaGuard, from the next fight on; again = off\n"
            "  F7 = picture shape: as the game draws it / 4:3 / 16:9 (you see more to the left and right)\n"
            "  F8 = the Intel graphics chip draws / the processor draws (a try: for good, see native_gpu.txt)\n\n"
            "This version keeps building itself (launcher option 4):\n"
@@ -15389,6 +15563,7 @@ static uint16_t input_read(void)
             kp_t = tn;
             if (ptr_menu()) {
                 int have = in_cursor(pt, 0);
+                if (test_ptr) { kp_on = 1; kp_x = test_px; kp_y = test_py; }
                 if (ax || ay) {
                     if (!kp_on) { kp_on = 1; kp_x = mouse_ptr ? wm_ptr_x : 0.f; kp_y = mouse_ptr ? wm_ptr_y : 0.f; }
                     if (have) { kp_mouse[0] = pt[0]; kp_mouse[1] = pt[1]; }
@@ -15671,7 +15846,6 @@ static uint16_t input_read(void)
         if (which >= HINT_PAD_POINT) which += 3 * (pad_kind() - 1);   /* its own button names */
         const int lk = lock_on();
         if (lk) which = HINT_Q_DIR + 3 * (icon_style()) + (lk == 2 ? 1 : lk == 4 ? 2 : 0);
-        if (host_us() < ins_key_until) which = ins_can ? HINT_F6_OFF + ins_mode : HINT_F6_NO;
         if (host_us() < p2_say_until) which = ply_dev[1] >= 0 ? HINT_P2_IN : HINT_P2_OUT;
         if (which != was) { was = which; since = tn; }
         if (gx_presents && (lk || tn - since > 60750000u * 3 / 5)) hint_say(which, (any && !any_was) || (b & ~b_was));
@@ -17703,6 +17877,7 @@ static void aud_open(uint32_t rate)
     AudFmt f = {1, 2, rate, rate * 4, 4, 16, 0};
     if (p_waveOutOpen(&aud_dev, 0xFFFFFFFFu, &f, 0, 0, 0)) { aud_state = -1; return; }
     for (int i = 0; i < AUD_N; i++) { memset(&aud_h[i], 0, sizeof aud_h[i]); aud_h[i].data = aud_buf[i]; aud_h[i].len = AUD_PIECE; p_waveOutPrepareHeader(aud_dev, &aud_h[i], sizeof aud_h[i]); aud_h[i].flags |= 1; }
+    if (test_on) { unsigned (__stdcall *vol)(void *, unsigned) = (unsigned (__stdcall *)(void *, unsigned))GetProcAddress(LoadLibraryA("winmm.dll"), "waveOutSetVolume"); if (vol) vol(aud_dev, 0); }
     aud_rate = rate; aud_cur = aud_fill = aud_send = aud_nready = 0; aud_priming = 1;
     memset(aud_ready, 0, sizeof aud_ready);
     aud_state = 1;                                        /* last: from now on the game's sound goes out */
@@ -18533,6 +18708,20 @@ static void rt_stop(const char *fmt, ...)
         out("\n");
     }
 
+    if (g_ctx) {                                /* who called whom, from the game's own stack, with what each one had saved there */
+        out("Callers (from the stack; return address: the caller's saved values):\n");
+        uint32_t sp = g_ctx->r[1];
+        for (int i = 0; i < 14 && (sp >> 24) == 0x80 && !(sp & 3); i++) {
+            uint32_t up = MEM_READ32(sp);
+            if (up <= sp || up - sp > 0x4000) break;
+            out("  %08X:", MEM_READ32(up + 4));
+            for (uint32_t k = up - sp > 40 ? up - 32 : sp + 8; k < up; k += 4) out(" %08X", MEM_READ32(k));
+            out("\n");
+            sp = up;
+        }
+        out("\n");
+    }
+
     unsigned long long seen = 0;
     for (size_t i = 0; i < sizeof g_seen; i++) seen += popcount8(g_seen[i]);
     out("Game functions that ran: %llu of %u (%.2f%%)\n", seen, g_func_count, 100.0 * seen / (g_func_count ? g_func_count : 1));
@@ -18877,9 +19066,7 @@ static void rt_stop(const char *fmt, ...)
             mvs_miss[k].n = 0;
         }
     }
-    out("MagnaGuard test (F6): %s; chosen %d;", ins_can ? "possible" : "not possible with this disc", ins_mode);
-    for (int k = 0; k < ins_cosn; k++) out(" %s: %s, last loaded with %d%s", ins_cos[k].name, ins_cos[k].can == 2 ? "body and moves" : "body only", ins_cos[k].now, k + 1 < ins_cosn ? "," : "");
-    out("\n");
+    out("MagnaGuard: %s\n", mag_can ? "has his own place in the character select screen" : "not there (native_magnaguard.bin is missing or from another disc)");
     out("Picture shape: the game's camera looks %.2f times as wide as high (4:3 is 1.33, 16:9 is 1.78); triangles seen: %u for 4:3, %u for 16:9, %u flat or small; shown as %s%s\n",
         shape_ratio, shape_tris[0], shape_tris[1], shape_tris[2], (shape_mode ? shape_mode == 2 : shape_wide) ? "16:9" : "4:3", shape_mode ? " (chosen with F7)" : "");
     if (pic_n) out("Window: %llu pictures smoothed and enlarged (%s now), %.1f ms each on their own thread; %llu came too fast to be shown; size %d x %d\n",
@@ -19590,6 +19777,7 @@ int main(int argc, char **argv)
     if (disc_n) CreateThread(NULL, 0, ins_thread, NULL, 0, NULL);
     nand_init(dir);
     input_init();
+    test_begin();
     CreateThread(NULL, 0, in_thread, NULL, 0, NULL);      /* keys, mouse and controller */
     for (wm_cur = 0; wm_cur < WM_DEVS; wm_cur++) ext_init();   /* each remote's Nunchuk */
     wm_cur = 0;

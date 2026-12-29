@@ -5,6 +5,15 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
 
 ## 0.1.7
 
+**New fighter: the MagnaGuard**
+- He has his own place in the character select screen, for you and for the bot. He fights with his electrostaff, with his own
+  body, moves, dodges and deaths.
+- Your PC makes him from the droid that is on your own disc; none of it is in the download. If that doesn't work with your
+  disc, the game runs without him.
+- His droid steps are the game's own. If you have the mod Movie Duels and ffmpeg on your PC, he also gets a voice and the
+  staff's own sounds from it. Otherwise he has no voice and the staff sounds like a lightsaber.
+- He is new, so please report what looks wrong. The moves he has no version of are Anakin's.
+
 **Controls**
 - The controller has a new layout, like modern PlayStation action games:
   X / Square strikes, Y / Triangle is Force strike, B / Circle dodges (A / Cross still does too), LB / L1 blocks,

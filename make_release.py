@@ -26,7 +26,7 @@ GAMES = {
                           "TFU2PC_font_western.bin", "TFU2PC_font_license.txt"],
                "launcher": "TFU2PC_update/tools/launcher.py", "menu": "TFU2PC_update/tools/menu.c",
                "menu_flags": ["-DGAME_TFU2"], "zip": "TFU2-Wii-PC"},
-    "LightsaberDuelsPC": {"inside": ["LightsaberDuelsPC_update/dol2c.py", "LightsaberDuelsPC_update/VERSION.txt",
+    "LightsaberDuelsPC": {"inside": ["LightsaberDuelsPC_update/dol2c.py", "LightsaberDuelsPC_update/magnaguard.py", "LightsaberDuelsPC_update/VERSION.txt",
                                      "LightsaberDuelsPC_update/VULKAN_LICENSE.txt", "LightsaberDuelsPC_update/GLSLANG_LICENSE.txt",
                                      "LightsaberDuelsPC_update/glslang-16.0.0-source.tar.xz"],
                           "beside": ["LightsaberDuelsPC_update/README.txt", "LightsaberDuelsPC_update/CHANGELOG.txt",

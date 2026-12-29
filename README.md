@@ -72,6 +72,7 @@ The first start builds the game on your PC. That takes about 10 minutes or more.
 - **No motion controls needed.** Keyboard and mouse, or an Xbox, PlayStation or Switch controller. The game's own prompts show your buttons.
 - **Optional motion controls.** With a PlayStation controller, swinging it strikes too. Click the touchpad to turn that off or on.
 - **Lightsaber colours.** F5 changes all the lightsabers, and `native_sabers.txt` sets each one.
+- **A new fighter, the MagnaGuard.** He has his own place in the character select screen, with his electrostaff and his own moves. Your PC makes him from the droid on your own disc. He is new, so tell me if something looks wrong.
 - **Everything unlocked**, or only what you choose: characters, costumes, arenas and more each have a switch on the launcher's Cheats page. Switched off, you're back to what you've earned.
 - **Picture.** Higher resolutions, anti-aliasing, full screen, 4:3 or 16:9, Direct3D 11 or [Vulkan](#good-to-know) (experimental), and [an HD texture pack](#good-to-know) made from your own copy.
 
