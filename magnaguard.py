@@ -267,7 +267,7 @@ def body(mdl, prop):
 
 STAFF = 0                                                 # the staff is the first part of his body
 ENDS = [(-80.0, -56.0), (62.0, 87.0)]                     # along the staff, from his fist: where the lightning burns
-PURPLE = [(205, 110, 255, 255), (150, 60, 255, 255), (235, 190, 255, 255)]
+PURPLE = [(190, 70, 255, 255), (130, 40, 255, 255), (225, 150, 255, 255)]
 
 
 def part(g, o):
@@ -299,17 +299,17 @@ def lightning(line):
     from left to right without a seam, and the game keeps it moving to the side: so it crackles along the strips and around the rings."""
     strips = []                                           # each: [(place, colour, (u, v))...]
     for e, (z0, z1) in enumerate(ENDS):
-        for k in range(4):
-            w, r = math.pi * k / 4 + 0.3 * e, 11.0
+        for k in range(8):
+            w, r = math.pi * k / 8 + 0.3 * e, (13.0, 19.0)[k % 2]
             c, s = r * math.cos(w), r * math.sin(w)
             st = []
             for i in range(5):
                 t = i / 4
-                x, y, z = line(z0 - 5 + (z1 - z0 + 10) * t)
+                x, y, z = line(z0 - 9 + (z1 - z0 + 18) * t)
                 u = 0.3 * k + 0.45 * t
-                st += [((x - c, y - s, z), k % 3, (u, k / 4)), ((x + c, y + s, z), k % 3, (u, (k + 1) / 4))]
+                st += [((x - c, y - s, z), k % 3, (u, k % 4 / 4)), ((x + c, y + s, z), k % 3, (u, k % 4 / 4 + 0.25))]
             strips.append(st)
-        for turn, r, col in ((1, 6.0, 2), (-1, 8.5, 0)):
+        for turn, r, col in ((1, 7.0, 2), (-1, 11.0, 0)):
             st = []
             for i in range(13):
                 w = 2 * math.pi * i / 12
@@ -339,46 +339,39 @@ def write_part(strips, colours, mat):
 
 def weapon(mdl, mdg, line, material="FX_LightningAnim0"):
     """A new weapon in Anakin's file: no hilt, but the lightning, and two blades (the game draws those itself, from Base to Tip),
-    one on each end of the staff. The file keeps its order and its length, only one part and one material are left."""
-    names = bytearray(b"\0")
+    one on each end of the staff. The game hides the part M_Blade0x and takes the first part if there is none with that name: so
+    an empty one comes first, else the lightning would be hidden. The file keeps its length."""
+    names, start = bytearray(b"\0"), 0x1B0
     def name(t):
         names.extend(t.encode() + b"\0")
-        return 0x1D0 + len(names) - len(t) - 1
-    d, place = write_part(lightning(line), PURPLE, 0)
-    subs = u32(mdl, 0x50)
-    n = struct.unpack_from(">H", mdl, 4)[0]
+        return start + len(names) - len(t) - 1
+    d, place = write_part(lightning(line), PURPLE, 1)
+    subs, n = u32(mdl, 0x50), struct.unpack_from(">H", mdl, 4)[0]
     if (subs, n, len(mdl)) != (0x70, 2, 576):
         raise ValueError("another weapon than expected")
-    hilt = next(subs + 64 * i for i in range(n) if text(mdl, u32(mdl, subs + 64 * i + 0x30)) == "M_Hilt")
-    tail = u32(mdl, 0x184)                                # the shadow
-    m = bytearray(mdl[:0x1D0]) + bytes(len(mdl) - 0x1D0)
-    struct.pack_into(">6H", m, 4, 1, 1, 0, 4, 1, 1)       # parts, materials, bones, places, ...
-    m[0x70:0xB0] = mdl[hilt:hilt + 64]
-    m[0xB0:0x170] = bytes(0xC0)
-    struct.pack_into(">I", m, 0x180, name("S_Hilt"))
-    struct.pack_into(">II", m, 0x70 + 0x30, name("M_Hilt"), 0x1D0)
-    struct.pack_into(">I", m, 0x70 + 0x3C, 0)
-    struct.pack_into(">6I", m, 0x50, 0x70, 0xB0, 0xC0, 0, 0x150, 0)
-    struct.pack_into(">I", m, 0x68, 0x170)
-    struct.pack_into(">I", m, 0xB0, name(material))
+    part = {text(mdl, u32(mdl, subs + 64 * i + 0x30)): mdl[subs + 64 * i:subs + 64 * i + 64] for i in range(n)}
+    m = bytearray(mdl[:0x70]) + bytes(len(mdl) - 0x70)
+    struct.pack_into(">6H", m, 4, 2, 1, 0, 4, 1, 2)       # parts, materials, bones, places, lists, ...
+    struct.pack_into(">6I", m, 0x50, 0x70, 0xF0, 0x100, 0, 0x190, 0)
+    struct.pack_into(">I", m, 0x68, 0x1A0)
+    lo, hi = [min(p[i] for p in place) for i in range(3)], [max(p[i] for p in place) for i in range(3)]
+    for o, old, nm in ((0x70, "M_Blade", "M_Blade01"), (0xB0, "M_Hilt", "M_Hilt")):
+        m[o:o + 64] = part[old]
+        struct.pack_into(">II", m, o + 0x30, name(nm), start)
+    for o in (0x30, 0x70, 0xB0):                          # how big it is, else it vanishes at the edge of the picture
+        struct.pack_into(">7f", m, o, *lo, max(map(abs, lo + hi)) + 10, *(b - a for a, b in zip(lo, hi)))
+    struct.pack_into(">I", m, 0xF0, name(material))
     (a0, a1), (b0, b1) = ENDS
     for k, (nm, z) in enumerate((("R_TrailTip01", a0), ("R_TrailBase01", a1), ("R_TrailTip02", b1), ("R_TrailBase02", b0))):
-        o = 0xD0 + 32 * k
-        struct.pack_into(">I", m, 0xC0 + 4 * k, o)
+        o = 0x110 + 32 * k
+        struct.pack_into(">I", m, 0x100 + 4 * k, o)
         struct.pack_into(">4fIHHIHH", m, o, *line(z), 5.0, name(nm), 0xFFFF, 3, 0, 0xFFFF, 0)
-    struct.pack_into(">8I", m, 0x150, 0x30000, 0xD0, 4, 0, 0x80000, 0x180, 1, 0)
-    struct.pack_into(">4I", m, 0x170, 0x20, 0, 0, 0)
-    if len(names) > len(m) - 0x1D0:
+    struct.pack_into(">4I", m, 0x190, 0x30000, 0x110, 4, 0)
+    struct.pack_into(">2I", m, 0x1A0, 0, 0x20)            # where each part lies in the other file: none, the lightning
+    if len(names) > len(m) - start:
         raise ValueError("no room for the names")
-    m[0x1D0:0x1D0 + len(names)] = names
-    lo, hi = [min(p[i] for p in place) for i in range(3)], [max(p[i] for p in place) for i in range(3)]
-    for o in (0x30, 0x70):                                # how big it is, else it vanishes at the edge of the picture
-        struct.pack_into(">7f", m, o, *lo, max(map(abs, lo + hi)) + 10, *(b - a for a, b in zip(lo, hi)))
-    g = bytearray(mdg[:0x20] + d + mdg[tail:])
-    struct.pack_into(">I", m, 0x184, 0x20 + len(d))
-    for k in (8, 12):                                     # the shadow's two lists: their places in the file moved along
-        struct.pack_into(">I", g, 0x20 + len(d) + k, u32(mdg, tail + k) + 0x20 + len(d) - tail)
-    return bytes(m), pad(bytes(g), 32)
+    m[start:start + len(names)] = names
+    return bytes(m), pad(mdg[:0x20] + d, 32)
 
 
 # ---------------------------------------------------------------- what the game knows about the weapon (global.model.bni)
