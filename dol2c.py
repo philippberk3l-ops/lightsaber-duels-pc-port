@@ -11285,6 +11285,7 @@ static int mag_is(uint32_t a, const char *t) { return a >= 0x80000000u && a < 0x
 static int mag_named(uint32_t p) { return p < 2 && mag_is(MAG_STATE + 0x40 + 0x28 * p, "MAG_"); }
 /* His staff hits with all of it. The game draws its two blades between two points on each end of it, and sweeps the same two lines
    through the others to see who is hit: only while it does that, they reach from his fist to where the lightning ends. */
+static uint32_t aud_taped;                                /* tests: samples written so far */
 static int mag_struck, mag_tell = -1, mag_old;
 static float mag_far[2];
 static const char *mag_who(uint32_t f) { uint32_t n = f ? MEM_READ32(MEM_READ32(f)) : 0; return n >= 0x80000000u && n < 0x94000000u ? (const char *)mem_ptr(n) : "?"; }
@@ -11329,14 +11330,31 @@ static uint32_t mag_event(const char *name)               /* a sound event of th
     for (uint32_t i = 0; list && i < n && i < 4096; i++) { uint32_t e = MEM_READ32(list + 4 * i); if (e && !strcmp((const char *)mem_ptr(MEM_READ32(e)), name)) return e; }
     return 0;
 }
+static int mag_here(const char *event)                    /* is the fighter with this name in the fight? */
+{
+    for (uint32_t i = 0; i < 2; i++) {
+        const uint32_t f = MEM_READ32(0x80582628u + 0x38 + 0x14 * i);
+        const char *n = f ? mag_who(f) : "?";
+        if (strlen(n) > 9 && !strncmp(n + 4, event, 6)) return 1;
+    }
+    return 0;
+}
 static void mag_sound(CPUContext *ctx, void (*game)(CPUContext *))
 {
     static const char *const no[] = {"LSImpact", "LSBlockAttack", "LSLock1", "LSLock2", "LSDeflect"}, *const his[] = {"MGPImpact", "MGPBlockAttack", "MGPBlockAttack", "MGPBlockAttack", "MGPDeflect"};
     const char *name = (const char *)mem_ptr(MEM_READ32(ctx->r[3]));
     if (name[0] == 'L' && name[1] == 'S' && (mag_named(0) || mag_named(1)))
         for (int i = 0; i < 5; i++) if (!strcmp(name, no[i]) && (i || mag_struck)) { uint32_t e = mag_event(his[i]); if (e) { ctx->r[3] = e; name = his[i]; } break; }
+    /* moves for two (saber locks) come with Anakin's or Ahsoka's sounds, whoever fights: his own if neither is there */
+    if (name[0] == 'A' && (!strncmp(name, "Anakin", 6) || !strncmp(name, "Ahsoka", 6)) && (mag_named(0) || mag_named(1)) && !mag_here(name)) {
+        char want[64];
+        snprintf(want, sizeof want, "MagGrd%s", name + 6);
+        const uint32_t e = mag_event(want);
+        if (!e) { ctx->r[3] = 0xFFFFFFFFu; return; }      /* such as the ...Wii ones, for a controller's speaker */
+        ctx->r[3] = e; name = (const char *)mem_ptr(MEM_READ32(e));
+    }
     game(ctx);
-    if (mag_tell > 0) out("Sound: %s%s\n", name, (int32_t)ctx->r[3] < 0 ? " (not played)" : "");
+    if (mag_tell > 0) out("Sound: %s @%u%s\n", name, aud_taped, (int32_t)ctx->r[3] < 0 ? " (not played)" : "");
 }
 void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
 {
@@ -17383,7 +17401,6 @@ static void aud_open(uint32_t rate)
     AudFmt f = {1, 2, rate, rate * 4, 4, 16, 0};
     if (p_waveOutOpen(&aud_dev, 0xFFFFFFFFu, &f, 0, 0, 0)) { aud_state = -1; return; }
     for (int i = 0; i < AUD_N; i++) { memset(&aud_h[i], 0, sizeof aud_h[i]); aud_h[i].data = aud_buf[i]; aud_h[i].len = AUD_PIECE; p_waveOutPrepareHeader(aud_dev, &aud_h[i], sizeof aud_h[i]); aud_h[i].flags |= 1; }
-    if (test_on) { unsigned (__stdcall *vol)(void *, unsigned) = (unsigned (__stdcall *)(void *, unsigned))GetProcAddress(LoadLibraryA("winmm.dll"), "waveOutSetVolume"); if (vol) vol(aud_dev, 0); }
     aud_rate = rate; aud_cur = aud_fill = aud_send = aud_nready = 0; aud_priming = 1;
     memset(aud_ready, 0, sizeof aud_ready);
     aud_state = 1;                                        /* last: from now on the game's sound goes out */
@@ -17424,8 +17441,11 @@ static int32_t spk_next(uint32_t out_rate)
     return v * (int32_t)vol / 0x7F * 3 / 4;
 }
 
+/* Tests: LSD_SOUND_FILE=name also writes what is played there (16 bit, left and right, no header). */
 static void aud_play(uint32_t addr, uint32_t bytes, uint32_t rate)
 {
+    static FILE *tape; static int tape_asked;
+    if (!tape_asked) { tape_asked = 1; if (test_on && getenv("LSD_SOUND_FILE")) { tape = fopen(getenv("LSD_SOUND_FILE"), "wb"); out("Sound file at %u a second\n", rate); } }
     if (aud_state == 0) {
         aud_state = 2;
         if (!CreateThread(NULL, 0, aud_thread, (void *)(uintptr_t)rate, 0, NULL)) aud_state = -1;
@@ -17441,6 +17461,8 @@ static void aud_play(uint32_t addr, uint32_t bytes, uint32_t rate)
         sl += sp; sr += sp;
         sl = sl < -32768 ? -32768 : sl > 32767 ? 32767 : sl; sr = sr < -32768 ? -32768 : sr > 32767 ? 32767 : sr;
         o[0] = (char)sl; o[1] = (char)(sl >> 8); o[2] = (char)sr; o[3] = (char)(sr >> 8);
+        if (tape) { fwrite(o, 4, 1, tape); aud_taped++; }
+        if (test_on) memset(o, 0, 4);                     /* tests are silent; never by the volume: Windows keeps that for the next, normal start */
         aud_fill += 4;
         if (aud_fill == AUD_PIECE) {                      /* a piece is full: into the line */
             aud_fill = 0;

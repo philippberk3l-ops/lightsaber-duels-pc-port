@@ -250,6 +250,8 @@ def changes(ana, mag, off):
             acts = [("rSaberOn" if name == "AttackIdle01" else "rSaberOff", 0xFFFE, 0xFFFFFFFE)]
         acts += [(k, x + off, x + off) for k, x in ALSO.get(name, [])]
         sounds = sorted((HEAR[e[0]], e[2] + off) for e in mag.by[his]["sounds"] if e[0] in HEAR and a <= e[2] <= z)
+        if name == "Death":
+            sounds = [("AnakinDeath", a + 1 + off)] + sounds
         out[name] = dict(a=a + off, z=z + off, acts=acts, sounds=sounds)
     return out
 
@@ -669,14 +671,17 @@ VOICE, POLE = ("MD_Models_PT.pk3", "sound/chars/magnaguard/misc/"), ("MD_Hilts.p
 FROM_MD = {"flinch01": (VOICE, "pushed1"), "flinch02": (VOICE, "pushed2"), "flinch03": (VOICE, "pushed3"), "flinch04": (VOICE, "choke1"),
            "grunt01": (VOICE, "combat1"), "grunt02": (VOICE, "combat2"), "grunt03": (VOICE, "combat3"),
            "heavy01": (VOICE, "anger1"), "heavy02": (VOICE, "anger2"), "death01": (VOICE, "death1"), "death02": (VOICE, "death2"), "death03": (VOICE, "death3"),
-           "jump": (VOICE, "jump1"), "swing01": (POLE, "swing1"), "swing02": (POLE, "swing2"), "spin": (POLE, "spin"), "hit": (POLE, "hit"),
+           "jump": (VOICE, "jump1"), "hit": (POLE, "hit"),
            "block01": (POLE, "block1"), "block02": (POLE, "block2"), "block03": (POLE, "block3"), "block04": (POLE, "block4"),
            "bounce01": (POLE, "bounce1"), "bounce02": (POLE, "bounce2"), "hum": (POLE, "hum")}
 FROM_GAME = {"sfx_GEG_GeneralGrievous.gsb": ("cwfx_batdroid_step1", "cwfx_batdroid_step2", "cwfx_batdroid_step3", "cwfx_batdroid_step4", "cwfx_gonk_droid_frag03"),
              "sfx_B2_Chunk_Env.gsb": ("cwfx_bd_frag02", "cwfx_bd_frag03"),
              "sfx_ANA_Anakin.gsb": ("cwfx_evade_roll_02", "cwfx_evade_roll_03", "cwfx_force_dash_01", "cwfx_force_jump_01")}
 OWN = "cwfx_MGP_"
-SWINGS = ("swing01", "swing02")
+# The game's own list has sounds for him, but only his steps, his falls and three of his staff are on the disc, those three in a film scene's bank;
+# voice, hits and hum are "placeholder" there, and the other swings are missing.
+PIKE = ("media_wi.rkv", "CSDL_01.gsb")
+SWINGS = ("cwfx_MG_pike_spin01", "cwfx_MG_pike_spin02", "cwfx_MG_pike_spin03")
 # event: (loudness, near, far, lowest, highest pitch, sounds); the names are as long as Anakin's, so his list of moves only needs other letters
 EVENTS = {
     "MagGrdStepLeft": (204, 0, 5000, 0.80, 0.85, ("cwfx_batdroid_step1", "cwfx_batdroid_step3")),
@@ -691,10 +696,10 @@ EVENTS = {
     "MagGrdSaberOn": (230, 0, 4000, 1.0, 1.0, ("bounce01",)),
     "MagGrdSaberOff": (200, 0, 4000, 0.8, 0.8, ("bounce02",)),
     "MagGrdSaberStrikeHoz": (255, 5000, 10000, 0.92, 1.08, SWINGS),
-    "MagGrdSaberStrikeVert": (255, 5000, 10000, 0.92, 1.08, ("spin", "swing02")),
+    "MagGrdSaberStrikeVert": (255, 5000, 10000, 0.85, 1.0, SWINGS),
     "MagGrdSaberReturnIdle": (110, 4000, 9000, 0.75, 0.90, SWINGS),
-    "MagGrdSaberStrikeSpecial": (255, 5000, 10000, 0.88, 1.0, ("swing01", "spin")),
-    "MagGrdSaberStab": (255, 5000, 10000, 1.05, 1.15, ("swing01",)),
+    "MagGrdSaberStrikeSpecial": (255, 5000, 10000, 0.78, 0.9, SWINGS),
+    "MagGrdSaberStab": (255, 5000, 10000, 1.05, 1.15, SWINGS),
     "MagGrdSlide": (255, 0, 4000, 0.95, 1.05, ("cwfx_hero_slide",)),
     "MagGrdSpin": (204, 3000, 7000, 0.95, 0.95, ("cwfx_evade_roll_02", "cwfx_evade_roll_03")),
     "MagGrdForceJump": (255, 3000, 7000, 0.95, 1.05, ("cwfx_force_jump_01",)),
@@ -705,7 +710,7 @@ EVENTS = {
     "MGPBlockAttack": (255, 0, 5000, 0.94, 1.06, ("block01", "block02", "block03", "block04")),
     "MGPDeflect": (200, 0, 5500, 0.94, 1.06, ("bounce01", "bounce02")),
 }
-INSTEAD = {"swing01": "cwfx_LS_hoz_strike01", "swing02": "cwfx_LS_hoz_strike02", "spin": "cwfx_LS_special_attk01", "hum": "cwfx_LS_1_lp",
+INSTEAD = {SWINGS[0]: "cwfx_LS_hoz_strike01", SWINGS[1]: "cwfx_LS_hoz_strike02", SWINGS[2]: "cwfx_LS_special_attk01", "hum": "cwfx_LS_1_lp",
            "hit": "cwfx_LS_hit1", "block01": "cwfx_LS_clash_2", "bounce01": "cwfx_LS_deflect_1"}      # without Movie Duels: no voice at all
 
 
@@ -821,8 +826,18 @@ def sounds_in(b):
     return out
 
 
-def new_bank(r, md):
-    rows = []
+def pikes(files, say):
+    """The three sounds of his staff that are on the disc, as they are."""
+    try:
+        have = sounds_in(Rkv(os.path.join(files, PIKE[0])).get(PIKE[1]))
+        return {n: have[n.lower()] for n in SWINGS}
+    except (OSError, KeyError, ValueError, IndexError, struct.error) as e:
+        say("without the game's own staff sounds: %r" % e)
+        return {}
+
+
+def new_bank(r, md, own):
+    rows = list(own.values())
     for bank, names in FROM_GAME.items():
         have = sounds_in(r.get(bank))
         rows += [have[n.lower()] for n in names]
@@ -838,14 +853,14 @@ def new_bank(r, md):
     return struct.pack(">4sII", b"SB01", len(rows), len(body)).ljust(32, b"\0") + head + bytes(body)
 
 
-def new_sounds(md):
+def new_sounds(md, own):
     """The game reads this file from its first event to its end: his come last, without a gap."""
     def more(g):
         g.nodes.pop()
         out = []
         for name, (loud, near, far, low, high, what) in EVENTS.items():
             what = [(w.split(":") + [""])[:2] for w in what]
-            what = [(w if w.startswith("cwfx_") else OWN + w if w in md else INSTEAD.get(w), c) for w, c in what]
+            what = [(w if w in own or w.startswith("cwfx_") and w not in INSTEAD else OWN + w if w in md else INSTEAD.get(w), c) for w, c in what]
             what = [(w, c) for w, c in what if w] or [("silencio", "1")]
             out += [g.setting("SoundEvent", [name]), g.setting("Volume", [str(loud)])] + ([g.setting("MinRange", [str(near)])] if near else [])
             out += [g.setting("Range", [str(far)]), g.setting("Material", ["0", "MID_None"]), g.setting("MinPitch", ["%.2f" % low]), g.setting("MaxPitch", ["%.2f" % high])]
@@ -974,9 +989,10 @@ def make(files, out, say=print):
     new["global.model.bni"] = grown(r.get("global.model.bni"), new_model)
     new["playerselect.ui.bni"] = grown(r.get("playerselect.ui.bni"), new_select)
     md = md_sounds(say)
-    bank = new_bank(r, md)
-    new.update({"sfx_%s.gsb" % MAG: bank, "sfx_%s2.gsb" % MAG: bank, "global.sound.bni": grown(r.get("global.sound.bni"), new_sounds(md))})
-    say("%d sounds of his own from Movie Duels, bank %d bytes (Anakin's %d)" % (len(md), len(bank), len(r.get("sfx_%s.gsb" % ANA))))
+    own_staff = pikes(files, say)
+    bank = new_bank(r, md, own_staff)
+    new.update({"sfx_%s.gsb" % MAG: bank, "sfx_%s2.gsb" % MAG: bank, "global.sound.bni": grown(r.get("global.sound.bni"), new_sounds(md, own_staff))})
+    say("%d staff sounds from the game, %d sounds from Movie Duels, bank %d bytes (Anakin's %d)" % (len(own_staff), len(md), len(bank), len(r.get("sfx_%s.gsb" % ANA))))
     same = {}
     writes, used, room = new_table(r, new, same)
     say("%d new files; %d bytes of room left; his pack %d bytes" % (len(new) + len(same), room - used, len(fight)))
