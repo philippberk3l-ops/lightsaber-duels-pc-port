@@ -223,8 +223,13 @@ MOVES = {
     "FlinchForwardLarge": ("FlinchForwardLarge", 2722, 2740, []),
     "AttackIdle_Turn_Left": ("TurnLeft", 2310, 2341, []), "AttackIdle_Turn_Right": ("TurnRight", 2370, 2401, []),
     "Win_Taunt": ("Victory_Pose", 2430, 2525, []),
+    "DodgeLeft": ("DodgeLeft", 1390, 1420, []), "DodgeRight": ("DodgeRight", 1440, 1470, []),
+    "DodgeBackwards": ("DodgeBack", 1340, 1367, []),
+    "Death": ("Death01", 1490, 1516, []), "DeathIdle": ("Death01", 1515, 1516, []),
 }
-HEAR = {"MGStaffSpin": SPIN, "MGStaffMelee": SWING, "MGStepLeft": "AnakinStepLeft", "MGStepRight": "AnakinStepRight", "MGLand": "AnakinLand"}
+ALSO = {"DodgeLeft": [("DodgeDustKickup", 1392)], "DodgeRight": [("DodgeDustKickup", 1442)], "DodgeBackwards": [("DodgeDustKickup", 1342)],
+        "Death": [("SlamDustKickup", 1501), ("rSaberOff", 1510)]}
+HEAR = {"MGStaffSpin": SPIN, "MGStaffMelee": SWING, "MGStepLeft": "AnakinStepLeft", "MGStepRight": "AnakinStepRight", "MGLand": "AnakinLand", "MGFall": "AnakinFall"}
 
 
 def changes(ana, mag, off):
@@ -233,8 +238,9 @@ def changes(ana, mag, off):
         if name not in ana.by or his not in mag.by:
             raise ValueError("no such move: %s = %s" % (name, his))
         acts = [("rSaberAttack", x + off, y + off) for x, y in hits]
-        if name == "AttackIdle01":
-            acts = [("rSaberOn", 0xFFFE, 0xFFFFFFFE)]
+        if name in ("AttackIdle01", "DeathIdle"):
+            acts = [("rSaberOn" if name == "AttackIdle01" else "rSaberOff", 0xFFFE, 0xFFFFFFFE)]
+        acts += [(k, x + off, x + off) for k, x in ALSO.get(name, [])]
         sounds = sorted((HEAR[e[0]], e[2] + off) for e in mag.by[his]["sounds"] if e[0] in HEAR and a <= e[2] <= z)
         out[name] = dict(a=a + off, z=z + off, acts=acts, sounds=sounds)
     return out
@@ -289,26 +295,27 @@ def staff_line(mdl, mdg, hand):
 
 
 def lightning(line):
-    """Crossed strips and a tube of lightning around each end, drawn from both sides."""
+    """Strips along each end and rings around it, drawn from both sides. The picture has four bolts, one below the other, running
+    from left to right without a seam, and the game keeps it moving to the side: so it crackles along the strips and around the rings."""
     strips = []                                           # each: [(place, colour, (u, v))...]
     for e, (z0, z1) in enumerate(ENDS):
-        for k in range(4):                                # four arcs are side by side in the picture: one for each strip
-            w, r = math.pi * k / 4 + 0.3 * e, 10.0
+        for k in range(4):
+            w, r = math.pi * k / 4 + 0.3 * e, 11.0
             c, s = r * math.cos(w), r * math.sin(w)
             st = []
             for i in range(5):
                 t = i / 4
-                x, y, z = line(z0 - 4 + (z1 - z0 + 8) * t)
-                u = 0.25 * k
-                st += [((x - c, y - s, z), k % 3, (u, t)), ((x + c, y + s, z), k % 3, (u + 0.25, t))]
+                x, y, z = line(z0 - 5 + (z1 - z0 + 10) * t)
+                u = 0.3 * k + 0.45 * t
+                st += [((x - c, y - s, z), k % 3, (u, k / 4)), ((x + c, y + s, z), k % 3, (u, (k + 1) / 4))]
             strips.append(st)
-        for turn, r, col in ((1, 4.5, 2), (-1, 6.5, 0)):
+        for turn, r, col in ((1, 6.0, 2), (-1, 8.5, 0)):
             st = []
-            for i in range(9):
-                w = 2 * math.pi * i / 8
-                for t, z in ((0.0, z0), (1.0, z1)):
+            for i in range(13):
+                w = 2 * math.pi * i / 12
+                for t, z in ((0.0, z0 - 2), (1.0, z1 + 2)):
                     x, y, z = line(z)
-                    st.append(((x + r * math.cos(w), y + r * math.sin(w), z), col, (turn * i / 8 + 0.4 * e + 1, t)))
+                    st.append(((x + r * math.cos(w), y + r * math.sin(w), z), col, (turn * i / 12 + 0.4 * e + 1, t)))
             strips.append(st)
     return strips
 
@@ -330,38 +337,97 @@ def write_part(strips, colours, mat):
     return struct.pack(">HHHHHHI4I", n, len(place), 2, len(strips) * 2, 0xFFFF, mat, 0, *map(len, blocks)) + b"".join(blocks), place
 
 
-def weapon(mdl, mdg, line, material="MagnaGuardElectricity"):
-    """Anakin's weapon with lightning instead of the blade, and without the hilt."""
-    m, tab, subs = bytearray(pad(mdl, 4)), u32(mdl, 0x68), u32(mdl, 0x50)
-    n_sub = struct.unpack_from(">H", mdl, 6)[0]
-    names = [text(mdl, u32(mdl, subs + 64 * i + 0x30)) for i in range(n_sub)]
-    blade, hilt = names.index("M_Blade"), names.index("M_Hilt")
-    mats = u32(mdl, 0x54)
-    mat = next(i for i in range(2) if text(mdl, u32(mdl, mats + 4 * i)) == "LSBlade")
-    first = min(u32(mdl, tab + 4 * i) for i in range(4) if u32(mdl, tab + 4 * i))
-    d, place = write_part(lightning(line), PURPLE, struct.unpack_from(">H", mdg, u32(mdl, tab + 4 * (mat * n_sub + blade)) + 10)[0])
-    tail_ptr = next(o for o in range(u32(mdl, 0x60), len(mdl) - 8, 4) if 0x1000 < u32(mdl, o + 4) < len(mdg) and u32(mdl, o + 4) % 32 == 0
-                    and u32(mdl, o) and text(mdl, u32(mdl, o)).startswith("S_"))
-    tail = u32(mdl, tail_ptr + 4)
-    g = mdg[:first] + d + mdg[tail:]
-    struct.pack_into(">I", m, tail_ptr + 4, first + len(d))
-    for i in range(4):
-        struct.pack_into(">I", m, tab + 4 * i, 0)
-    struct.pack_into(">I", m, tab + 4 * (mat * n_sub + blade), first)
-    note = u32(mdl, subs + 64 * hilt + 0x34)              # the file may not grow: the new name goes where a note of the makers stood
-    if len(material) > len(text(mdl, note)):
-        raise ValueError("no room for the material's name")
-    struct.pack_into(">I", m, subs + 64 * hilt + 0x34, u32(mdl, subs + 64 * blade + 0x34))
-    struct.pack_into(">I", m, mats + 4 * mat, note)
-    m[note:note + len(material) + 1] = material.encode() + b"\0"
+def weapon(mdl, mdg, line, material="FX_LightningAnim0"):
+    """A new weapon in Anakin's file: no hilt, but the lightning, and two blades (the game draws those itself, from Base to Tip),
+    one on each end of the staff. The file keeps its order and its length, only one part and one material are left."""
+    names = bytearray(b"\0")
+    def name(t):
+        names.extend(t.encode() + b"\0")
+        return 0x1D0 + len(names) - len(t) - 1
+    d, place = write_part(lightning(line), PURPLE, 0)
+    subs = u32(mdl, 0x50)
+    n = struct.unpack_from(">H", mdl, 4)[0]
+    if (subs, n, len(mdl)) != (0x70, 2, 576):
+        raise ValueError("another weapon than expected")
+    hilt = next(subs + 64 * i for i in range(n) if text(mdl, u32(mdl, subs + 64 * i + 0x30)) == "M_Hilt")
+    tail = u32(mdl, 0x184)                                # the shadow
+    m = bytearray(mdl[:0x1D0]) + bytes(len(mdl) - 0x1D0)
+    struct.pack_into(">6H", m, 4, 1, 1, 0, 4, 1, 1)       # parts, materials, bones, places, ...
+    m[0x70:0xB0] = mdl[hilt:hilt + 64]
+    m[0xB0:0x170] = bytes(0xC0)
+    struct.pack_into(">I", m, 0x180, name("S_Hilt"))
+    struct.pack_into(">II", m, 0x70 + 0x30, name("M_Hilt"), 0x1D0)
+    struct.pack_into(">I", m, 0x70 + 0x3C, 0)
+    struct.pack_into(">6I", m, 0x50, 0x70, 0xB0, 0xC0, 0, 0x150, 0)
+    struct.pack_into(">I", m, 0x68, 0x170)
+    struct.pack_into(">I", m, 0xB0, name(material))
+    (a0, a1), (b0, b1) = ENDS
+    for k, (nm, z) in enumerate((("R_TrailTip01", a0), ("R_TrailBase01", a1), ("R_TrailTip02", b1), ("R_TrailBase02", b0))):
+        o = 0xD0 + 32 * k
+        struct.pack_into(">I", m, 0xC0 + 4 * k, o)
+        struct.pack_into(">4fIHHIHH", m, o, *line(z), 5.0, name(nm), 0xFFFF, 3, 0, 0xFFFF, 0)
+    struct.pack_into(">8I", m, 0x150, 0x30000, 0xD0, 4, 0, 0x80000, 0x180, 1, 0)
+    struct.pack_into(">4I", m, 0x170, 0x20, 0, 0, 0)
+    if len(names) > len(m) - 0x1D0:
+        raise ValueError("no room for the names")
+    m[0x1D0:0x1D0 + len(names)] = names
     lo, hi = [min(p[i] for p in place) for i in range(3)], [max(p[i] for p in place) for i in range(3)]
-    for o in (0x30, subs + 64 * blade):                   # how big it is, else it vanishes at the edge of the picture
+    for o in (0x30, 0x70):                                # how big it is, else it vanishes at the edge of the picture
         struct.pack_into(">7f", m, o, *lo, max(map(abs, lo + hi)) + 10, *(b - a for a, b in zip(lo, hi)))
-    n, refs = struct.unpack_from(">H", m, 0x0A)[0], u32(m, 0x58)
-    for k in range(n):                                    # the trail and the hits: the whole staff
-        o = u32(m, refs + 4 * k)
-        struct.pack_into(">3f", m, o, *line(ENDS[0][0] if "Tip" in text(m, u32(m, o + 16)) else ENDS[1][1]))
-    return pad(bytes(m), 32), pad(g, 32)
+    g = bytearray(mdg[:0x20] + d + mdg[tail:])
+    struct.pack_into(">I", m, 0x184, 0x20 + len(d))
+    for k in (8, 12):                                     # the shadow's two lists: their places in the file moved along
+        struct.pack_into(">I", g, 0x20 + len(d) + k, u32(mdg, tail + k) + 0x20 + len(d) - tail)
+    return bytes(m), pad(bytes(g), 32)
+
+
+# ---------------------------------------------------------------- what the game knows about the weapon (global.model.bni)
+
+class Bni:
+    """A tree of settings: 16 bytes for each (how many values, child, its name, its first value), then the values, then the words."""
+    def __init__(self, b):
+        self.b, self.n = b, u32(b, 0x24)
+        self.values, self.words = u32(b, 0x30) + 0x44, u32(b, 0x2C) + 0x44
+
+    def word(self, i): return text(self.b, self.words + 4 * i)
+    def node(self, i): return struct.unpack_from(">4H", self.b, 0x44 + 16 * i)
+    def value(self, i): return struct.unpack_from(">H", self.b, self.values + 2 * i)[0]
+
+
+def settings(b, weapon_name):
+    """Two purple blades for this weapon: pieces of the file to look for in the game's memory, and what to put there."""
+    t, out = Bni(b), []
+    colour = name = None
+    for i in range(1, t.n):
+        count, _, nm, v = t.node(i)
+        if count == 1 and t.word(nm) == "model" and t.word(t.value(v)) == weapon_name:
+            top = i
+            break
+    else:
+        raise ValueError("the weapon is not in the game's list")
+    at = {}
+    for i in range(top + 1, top + 7):
+        at.setdefault(t.word(t.node(i)[2]), i)
+    glow, blade = t.node(at["lightSaberGlowColor"])[3], at["bladeMatName"]
+    find = {}                                             # words that are there already
+    o = t.words
+    while o < len(b) and len(find) < 4:
+        w = text(b, o)
+        if (o - t.words) % 4 == 0 and w in ("0.6", "0.25", "1.0", "2"):
+            find.setdefault(w, (o - t.words) // 4)
+        o += 4
+    def change(o, new, before=0, after=0):                # with enough around it to be the only one
+        old = b[o - before:o + len(new) + after]
+        if b.count(old) != 1:
+            raise ValueError("not the only one")
+        out.append((old, b[o - before:o] + new + b[o + len(new):o + len(new) + after]))
+    change(t.values + 2 * glow, struct.pack(">3H", *(find[x] for x in ("0.6", "0.25", "1.0"))), 12, 2)
+    spare = "a001_PCJedi_UnleashedFX"                     # a leftover from another game of theirs: its place is long enough for a new word
+    w = b.index(spare.encode() + b"\0")
+    change(w, b"numBlades\0", 0, 14)
+    change(0x44 + 16 * blade + 4, struct.pack(">H", (w - t.words) // 4), 4, 6)
+    change(t.values + 2 * t.node(blade)[3], struct.pack(">H", find["2"]), 0, 14)
+    return out
 
 
 # ---------------------------------------------------------------- the pack
@@ -435,6 +501,11 @@ def make(files, out, say=print):
         f.write(b"MAGP" + struct.pack("<I", len(packs)))
         for at, d in packs:
             f.write(struct.pack("<II", at, len(d)) + d)
+        more = settings(r.get("global.model.bni"), WEAPON)
+        # then: the place of the weapon's own file (whoever reads that wants Anakin's), how many changes in memory, each: length, old, new
+        f.write(struct.pack("<II", r.e[WEAPON.lower() + ".mdl"][0], len(more)))
+        for old, new in more:
+            f.write(struct.pack("<I", len(old)) + old + new)
     os.replace(out + ".tmp", out)
     return len(packs)
 

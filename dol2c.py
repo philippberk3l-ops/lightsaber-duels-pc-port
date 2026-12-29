@@ -11234,6 +11234,34 @@ static volatile int ins_mode;                             /* what F6 chose: 0 of
 static int ins_can;                                       /* 1: native_magnaguard.bin is there and fits this disc */
 static struct { int disc, now; uint32_t at; char name[24]; } ins_cos[16];   /* Anakin's packs, one per costume; now: what it was last read with */
 static int ins_cosn;
+/* The game's settings for the weapon (colour, how many blades) lie as a table in its memory; a weapon reads them when it is made.
+   With the MagnaGuard's pack they are changed there, and put back as soon as Anakin's own weapon is read. */
+#define INS_SETS 8
+static struct { uint32_t len; uint8_t old[48], new_[48], *at; } ins_setl[INS_SETS];
+static int ins_sets, ins_set_is, ins_set_miss;            /* how many; what stands there now; not found */
+static uint32_t ins_plain;                                /* the place of Anakin's own weapon in the archive */
+static uint8_t *ins_look(const uint8_t *a, size_t n, const uint8_t *b, uint32_t len)
+{
+    for (const uint8_t *p = a, *e = a + n - len; p < e; p++) {
+        p = memchr(p, b[0], (size_t)(e - p));
+        if (!p) return NULL;
+        if (!memcmp(p, b, len)) return (uint8_t *)p;
+    }
+    return NULL;
+}
+static void ins_set(int on)
+{
+    if (on == ins_set_is) return;
+    ins_set_is = on; ins_set_miss = 0;
+    for (int k = 0; k < ins_sets; k++) {
+        const uint8_t *from = on ? ins_setl[k].old : ins_setl[k].new_, *to = on ? ins_setl[k].new_ : ins_setl[k].old;
+        uint8_t *a = ins_setl[k].at;
+        if (!a || memcmp(a, from, ins_setl[k].len)) a = ins_look(mem_ptr(0x90000000u), MEM2_SIZE, from, ins_setl[k].len);
+        if (!a) a = ins_look(mem_ptr(0x80000000u), MEM1_SIZE, from, ins_setl[k].len);
+        if (a) memcpy(a, to, ins_setl[k].len); else ins_set_miss++;
+        ins_setl[k].at = a;
+    }
+}
 static void ins_fit_load(void)
 {
     char path[1400];
@@ -11263,6 +11291,15 @@ static void ins_fit_load(void)
                 ins_cosn++; ins_can = 1; hit = 1;
             }
         if (!hit) free(d);
+    }
+    ins_sets = 0; ins_plain = 0xFFFFFFFFu;
+    if (n == 0 && fread(h, 1, 8, f) == 8) {
+        ins_plain = ins_u32(h, 0);
+        for (int k = (int)ins_u32(h + 4, 0); k > 0 && ins_sets < INS_SETS && fread(h, 1, 4, f) == 4; k--) {
+            uint32_t len = ins_u32(h, 0);
+            if (!len || len > sizeof ins_setl[0].old || fread(ins_setl[ins_sets].old, 1, len, f) != len || fread(ins_setl[ins_sets].new_, 1, len, f) != len) break;
+            ins_setl[ins_sets].len = len; ins_setl[ins_sets].at = NULL; ins_sets++;
+        }
     }
     fclose(f);
 }
@@ -11299,7 +11336,8 @@ static void ins_scene(int on) { ins_note(-1, on, 0); }    /* a big 3D scene begi
 static void ins_seen(int i, uint64_t from, uint64_t to, uint8_t *m)
 {
     for (int k = 0; k < ins_cosn; k++)                      /* a pack from its start: now F6 counts */
-        if (ins_cos[k].disc == i && from <= ins_cos[k].at && to > ins_cos[k].at) ins_cos[k].now = ins_mode;
+        if (ins_cos[k].disc == i && from <= ins_cos[k].at && to > ins_cos[k].at) { ins_cos[k].now = ins_mode; ins_set(ins_mode); }
+    if (ins_cosn && ins_cos[0].disc == i && from <= ins_plain && to > ins_plain) ins_set(0);
     for (int s = 0; s < ins_swaps; s++) {
         if (ins_swap[s].disc != i || (ins_swap[s].mode && !ins_cos[ins_swap[s].pack].now)) continue;
         uint64_t x = ins_swap[s].at, y = x + ins_swap[s].len;
@@ -17122,20 +17160,6 @@ static int side_on;
 static unsigned long long side_seen;
 static void side_jobs(void)
 {
-    if (g_ctx) {                                /* who called whom, from the game's own stack, with what each one had saved there */
-        out("Callers (from the stack; return address: the caller's saved values):\n");
-        uint32_t sp = g_ctx->r[1];
-        for (int i = 0; i < 14 && (sp >> 24) == 0x80 && !(sp & 3); i++) {
-            uint32_t up = MEM_READ32(sp);
-            if (up <= sp || up - sp > 0x4000) break;
-            out("  %08X:", MEM_READ32(up + 4));
-            for (uint32_t k = up - sp > 40 ? up - 32 : sp + 8; k < up; k += 4) out(" %08X", MEM_READ32(k));
-            out("\n");
-            sp = up;
-        }
-        out("\n");
-    }
-
     unsigned long long seen = 0;
     for (size_t i = 0; i < sizeof g_seen; i += 8) {       /* 8 bytes at once, most are 0 */
         uint64_t v;
@@ -18081,6 +18105,20 @@ static void rt_stop(const char *fmt, ...)
         out("\n");
     }
 
+    if (g_ctx) {                                /* who called whom, from the game's own stack, with what each one had saved there */
+        out("Callers (from the stack; return address: the caller's saved values):\n");
+        uint32_t sp = g_ctx->r[1];
+        for (int i = 0; i < 14 && (sp >> 24) == 0x80 && !(sp & 3); i++) {
+            uint32_t up = MEM_READ32(sp);
+            if (up <= sp || up - sp > 0x4000) break;
+            out("  %08X:", MEM_READ32(up + 4));
+            for (uint32_t k = up - sp > 40 ? up - 32 : sp + 8; k < up; k += 4) out(" %08X", MEM_READ32(k));
+            out("\n");
+            sp = up;
+        }
+        out("\n");
+    }
+
     unsigned long long seen = 0;
     for (size_t i = 0; i < sizeof g_seen; i++) seen += popcount8(g_seen[i]);
     out("Game functions that ran: %llu of %u (%.2f%%)\n", seen, g_func_count, 100.0 * seen / (g_func_count ? g_func_count : 1));
@@ -18426,7 +18464,7 @@ static void rt_stop(const char *fmt, ...)
         }
     }
     out("MagnaGuard test (F6): %s; chosen %d;", ins_can ? "possible" : "not possible with this disc", ins_mode);
-    for (int k = 0; k < ins_cosn; k++) out(" %s: last loaded with %d%s", ins_cos[k].name, ins_cos[k].now, k + 1 < ins_cosn ? "," : "");
+    for (int k = 0; k < ins_cosn; k++) out("%s %s: last loaded with %d%s", k ? "" : ins_set_miss ? " settings not found;" : ins_set_is ? " settings changed;" : "", ins_cos[k].name, ins_cos[k].now, k + 1 < ins_cosn ? "," : "");
     out("\n");
     out("Picture shape: the game's camera looks %.2f times as wide as high (4:3 is 1.33, 16:9 is 1.78); triangles seen: %u for 4:3, %u for 16:9, %u flat or small; shown as %s%s\n",
         shape_ratio, shape_tris[0], shape_tris[1], shape_tris[2], (shape_mode ? shape_mode == 2 : shape_wide) ? "16:9" : "4:3", shape_mode ? " (chosen with F7)" : "");
