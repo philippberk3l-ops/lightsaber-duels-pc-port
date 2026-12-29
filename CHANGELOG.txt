@@ -27,6 +27,9 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
   something else than the lesson asked for.
 - An HD pack made by the launcher no longer puts the Wii's button pictures back over the symbols. Your own pictures still do.
 
+**Picture**
+- The fighters are lit properly again when the graphics card draws, with Direct3D 11 and with Vulkan. They were nearly black.
+
 ## 0.1.6
 
 Most of this is Wastelander121's work for the TFU2 port, brought over to this one. Thank you!

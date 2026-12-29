@@ -2360,7 +2360,7 @@ typedef struct {                                          /* what one draw needs
     float lmat[2][4], lamb[2][4], lcol[8][4], la[8][4], lk[8][4], lkn[8][4], lpos[8][4], ldir[8][4];
 } GpuDraw;
 typedef struct { void *view; int wrap_s, wrap_t, smooth, mips; } GpuTex;
-typedef struct { uint32_t dst; int x0, y0, w, h, W, H, half, fmt, pixfmt, inten, filt[3]; float gamma; } GpuCopy;
+typedef struct { uint32_t dst; int x0, y0, w, h, W, H, half, fmt, pixfmt, inten, filt[3]; float gamma; uint32_t stride; int bh; } GpuCopy;   /* stride: bytes from one row of blocks to the next; bh: pixels in a block's height */
 extern int gpu_chip;                                      /* 1: the Intel chip (and no other), 0: a card with its own memory */
 int gpu_suits(unsigned vendor, unsigned flags, unsigned long long own_mem, int chip);   /* 0: not this one; more is better */
 extern int gpu_soft;                                      /* 1: Windows' own software renderer instead of a card (for tests) */
@@ -2389,7 +2389,25 @@ void gpu_state(const GpuDraw *d, const GpuTex *tex, int blend, int depth, const 
 void gpu_draw(int first_tri, int n);
 void gpu_clear(int x0, int y0, int w, int h, uint32_t colour, uint32_t keep, int depth_too, uint32_t z);
 void gpu_copy(const GpuCopy *c);
-void *gpu_copied(uint32_t at, int *W, int *H, int *fmt);  /* the picture that was copied to this address */
+void *gpu_copied(uint32_t at, uint32_t stride, int h, int *W, int *H, int *fmt);   /* the picture that was copied to this address, or a part of a bigger one */
+/* What is remembered of each copy. A game may copy several pictures at once, one below the other, and use each as a texture
+   of its own (Lightsaber Duels: the light on the fighters, four pictures of 128 x 128 in one copy of 128 x 512). Such a part
+   becomes a copy too (part), made again whenever the big one is newer (made: the copies counted). */
+typedef struct { uint32_t at, stride, made; int W, H, fmt, bh, part, used; } CopyNote;
+/* The copy for a texture of h rows at this address: its number (-1: none). big: -1, or make it from that one first, from row y. */
+static inline int copy_find(const CopyNote *c, int n, uint32_t at, uint32_t stride, int h, int *big, int *y)
+{
+    int own = -1, b = -1;
+    for (int i = 0; i < n; i++) {
+        if (!c[i].W) continue;
+        if (c[i].at == at) { own = i; continue; }
+        if (c[i].part || !stride || c[i].stride != stride || at < c[i].at || (at - c[i].at) % stride) continue;
+        const uint32_t row = (at - c[i].at) / stride * (uint32_t)c[i].bh;
+        if (row + (uint32_t)h <= (uint32_t)c[i].H && (b < 0 || c[i].made > c[b].made)) { b = i; *y = (int)row; }
+    }
+    *big = b >= 0 && (own < 0 || c[own].made < c[b].made || (c[own].part && c[own].H < h)) ? b : -1;
+    return own;
+}
 void *gpu_tex_find(uint64_t key);
 void *gpu_tex_make(uint64_t key, int w, int h, const uint32_t *px);
 int gpu_show(int x0, int y0, int w, int h, uint32_t *small, int bw, int bh, uint32_t *big);   /* 0: the card is gone */
@@ -4109,46 +4127,71 @@ void vkr_clear(int x0, int y0, int w, int h, uint32_t colour, uint32_t keep, int
     }
 }
 #define COPIES 128
-static struct { uint32_t at; int W, H, fmt; Img *m; uint32_t used; } copies[COPIES];
+static CopyNote cnote[COPIES];
+static Img *cimg[COPIES];
+static uint32_t copies_made;
 static void img_drop(Img *m) { Trash *t = bin(); t->m = *m; t->cell = m; }
-void *vkr_copied(uint32_t at, int *W, int *H, int *fmt)
+static int copy_room(uint32_t at, int W, int H)           /* a place for a copy of this size (-1: no room) */
 {
-    for (int i = 0; i < COPIES; i++) if (copies[i].m && copies[i].at == at) {
-        copies[i].used = turn; *W = copies[i].W; *H = copies[i].H; *fmt = copies[i].fmt;
-        return copies[i].m;
+    int c = -1, old = 0;
+    for (int i = 0; i < COPIES; i++) {
+        if (cimg[i] && cnote[i].at == at) c = i;
+        if (cimg[old] && (!cimg[i] || cnote[i].used < cnote[old].used)) old = i;
     }
-    return NULL;
+    if (c < 0) c = old;
+    if (cimg[c] && (cnote[c].W != W || cnote[c].H != H)) { img_drop(cimg[c]); cimg[c] = NULL; memset(&cnote[c], 0, sizeof cnote[c]); }
+    if (!cimg[c]) {
+        Img *m = calloc(1, sizeof *m);
+        if (!m) return -1;
+        if (!img_make(W * S, H * S, 1, 1, BGRA, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, m)) { free(m); lost = 1; return -1; }
+        cimg[c] = m; cnote[c].W = W; cnote[c].H = H;
+    }
+    cnote[c].at = at; cnote[c].used = (int)turn;
+    return c;
+}
+static void copy_draw(Img *m, VkImageView from, int W, int H)   /* (rest: what to copy) */
+{
+    img_to(C, &ez, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    pass_begin(m, NULL, 2, W * S, H * S, 2);
+    VkImageView v[8] = {from, ez.v};
+    quad(VK_CODE_vs_quad, VK_CODE_ps_copy, BGRA, VK_FORMAT_UNDEFINED, 1, 15, 0, v);
+    pass_end();
+    img_to(C, m, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+void *vkr_copied(uint32_t at, uint32_t stride, int h, int *W, int *H, int *fmt)
+{
+    int big, y = 0, i = copy_find(cnote, COPIES, at, stride, h, &big, &y);
+    if (big >= 0) {                                       /* a part of a bigger copy: its rows, as they are */
+        cnote[big].used = (int)turn;
+        const int p = copy_room(at, cnote[big].W, h);
+        if (p >= 0) {
+            i = p;
+            cnote[i].fmt = cnote[big].fmt; cnote[i].stride = stride; cnote[i].bh = cnote[big].bh; cnote[i].made = cnote[big].made; cnote[i].part = 1;
+            memset(rest, 0, sizeof rest);
+            rest[1] = y * S; rest[2] = S; rest[5] = 64; rest[7] = 1; rest[8] = 6; rest[10] = cnote[i].W; rest[11] = h;
+            ((float *)rest)[12] = 1;
+            pass_end();
+            copy_draw(cimg[i], cimg[big]->v, cnote[i].W, h);
+        }
+    }
+    if (i < 0) return NULL;
+    cnote[i].used = (int)turn; *W = cnote[i].W; *H = cnote[i].H; *fmt = cnote[i].fmt;
+    return cimg[i];
 }
 void vkr_copy(const GpuCopy *k)
 {
     ms_resolve();
-    int c = -1, old = 0;
-    for (int i = 0; i < COPIES; i++) {
-        if (copies[i].m && copies[i].at == k->dst) c = i;
-        if (copies[old].m && (!copies[i].m || copies[i].used < copies[old].used)) old = i;
-    }
-    if (c < 0) c = old;
-    if (copies[c].m && (copies[c].W != k->W || copies[c].H != k->H)) { img_drop(copies[c].m); memset(&copies[c], 0, sizeof copies[c]); }
-    if (!copies[c].m) {
-        Img *m = calloc(1, sizeof *m);
-        if (!m) return;
-        if (!img_make(k->W * S, k->H * S, 1, 1, BGRA, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, m)) { free(m); lost = 1; return; }
-        copies[c].m = m; copies[c].W = k->W; copies[c].H = k->H;
-    }
-    Img *m = copies[c].m;
-    copies[c].at = k->dst; copies[c].fmt = k->fmt; copies[c].used = turn;
+    const int c = copy_room(k->dst, k->W, k->H);
+    if (c < 0) return;
+    cnote[c].fmt = k->fmt; cnote[c].stride = k->stride; cnote[c].bh = k->bh; cnote[c].made = ++copies_made; cnote[c].part = 0;
     memset(rest, 0, sizeof rest);
     rest[0] = k->x0 * S; rest[1] = k->y0 * S; rest[2] = S; rest[3] = k->half;
     rest[4] = k->filt[0]; rest[5] = k->filt[1]; rest[6] = k->filt[2]; rest[7] = k->pixfmt;
     rest[8] = k->fmt; rest[9] = k->inten; rest[10] = k->W; rest[11] = k->H;
     ((float *)rest)[12] = k->gamma;
     pass_end();
-    img_to(C, &ec, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); img_to(C, &ez, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    pass_begin(m, NULL, 2, k->W * S, k->H * S, 2);
-    VkImageView v[8] = {ec.v, ez.v};
-    quad(VK_CODE_vs_quad, VK_CODE_ps_copy, BGRA, VK_FORMAT_UNDEFINED, 1, 15, 0, v);
-    pass_end();
-    img_to(C, m, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    img_to(C, &ec, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    copy_draw(cimg[c], ec.v, k->W, k->H);
 }
 #define KEPT 8192
 static struct Kept { uint64_t key; Img *m; uint32_t used, size; } kept[KEPT];
@@ -4326,7 +4369,7 @@ void gpu_state(const GpuDraw *d, const GpuTex *tex, int blend, int depth, const 
 void gpu_draw(int first_tri, int n) {}
 void gpu_clear(int x0, int y0, int w, int h, uint32_t colour, uint32_t keep, int depth_too, uint32_t z) {}
 void gpu_copy(const GpuCopy *c) {}
-void *gpu_copied(uint32_t at, int *W, int *H, int *fmt) { return NULL; }
+void *gpu_copied(uint32_t at, uint32_t stride, int h, int *W, int *H, int *fmt) { return NULL; }
 void *gpu_tex_find(uint64_t key) { return NULL; }
 void *gpu_tex_make(uint64_t key, int w, int h, const uint32_t *px) { return NULL; }
 int gpu_show(int x0, int y0, int w, int h, uint32_t *small_px, int bw, int bh, uint32_t *big) { return 0; }
@@ -4349,7 +4392,7 @@ void vkr_state(const GpuDraw *d, const GpuTex *tex, int blend, int depth, const 
 void vkr_draw(int first_tri, int n);
 void vkr_clear(int x0, int y0, int w, int h, uint32_t colour, uint32_t keep, int depth_too, uint32_t z);
 void vkr_copy(const GpuCopy *c);
-void *vkr_copied(uint32_t at, int *W, int *H, int *fmt);
+void *vkr_copied(uint32_t at, uint32_t stride, int h, int *W, int *H, int *fmt);
 void *vkr_tex_find(uint64_t key);
 void *vkr_tex_make(uint64_t key, int w, int h, const uint32_t *px);
 int vkr_show(int x0, int y0, int w, int h, uint32_t *small_px, int bw, int bh, uint32_t *big);
@@ -4566,7 +4609,7 @@ static const char hlsl_smaa_tail[] =
 "float4 pn(float4 p:SV_Position, float2 uv:TEXCOORD0, float4 o:TEXCOORD1) : SV_Target { return SMAANeighborhoodBlendingPS(uv, o, colorTex, blendTex); }\n";
 
 typedef struct { uint64_t key; ID3D11ShaderResourceView *v; uint32_t used, size; } Kept;
-typedef struct { uint32_t at; int W, H, fmt; ID3D11Texture2D *t; ID3D11ShaderResourceView *v; ID3D11RenderTargetView *r; uint32_t used; } Copied;
+typedef struct { ID3D11Texture2D *t; ID3D11ShaderResourceView *v; ID3D11RenderTargetView *r; } Copied;
 @@TAA@@
 typedef struct { int w, h; ID3D11Texture2D *t, *back[2]; ID3D11RenderTargetView *r; } Out;   /* (two read-back copies: see gpu_show) */
 static ID3D11Device *D;
@@ -4591,6 +4634,8 @@ static ID3D11SamplerState *samplers[36], *soft;
 static Kept kept[KEPT];
 #define COPIES 128
 static Copied copies[COPIES];
+static CopyNote cnote[COPIES];
+static uint32_t copies_made;
 static Out outs[2];
 /* Anti-aliasing. MSAA: the game draws into many-sample copies of its picture and depth (ecm, ezm); before anything looks
    at the picture (a copy for the game's effects, the way to the window) they are boiled down into ec and ez. FXAA / SMAA:
@@ -5367,50 +5412,73 @@ void gpu_clear(int x0, int y0, int w, int h, uint32_t colour, uint32_t keep, int
         if (w >= EW * 3 / 4 && h >= EH * 3 / 4) solid_yet = 0;
     }
 }
-void *gpu_copied(uint32_t at, int *W, int *H, int *fmt)
+static int copy_room(uint32_t at, int W, int H)           /* a place for a copy of this size (-1: no room) */
 {
-    if (gpu_vk) return vkr_copied(at, W, H, fmt);
-    for (int i = 0; i < COPIES; i++) if (copies[i].v && copies[i].at == at) {
-        copies[i].used = turn; *W = copies[i].W; *H = copies[i].H; *fmt = copies[i].fmt;
-        return copies[i].v;
+    int i = -1, old = 0;
+    for (int j = 0; j < COPIES; j++) {
+        if (copies[j].v && cnote[j].at == at) i = j;
+        if (copies[old].v && (!copies[j].v || cnote[j].used < cnote[old].used)) old = j;
     }
-    return NULL;
+    if (i < 0) i = old;
+    Copied *c = &copies[i];
+    ID3D11ShaderResourceView *none[8] = {NULL};
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, none);
+    if (c->v && (cnote[i].W != W || cnote[i].H != H)) {
+        ID3D11ShaderResourceView_Release(c->v); ID3D11RenderTargetView_Release(c->r); ID3D11Texture2D_Release(c->t);
+        memset(c, 0, sizeof *c); memset(&cnote[i], 0, sizeof cnote[i]);
+    }
+    if (!c->v) {
+        if (!make_tex(W * S, H * S, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &c->t)) return -1;
+        if (wrong(ID3D11Device_CreateShaderResourceView(D, RES(c->t), NULL, &c->v)) || wrong(ID3D11Device_CreateRenderTargetView(D, RES(c->t), NULL, &c->r))) { c->v = NULL; return -1; }
+        cnote[i].W = W; cnote[i].H = H;
+    }
+    cnote[i].at = at; cnote[i].used = (int)turn;
+    return i;
+}
+static void copy_draw(int i, ID3D11ShaderResourceView *from)   /* (rest: what to copy) */
+{
+    to_quad(ps_copy, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(X, 1, &copies[i].r, NULL);
+    ID3D11ShaderResourceView *in[2] = {from, ez_v};
+    ID3D11DeviceContext_PSSetShaderResources(X, 0, 2, in);
+    ID3D11DeviceContext_OMSetBlendState(X, mask_of(15), NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(0), 0);
+    view(cnote[i].W * S, cnote[i].H * S);
+    ID3D11DeviceContext_Draw(X, 3, 0);
+}
+void *gpu_copied(uint32_t at, uint32_t stride, int h, int *W, int *H, int *fmt)
+{
+    if (gpu_vk) return vkr_copied(at, stride, h, W, H, fmt);
+    int big, y = 0, i = copy_find(cnote, COPIES, at, stride, h, &big, &y);
+    if (big >= 0) {                                       /* a part of a bigger copy: its rows, as they are */
+        cnote[big].used = (int)turn;
+        const int p = copy_room(at, cnote[big].W, h);
+        if (p >= 0) {
+            i = p;
+            cnote[i].fmt = cnote[big].fmt; cnote[i].stride = stride; cnote[i].bh = cnote[big].bh; cnote[i].made = cnote[big].made; cnote[i].part = 1;
+            memset(rest, 0, sizeof rest);
+            rest[1] = y * S; rest[2] = S; rest[5] = 64; rest[7] = 1; rest[8] = 6; rest[10] = cnote[i].W; rest[11] = h;
+            ((float *)rest)[12] = 1;
+            copy_draw(i, copies[big].v);
+        }
+    }
+    if (i < 0) return NULL;
+    cnote[i].used = (int)turn; *W = cnote[i].W; *H = cnote[i].H; *fmt = cnote[i].fmt;
+    return copies[i].v;
 }
 void gpu_copy(const GpuCopy *k)
 {
     if (gpu_vk) { vkr_copy(k); return; }
     ms_resolve();
-    Copied *c = NULL, *old = &copies[0];
-    for (int i = 0; i < COPIES; i++) {
-        if (copies[i].v && copies[i].at == k->dst) c = &copies[i];
-        if (old->v && (!copies[i].v || copies[i].used < old->used)) old = &copies[i];
-    }
-    if (!c) c = old;
-    ID3D11ShaderResourceView *none[8] = {NULL};
-    ID3D11DeviceContext_PSSetShaderResources(X, 0, 8, none);
-    if (c->v && (c->W != k->W || c->H != k->H)) {
-        ID3D11ShaderResourceView_Release(c->v); ID3D11RenderTargetView_Release(c->r); ID3D11Texture2D_Release(c->t);
-        memset(c, 0, sizeof *c);
-    }
-    if (!c->v) {
-        c->W = k->W; c->H = k->H;
-        if (!make_tex(k->W * S, k->H * S, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, &c->t)) return;
-        if (wrong(ID3D11Device_CreateShaderResourceView(D, RES(c->t), NULL, &c->v)) || wrong(ID3D11Device_CreateRenderTargetView(D, RES(c->t), NULL, &c->r))) { c->v = NULL; return; }
-    }
-    c->at = k->dst; c->fmt = k->fmt; c->used = turn;
+    const int c = copy_room(k->dst, k->W, k->H);
+    if (c < 0) return;
+    cnote[c].fmt = k->fmt; cnote[c].stride = k->stride; cnote[c].bh = k->bh; cnote[c].made = ++copies_made; cnote[c].part = 0;
     memset(rest, 0, sizeof rest);
     rest[0] = k->x0 * S; rest[1] = k->y0 * S; rest[2] = S; rest[3] = k->half;
     rest[4] = k->filt[0]; rest[5] = k->filt[1]; rest[6] = k->filt[2]; rest[7] = k->pixfmt;
     rest[8] = k->fmt; rest[9] = k->inten; rest[10] = k->W; rest[11] = k->H;
     ((float *)rest)[12] = k->gamma;
-    to_quad(ps_copy, 0);
-    ID3D11DeviceContext_OMSetRenderTargets(X, 1, &c->r, NULL);
-    ID3D11ShaderResourceView *in[2] = {ec_v, ez_v};
-    ID3D11DeviceContext_PSSetShaderResources(X, 0, 2, in);
-    ID3D11DeviceContext_OMSetBlendState(X, mask_of(15), NULL, 0xFFFFFFFFu);
-    ID3D11DeviceContext_OMSetDepthStencilState(X, depth_of(0), 0);
-    view(k->W * S, k->H * S);
-    ID3D11DeviceContext_Draw(X, 3, 0);
+    copy_draw(c, ec_v);
 }
 static Kept *place(uint64_t key)
 {
@@ -8631,14 +8699,14 @@ static void *gpu_texture(const GxTex *t, float *part)     /* the card's copy of 
     if (t->copied) {
         int W, H, fmt;
         static const int8_t like[13] = {0, 1, 2, 3, 4, 5, 6, 1, 1, 1, 1, 3, 3};
-        void *v = gpu_copied(t->own, &W, &H, &fmt);
+        void *v = gpu_copied(t->own, (uint32_t)t->bpr * (uint32_t)t->bb, t->h, &W, &H, &fmt);
         if (v) {
             if (t->fmt >= 8 && t->fmt <= 10) gpu_odd[3]++;
             else if (like[fmt] != t->fmt) gpu_odd[2]++;
             if (t->w != W || t->h != H) { gpu_odd[1]++; part[0] = (float)t->w / (float)W; part[1] = (float)t->h / (float)H; }
             return v;
         }
-        gpu_odd[0]++;                                     /* (made before the card took over, or a part of a bigger copy) */
+        gpu_odd[0]++;                                     /* (made before the card took over) */
     }
     uint64_t key;
     int w = t->w, h = t->h;
@@ -8757,6 +8825,7 @@ static void gpu_do_copy(const GxCopy *k)
     c.pixfmt = (int)k->pixfmt; c.gamma = gam[(k->val >> 7) & 3];
     c.inten = (int)(k->val >> 15) & 1 && k->pixfmt != 3 && (c.fmt <= 3 || c.fmt == 8);
     memcpy(c.filt, k->filt, sizeof c.filt);
+    c.stride = stride; c.bh = bh;
     gpu_copy(&c);
 }
 /* New textures, unpacked on other cores first. The card's drawing thread used to unpack each new texture itself, one
