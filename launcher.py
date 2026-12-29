@@ -293,7 +293,7 @@ def bar(done, total, what, t0):
 
 
 def magnaguard():
-    """The MagnaGuard's fighter packs (F6 in the game), made from your own disc. Only when they are missing or their maker is newer."""
+    """The MagnaGuard's files (he has his own place in the character select screen), made from your own disc. Only when they are missing or their maker is newer."""
     maker, out = os.path.join(os.path.dirname(TRANSLATOR), "magnaguard.py"), J("native_magnaguard.bin")
     if not os.path.isfile(maker) or not os.path.isfile(os.path.join(DISC, "files", "data_wi.rkv")):
         return
@@ -306,7 +306,7 @@ def magnaguard():
         spec.loader.exec_module(m)
         m.make(os.path.join(DISC, "files"), out, say)
     except Exception as e:                   # (the game works without them)
-        say(f"    That didn't work ({e}). F6 stays off.")
+        say(f"    That didn't work ({e}). The game runs without the MagnaGuard.")
 
 
 def build(clean=False):

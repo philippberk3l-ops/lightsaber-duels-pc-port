@@ -1,18 +1,25 @@
-"""Test: the MagnaGuard as a full fighter in Anakin's place.
+"""Test: the MagnaGuard as a fighter of his own, with his own place in the character select screen.
 
-Reads your own disc (files/data_wi.rkv) and writes native_magnaguard.bin beside the game: one ready-made fighter pack
-per Anakin costume. The game lays it over the real pack while F6 is on; nothing on the disc is changed, and nothing
+Reads your own disc (files/data_wi.rkv) and writes native_magnaguard.bin beside the game: new files for the game's big archive,
+and a new table of contents that names them. The game sees them while it reads; nothing on the disc is changed, and nothing
 from the game is part of this file.
 
-What is his own: the body, the staff, and every move that MOVES below names. What is borrowed: all other moves are
-Anakin's, bone by bone (both skeletons use the same bone names and the same T-pose, so the turns fit as they are).
+What is his own: the body, the staff, every move that MOVES below names, his pictures (drawn here from his own model), his
+pack, his weapon and his entry in the game's lists. What is borrowed: all other moves are Anakin's, bone by bone (both
+skeletons use the same bone names and the same T-pose, so the turns fit as they are), and so is his strength.
+His sounds: droid steps from the game itself; voice and staff from the mod Movie Duels, if it is on this PC (only read, never copied here).
 """
+import array
 import math
 import os
+import re
+import shutil
 import struct
+import subprocess
+import zipfile
 import zlib
 
-ANA, MAG, WEAPON = "ANA_Anakin", "MAG_MagnaGuard", "W001_AnakinSaber"
+ANA, MAG, WEAPON, STAFFW = "ANA_Anakin", "MAG_MagnaGuard", "W001_AnakinSaber", "W022_MagnaGuardStaff"
 ONE = 16383.0
 
 
@@ -30,7 +37,7 @@ class Rkv:
         meta = struct.unpack_from("<I", h, 0x14)[0]
         self.f.seek(meta)
         d = self.f.read(n * 20 + nl)
-        self.e = {}
+        self.e, self.table = {}, (meta, n, d)
         for i in range(n):
             nm, _, size, off, crc = struct.unpack_from("<5I", d, i * 20)
             q = n * 20 + nm
@@ -177,9 +184,10 @@ class Bbi:
         self.by = {m["name"]: m for m in self.moves}
 
 
-def write_bbi(ana, change):
-    """Anakin's list, exactly as long as before (the game reads no more than that), with the moves in `change` pointing somewhere else."""
+def write_bbi(ana, change, name):
+    """Anakin's list, exactly as long as before, with the moves in `change` pointing somewhere else."""
     b, words = bytearray(ana.b), {}
+    b[:32] = name.encode().ljust(32, b"\0")
     at = first = 0x48 + 48 * len(ana.moves)
     rows, end = [], max(struct.unpack_from(">I", ana.b, 0x48 + 48 * m["i"] + 32)[0] for m in ana.moves)
     for m in ana.moves:
@@ -387,77 +395,537 @@ class Bni:
     def value(self, i): return struct.unpack_from(">H", self.b, self.values + 2 * i)[0]
 
 
-def settings(b, weapon_name):
-    """Two purple blades for this weapon: pieces of the file to look for in the game's memory, and what to put there."""
-    t, out = Bni(b), []
-    colour = name = None
-    for i in range(1, t.n):
-        count, _, nm, v = t.node(i)
-        if count == 1 and t.word(nm) == "model" and t.word(t.value(v)) == weapon_name:
-            top = i
-            break
-    else:
-        raise ValueError("the weapon is not in the game's list")
-    at = {}
-    for i in range(top + 1, top + 7):
-        at.setdefault(t.word(t.node(i)[2]), i)
-    glow, blade = t.node(at["lightSaberGlowColor"])[3], at["bladeMatName"]
-    find = {}                                             # words that are there already
-    o = t.words
-    while o < len(b) and len(find) < 4:
-        w = text(b, o)
-        if (o - t.words) % 4 == 0 and w in ("0.6", "0.25", "1.0", "2"):
-            find.setdefault(w, (o - t.words) // 4)
-        o += 4
-    def change(o, new, before=0, after=0):                # with enough around it to be the only one
-        old = b[o - before:o + len(new) + after]
-        if b.count(old) != 1:
-            raise ValueError("not the only one")
-        out.append((old, b[o - before:o] + new + b[o + len(new):o + len(new) + after]))
-    change(t.values + 2 * glow, struct.pack(">3H", *(find[x] for x in ("0.6", "0.25", "1.0"))), 12, 2)
-    spare = "a001_PCJedi_UnleashedFX"                     # a leftover from another game of theirs: its place is long enough for a new word
-    w = b.index(spare.encode() + b"\0")
-    change(w, b"numBlades\0", 0, 14)
-    change(0x44 + 16 * blade + 4, struct.pack(">H", (w - t.words) // 4), 4, 6)
-    change(t.values + 2 * t.node(blade)[3], struct.pack(">H", find["2"]), 0, 14)
+def grown(b, more):
+    """The same file with new settings behind the old ones. Nothing moves: the game finds sections by a sorted list of names.
+    `more` gets a Grow and does the changes."""
+    g = Grow(b)
+    more(g)
+    return g.bytes()
+
+
+class Grow(Bni):
+    def __init__(self, b):
+        super().__init__(b)
+        self.nodes = [b[0x44 + 16 * i:0x54 + 16 * i] for i in range(self.n)]
+        t1, n1, t2, n2 = struct.unpack_from(">4I", b, 0x34)
+        self.vals = list(struct.unpack_from(">%dH" % ((self.words - self.values) // 2), b, self.values))
+        self.text = bytearray(b[self.words:t1 + 0x44 if n1 or n2 else len(b)])
+        self.hash = struct.unpack_from(">%dH" % n1, b, t1 + 0x44)
+        self.sort = list(struct.unpack_from(">%dH" % n2, b, t2 + 0x44))
+        self.new, self.top = {}, []
+
+    def add_word(self, w):
+        if w not in self.new:
+            self.text += b"\0" * (-len(self.text) % 4)
+            self.new[w] = len(self.text) // 4
+            self.text += w.encode() + b"\0"
+        return self.new[w]
+
+    def child(self, i): return struct.unpack_from(">H", self.nodes[i], 8)[0]
+    def key(self, i): return self.word(self.node(i)[2]) if self.node(i)[2] != 0xFFFF and self.node(i)[0] != 0xFFFF else None
+    def all(self, i): return [self.word(self.value(self.node(i)[3] + k)) for k in range(self.node(i)[0])]
+
+    def section(self, name):
+        """The settings in [name]: their numbers."""
+        i = next(i for i in range(self.n) if self.node(i)[1] != 0xFFFF and self.node(i)[2] == 0xFFFF and self.node(i)[0] == 0 and self.word(self.node(i)[1]) == name)
+        return self.run(i + 1)
+
+    def run(self, i):
+        """The settings from i on, until something else begins."""
+        out = []
+        while self.node(i)[0] != 0xFFFF and self.node(i)[1] == 0xFFFF:
+            out.append(i)
+            i += 1
+        return out
+
+    def setting(self, name, values, child=0xFFFF):
+        at = len(self.vals)
+        self.vals += [self.add_word(v) for v in values]
+        return struct.pack(">6H", len(values), 0xFFFF, self.add_word(name), at, child, 0xFFFF) + bytes(4)
+
+    def put(self, nodes):
+        """A new list of settings behind all others: where it begins."""
+        at = len(self.nodes)
+        self.nodes += nodes + [struct.pack(">H", 0xFFFF) + bytes(14)]
+        return at
+
+    def changed(self, i, **new):
+        """The settings with the numbers i, some with new values, None = without it."""
+        out, new = [], dict(new)
+        for k in i:
+            if self.key(k) in new:
+                v = new.pop(self.key(k))
+                if v is not None:
+                    out.append(self.setting(self.key(k), v))
+            else:
+                out.append(self.nodes[k])
+        return out + [self.setting(k, v) for k, v in new.items() if v is not None]
+
+    def add_section(self, name, nodes):
+        self.top.append((name, self.put([struct.pack(">6H", 0, self.add_word(name), 0xFFFF, 0, 0xFFFF, 0xFFFF) + bytes(4)] + nodes)))
+
+    def bytes(self):
+        if self.top and not self.sort:
+            raise ValueError("a file without a list of its sections")
+        named = {i: self.word(self.node(i)[1]).lower() for i in self.sort}
+        for name, i in self.top:
+            named[i] = name.lower()
+        order = sorted(named, key=lambda i: named[i])
+        if [i for i in order if i in set(self.sort)] != self.sort:
+            order = list(self.sort)                       # their order is another one: put each new one where it belongs
+            for name, i in self.top:
+                k = next((k for k, j in enumerate(order) if named[j] > name.lower()), len(order))
+                order.insert(k, i)
+        if max(len(self.nodes), len(self.vals)) > 65535:
+            raise ValueError("too many settings")
+        nodes, vals = b"".join(self.nodes), struct.pack(">%dH" % len(self.vals), *self.vals)
+        words = bytes(self.text) + b"\0" * (len(self.text) & 1)
+        a = len(nodes)
+        w = a + len(vals)
+        t1 = w + len(words)
+        t2 = t1 + 2 * len(self.hash)
+        head = bytearray(self.b[:0x44])
+        struct.pack_into(">8I", head, 0x24, len(self.nodes), t2 + 2 * len(order), w, a, t1, len(self.hash), t2, len(order))
+        return bytes(head) + nodes + vals + words + struct.pack(">%dH" % len(self.hash), *self.hash) + struct.pack(">%dH" % len(order), *order)
+
+
+def new_model(g):
+    """Him and his staff in the game's list of models: like Anakin, but with files of his own; two purple blades."""
+    me = g.changed(g.section(ANA), **{"alias": ["a001_PCJedi"], "modelName": [MAG], "animScriptName": [MAG], "RightHandWeapon": [STAFFW],
+                                      "jediIniName": [MAG], "characterAIIniName": [MAG], "*KDCloth": None,
+                                      "FlinchSound": ["MagGrdFlinch"], "GruntSound": ["MagGrdGrunt"], "HeavyGruntSound": ["MagGrdHeavyGrunt"]})
+    g.add_section(MAG, me)
+    for c in range(2, 6):                                 # the game asks for five costumes of everybody
+        g.add_section(MAG + str(c), g.changed([], alias=[MAG]))
+    g.add_section(STAFFW, g.changed(g.section(WEAPON), model=[STAFFW], lightSaberGlowColor=["0.6", "0.25", "1.0", "1.0"], numBlades=["2"],
+                                    HumSound=["MagGrdHum"], OnSound=["MagGrdSaberOn"], OffSound=["MagGrdSaberOff"]))
+
+
+CODE, PLACE = "mag", ("409.0", "140.0", "0.0")            # beside the droids and Dooku
+
+
+def new_select(g):
+    """One more button in the character select screen: like the one of Grievous, with his picture."""
+    ids = {g.all(i)[0].lower(): i for i in range(g.n) if g.key(i) == "id" and g.all(i)}
+    geg, group = g.run(ids["geg_button"]), ids["buttons"]
+    kids = []
+    for i in geg:
+        if g.key(i) != "UIImage":
+            continue
+        pic = g.run(g.child(i))
+        if g.all(next(k for k in pic if g.key(k) == "texture"))[0].lower() == "ui_player_geg_ca":
+            kids.append(g.setting("UIImage", [], g.put(g.changed(pic, texture=["ui_player_mag_CA"]))))
+        else:
+            kids.append(g.nodes[i])
+    mine = [n for i, n in zip(geg, g.changed(geg, id=["MAG_Button"], position=PLACE, characterCode=[CODE],
+            unlockableScript=["if (getgamemode multiplayer) (isanyunlocked Char_ANA Char_ANA2 Char_ANA3 Char_ANA4 Char_ANA5) (isunlocked Char_MAG)"]))
+            if g.key(i) != "UIImage"]
+    button = g.setting("PlayerSelectButton", [], g.put(mine + kids))
+    all_ = g.run(group)
+    last = max(k for k, i in enumerate(all_) if g.key(i) == "PlayerSelectButton")
+    at = g.put([g.nodes[i] for i in all_[:last + 1]] + [button] + [g.nodes[i] for i in all_[last + 1:]])
+    up = [i for i in range(g.n) if g.node(i)[0] != 0xFFFF and g.child(i) == group]
+    if len(up) != 1:
+        raise ValueError("the list of buttons isn't where expected")
+    g.nodes[up[0]] = g.nodes[up[0]][:8] + struct.pack(">H", at) + g.nodes[up[0]][10:]
+
+
+# ---------------------------------------------------------------- his pictures: drawn from his own model
+
+def picture(t):
+    """A picture of the game with four colours for each 4x4 points: width, height, a function for the colour of a point."""
+    kind, w, h = struct.unpack_from(">3I", t, 0)
+    if kind != 0x4C:
+        raise ValueError("another kind of picture than expected")
+    rgb = lambda c: ((c >> 11) * 255 // 31, (c >> 5 & 63) * 255 // 63, (c & 31) * 255 // 31)
+    def at(x, y):
+        x, y = x % w, y % h
+        o = 32 + 32 * (y // 8 * (w // 8) + x // 8) + 8 * ((y >> 2 & 1) * 2 + (x >> 2 & 1))
+        a, b, bits = struct.unpack_from(">HHI", t, o)
+        k = bits >> (30 - 2 * ((y & 3) * 4 + (x & 3))) & 3
+        p, q = rgb(a), rgb(b)
+        if k < 2: return q if k else p
+        if a > b: return tuple(((2, 1)[k - 2] * i + (1, 2)[k - 2] * j) // 3 for i, j in zip(p, q))
+        return tuple((i + j) // 2 for i, j in zip(p, q))
+    return w, h, at
+
+
+def bust(mdg, parts, tex, size, scale, middle, turn):
+    """His head and shoulders: size x size points, each (r, g, b) or None. Light from the upper left."""
+    tw, th, colour = tex
+    ca, sa = math.cos(turn), math.sin(turn)
+    out, deep = [None] * (size * size), [-1e9] * (size * size)
+    for o in parts:
+        dl, _, po, uv = part(mdg, o)[1]
+        at = 0
+        while at < len(dl) and dl[at] == 0x98:
+            n = struct.unpack_from(">H", dl, at + 1)[0]
+            v = [struct.unpack_from(">HbbbHH", dl, at + 3 + 9 * k) for k in range(n)]
+            at += 3 + 9 * n
+            pts = []
+            for p, nx, ny, nz, _, t in v:
+                x, y, z = struct.unpack_from(">3f", po, 20 * p)
+                s, u = struct.unpack_from(">2h", uv, 4 * t)
+                nx, nz = (nx * ca + nz * sa) / 64, (nz * ca - nx * sa) / 64
+                light = 0.42 + 0.75 * max(0.0, -0.4 * nx + 0.5 * ny / 64 + 0.76 * nz)
+                pts.append((((x * ca + z * sa) - middle[0]) * scale + size / 2, size / 2 - (y - middle[1]) * scale, z * ca - x * sa, light, s / 4096 * tw, u / 4096 * th))
+            for k in range(n - 2):
+                a, b, c = pts[k:k + 3]
+                d = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+                if abs(d) < 1e-9:
+                    continue
+                for y in range(max(0, int(min(a[1], b[1], c[1]))), min(size, int(max(a[1], b[1], c[1])) + 2)):
+                    for x in range(max(0, int(min(a[0], b[0], c[0]))), min(size, int(max(a[0], b[0], c[0])) + 2)):
+                        g = ((b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1])) / d
+                        f = ((x - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (y - a[1])) / d
+                        e = 1 - f - g
+                        if e < -1e-6 or f < -1e-6 or g < -1e-6:
+                            continue
+                        z = e * a[2] + f * b[2] + g * c[2]
+                        if z > deep[y * size + x]:
+                            m = [e * i + f * j + g * q for i, j, q in zip(a[3:], b[3:], c[3:])]
+                            deep[y * size + x] = z
+                            out[y * size + x] = tuple(min(255, int(q * m[0] * 1.25)) for q in colour(int(m[1]), int(m[2])))
     return out
 
 
-# ---------------------------------------------------------------- the pack
+def inside(x, y, r, tall):
+    """How far inside a hexagon around 0,0 (points): tall = with a corner above."""
+    x, y = abs(x), abs(y)
+    if tall: x, y = y, x
+    s = math.sqrt(3) / 2
+    return r * s - max(y, x * s + y * 0.5)
 
-def pack(old, parts, drop):
-    """A new pack of the same size: the parts keep the sizes and checksums of the ones they stand for in its table (the game
-    compares those with the big archive and else throws the part away), but lie where there is room."""
-    n, nl = struct.unpack_from("<II", old, 4)
-    meta = struct.unpack_from("<I", old, 0x14)[0]
-    ent, names = [struct.unpack_from("<5I", old, meta + 20 * i) for i in range(n)], old[meta + 20 * n:meta + 20 * n + nl]
-    out, rows, at = bytearray(len(old)), [], (meta + 20 * n + nl + 127) & ~127
-    out[:meta] = old[:meta]
-    left = dict(parts)
-    for nm, x, size, off, crc in sorted(ent, key=lambda e: e[3]):
-        s = names[nm:names.index(b"\0", nm)].decode("latin1").lower()
-        if s in drop:
+
+def framed(shot, size, w, h, tall, r, border, back):
+    """The shot in a hexagon with a border: w x h points (r, g, b, a), each the middle of what lies there in the shot."""
+    out, sy, sx = [], size / max(w, h), size / max(w, h)
+    for y in range(h):
+        for x in range(w):
+            c = [0.0] * 4
+            for j in range(3):
+                for i in range(3):
+                    fx, fy = (x + (i + 0.5) / 3) - w / 2, (y + (j + 0.5) / 3) - h / 2
+                    deep = inside(fx, fy, r, tall)
+                    if deep <= 0:
+                        continue
+                    if deep < border:
+                        q = (244, 246, 250) if tall else (38, 42, 60)
+                    else:
+                        q = shot[min(size - 1, int(size / 2 + fy * sy)) * size + min(size - 1, int(size / 2 + fx * sx))] or tuple(int(k * (0.55 + 0.45 * fy / h)) for k in back)
+                    for k in range(3): c[k] += q[k]
+                    c[3] += 1
+            out.append(tuple(int(k / c[3]) for k in c[:3]) + (int(c[3] * 255 / 9),) if c[3] else (127, 127, 127, 0))
+    return out
+
+
+def small_blocks(px, w, h):
+    """4x4 points in 8 bytes: two colours and the steps between (px: r, g, b)."""
+    out = bytearray()
+    for y in range(0, h, 8):
+        for x in range(0, w, 8):
+            for q in range(4):
+                p = [px[min(h - 1, y + (q >> 1) * 4 + k // 4) * w + min(w - 1, x + (q & 1) * 4 + k % 4)] for k in range(16)]
+                lum = [2 * c[0] + 5 * c[1] + c[2] for c in p]
+                a, b = p[lum.index(max(lum))], p[lum.index(min(lum))]
+                i, j = (c[0] >> 3 << 11 | c[1] >> 2 << 5 | c[2] >> 3 for c in (a, b))
+                if i < j: i, j, a, b = j, i, b, a
+                bits = 0
+                if i != j:
+                    pal = [a, b, tuple((2 * s + t) // 3 for s, t in zip(a, b)), tuple((s + 2 * t) // 3 for s, t in zip(a, b))]
+                    for c in p:
+                        bits = bits << 2 | min(range(4), key=lambda k: sum((s - t) ** 2 for s, t in zip(pal[k], c)))
+                out += struct.pack(">HHI", i, j, bits)
+    return bytes(out)
+
+
+def tex_ca(px, w, h):
+    """The game's kind of picture for the screens: the colours, then a second picture that says where one can see through."""
+    a, b = small_blocks([c[:3] for c in px], w, h), small_blocks([(c[3],) * 3 for c in px], w, h)
+    return struct.pack(">8I", 0x4C, w, h, len(a), 0, 0, 0x10, 0) + a + struct.pack(">8I", 0x4C, w, h, len(b), 0, 0, 0, 0) + b
+
+
+def tex_full(px, w, h, small):
+    """... and the kind with 4 bytes for each point, with `small` smaller copies behind it."""
+    out = bytearray()
+    for k in range(small + 1):
+        for y in range(0, h, 4):
+            for x in range(0, w, 4):
+                p = [px[min(h - 1, y + i // 4) * w + min(w - 1, x + i % 4)] for i in range(16)]
+                out += b"".join(bytes((c[3], c[0])) for c in p) + b"".join(bytes(c[1:3]) for c in p)
+        half = lambda x, y: tuple(sum(px[(2 * y + j) * w + 2 * x + i][c] for i in (0, 1) for j in (0, 1)) // 4 for c in range(4))
+        w0, h0 = w // 2, h // 2
+        px, w, h = [half(x, y) for y in range(h0) for x in range(w0)], w0, h0
+    w, h = w << small + 1, h << small + 1
+    return struct.pack(">8I", 0, w, h, len(out), 0, small << 16, 0, 0) + bytes(out)
+
+
+# ---------------------------------------------------------------- packs, and the archive's new table
+
+# ---------------------------------------------------------------- his sounds: the game's own droid sounds, voice and staff from Movie Duels
+
+MD = r"steamapps\common\Jedi Academy\GameData\MD"         # a mod for Jedi Academy; only read, and only if it is on this PC
+VOICE, POLE = ("MD_Models_PT.pk3", "sound/chars/magnaguard/misc/"), ("MD_Hilts.pk3", "sound/weapons/electrostaff/")
+FROM_MD = {"flinch01": (VOICE, "pushed1"), "flinch02": (VOICE, "pushed2"), "flinch03": (VOICE, "pushed3"), "flinch04": (VOICE, "choke1"),
+           "grunt01": (VOICE, "combat1"), "grunt02": (VOICE, "combat2"), "grunt03": (VOICE, "combat3"),
+           "heavy01": (VOICE, "anger1"), "heavy02": (VOICE, "anger2"), "death01": (VOICE, "death1"), "death02": (VOICE, "death2"), "death03": (VOICE, "death3"),
+           "jump": (VOICE, "jump1"), "swing01": (POLE, "swing1"), "swing02": (POLE, "swing2"), "spin": (POLE, "spin"), "hit": (POLE, "hit"),
+           "block01": (POLE, "block1"), "block02": (POLE, "block2"), "block03": (POLE, "block3"), "block04": (POLE, "block4"),
+           "bounce01": (POLE, "bounce1"), "bounce02": (POLE, "bounce2"), "hum": (POLE, "hum")}
+FROM_GAME = {"sfx_GEG_GeneralGrievous.gsb": ("cwfx_batdroid_step1", "cwfx_batdroid_step2", "cwfx_batdroid_step3", "cwfx_batdroid_step4", "cwfx_gonk_droid_frag03"),
+             "sfx_B2_Chunk_Env.gsb": ("cwfx_bd_frag02", "cwfx_bd_frag03"),
+             "sfx_ANA_Anakin.gsb": ("cwfx_evade_roll_02", "cwfx_evade_roll_03", "cwfx_force_dash_01", "cwfx_force_jump_01")}
+OWN = "cwfx_MGP_"
+SWINGS = ("swing01", "swing02")
+# event: (loudness, near, far, lowest, highest pitch, sounds); the names are as long as Anakin's, so his list of moves only needs other letters
+EVENTS = {
+    "MagGrdStepLeft": (204, 0, 5000, 0.80, 0.85, ("cwfx_batdroid_step1", "cwfx_batdroid_step3")),
+    "MagGrdStepRight": (204, 0, 5000, 0.80, 0.85, ("cwfx_batdroid_step2", "cwfx_batdroid_step4")),
+    "MagGrdJump": (200, 0, 4000, 0.95, 1.05, ("jump",)),
+    "MagGrdLand": (220, 0, 5000, 0.92, 0.98, ("cwfx_gonk_droid_frag03",)),
+    "MagGrdFall": (220, 0, 5000, 0.95, 1.05, ("cwfx_bd_frag02", "cwfx_bd_frag03")),
+    "MagGrdFlinch": (255, 0, 4000, 0.97, 1.03, ("flinch01", "flinch02", "flinch03", "flinch04")),
+    "MagGrdGrunt": (230, 0, 4000, 0.97, 1.03, ("grunt01:0.12", "grunt02:0.12", "grunt03:0.12")),
+    "MagGrdHeavyGrunt": (255, 0, 4000, 0.97, 1.03, ("heavy01:0.4", "heavy02:0.4")),
+    "MagGrdDeath": (255, 0, 5000, 1.0, 1.0, ("death01", "death02", "death03")),
+    "MagGrdSaberOn": (230, 0, 4000, 1.0, 1.0, ("bounce01",)),
+    "MagGrdSaberOff": (200, 0, 4000, 0.8, 0.8, ("bounce02",)),
+    "MagGrdSaberStrikeHoz": (255, 5000, 10000, 0.92, 1.08, SWINGS),
+    "MagGrdSaberStrikeVert": (255, 5000, 10000, 0.92, 1.08, ("spin", "swing02")),
+    "MagGrdSaberReturnIdle": (110, 4000, 9000, 0.75, 0.90, SWINGS),
+    "MagGrdSaberStrikeSpecial": (255, 5000, 10000, 0.88, 1.0, ("swing01", "spin")),
+    "MagGrdSaberStab": (255, 5000, 10000, 1.05, 1.15, ("swing01",)),
+    "MagGrdSlide": (255, 0, 4000, 0.95, 1.05, ("cwfx_hero_slide",)),
+    "MagGrdSpin": (204, 3000, 7000, 0.95, 0.95, ("cwfx_evade_roll_02", "cwfx_evade_roll_03")),
+    "MagGrdForceJump": (255, 3000, 7000, 0.95, 1.05, ("cwfx_force_jump_01",)),
+    "MagGrdForceDash": (255, 3000, 7000, 0.95, 1.05, ("cwfx_force_dash_01",)),
+    "MagGrdHum": (90, 0, 5000, 1.0, 1.0, ("hum",)),
+    # dol2c.py plays these in place of the lightsabers' LS...: his hits, and whatever meets his staff
+    "MGPImpact": (255, 0, 8000, 0.92, 1.08, ("hit",)),
+    "MGPBlockAttack": (255, 0, 5000, 0.94, 1.06, ("block01", "block02", "block03", "block04")),
+    "MGPDeflect": (200, 0, 5500, 0.94, 1.06, ("bounce01", "bounce02")),
+}
+INSTEAD = {"swing01": "cwfx_LS_hoz_strike01", "swing02": "cwfx_LS_hoz_strike02", "spin": "cwfx_LS_special_attk01", "hum": "cwfx_LS_1_lp",
+           "hit": "cwfx_LS_hit1", "block01": "cwfx_LS_clash_2", "bounce01": "cwfx_LS_deflect_1"}      # without Movie Duels: no voice at all
+
+
+def md_folder():
+    roots = [os.path.join(os.environ.get(k, ""), "Steam") for k in ("ProgramFiles(x86)", "ProgramFiles")]
+    for root in list(roots):
+        try:
+            with open(os.path.join(root, "steamapps", "libraryfolders.vdf"), encoding="utf-8", errors="replace") as f:
+                roots += [x.replace("\\\\", "\\") for x in re.findall(r'"path"\s+"([^"]+)"', f.read())]
+        except OSError:
+            pass
+    return next((os.path.join(x, MD) for x in roots if os.path.isfile(os.path.join(x, MD, VOICE[0]))), None)
+
+
+RATE = 24000
+
+
+def md_sounds(say):
+    """{name: samples}, without the silence around them, all about as loud as the game's."""
+    where, tool = md_folder(), shutil.which("ffmpeg")
+    if not where or not tool:
+        say("no Movie Duels or no ffmpeg on this PC: he has no voice, and the staff sounds like a lightsaber")
+        return {}
+    out, books = {}, {}
+    for name, ((pk, path), nm) in FROM_MD.items():
+        try:
+            if pk not in books:
+                z = books[pk] = zipfile.ZipFile(os.path.join(where, pk))
+                z.by = {i.filename.lower(): i for i in z.infolist()}
+            z = books[pk]
+            info = next(z.by[path + nm + e] for e in (".wav", ".mp3") if path + nm + e in z.by)
+            raw = subprocess.run([tool, "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", str(RATE), "pipe:1"], input=z.read(info), capture_output=True,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        except (OSError, StopIteration, zipfile.BadZipFile) as e:
+            say("without %s: %r" % (nm, e))
             continue
-        d = left.pop(s, None)
-        if d is None:
-            d = old[off:off + size]
-        if len(d) > size:                                 # it reads as much as the table says
-            raise ValueError("%s is too long: %d of %d" % (s, len(d), size))
-        if at + len(d) > len(old):
-            raise ValueError("the pack is full")
-        out[at:at + len(d)] = d
-        rows.append((nm, x, size, at, crc))
-        at = (at + max(len(d), size if s not in parts else 0) + 63) & ~31
-    if left:
-        raise ValueError("not in the pack: %s" % ", ".join(left))
-    order = {e[0]: i for i, e in enumerate(ent)}
-    rows.sort(key=lambda e: order[e[0]])
-    k = len(rows)                                         # fewer entries: the names move up, so the table stays in one piece
-    struct.pack_into("<I", out, 4, k)
-    for i, e in enumerate(rows):
-        struct.pack_into("<5I", out, meta + 20 * i, *e)
-    out[meta + 20 * k:meta + 20 * k + nl] = names
-    return bytes(out), at
+        a = array.array("h", raw[:len(raw) & ~1])
+        top = max(map(abs, a), default=0)
+        if top < 100:
+            continue
+        if name != "hum":
+            loud = [i for i, x in enumerate(a) if abs(x) > top * 0.03]
+            a = a[max(0, loud[0] - 120):loud[-1] + 480]
+        power = math.sqrt(sum(x * x for x in a) / len(a))
+        k = min(27000 / top, (7000 if path == VOICE[1] else 9000) / power)
+        a = [int(x * k) for x in a]
+        if name == "hum":
+            a = a * 14                                    # whole blocks of 14 samples: it begins again without a click
+        else:
+            for i in range(min(400, len(a))):
+                a[-1 - i] = a[-1 - i] * i // 400
+        out[name] = a
+    return out
+
+
+def adpcm(a):
+    """The console's own format: 14 samples in 8 bytes. Returns (its 16 numbers, the bytes)."""
+    frames = [a[i:i + 14] + [0] * (14 - len(a[i:i + 14])) for i in range(0, len(a), 14)]
+    ways, last = [], [0, 0]
+    for f in frames:                                      # how does each block follow from the two samples before?
+        x = last + f
+        r = [sum(x[i] * x[i - d] for i in range(2, 16)) for d in (0, 1, 2)]
+        s11, s22, s12 = sum(x[i - 1] ** 2 for i in range(2, 16)), sum(x[i - 2] ** 2 for i in range(2, 16)), sum(x[i - 1] * x[i - 2] for i in range(2, 16))
+        det = s11 * s22 - s12 * s12
+        if det > 1e-3 * s11 * s22 and r[0]:
+            p, q = (r[1] * s22 - r[2] * s12) / det, (r[2] * s11 - r[1] * s12) / det
+            if abs(q) < 1 and abs(p) < 1 - q:
+                ways.append((p, q))
+        last = f[-2:]
+    ways.sort()
+    mid = [ways[(2 * k + 1) * len(ways) // 16] for k in range(8)] if len(ways) >= 8 else [(0, 0), (0.9, 0), (1.8, -0.85), (1.5, -0.6), (1.2, -0.3), (0.5, 0), (1.9, -0.92), (1, -0.5)]
+    for _ in range(6):                                    # the eight most useful ways
+        near = [[] for _ in mid]
+        for w in ways:
+            near[min(range(8), key=lambda k: (w[0] - mid[k][0]) ** 2 + (w[1] - mid[k][1]) ** 2)].append(w)
+        mid = [(sum(w[0] for w in n) / len(n), sum(w[1] for w in n) / len(n)) if n else m for n, m in zip(near, mid)]
+    coef = [(round(p * 2048), round(q * 2048)) for p, q in mid]
+    out, h1, h2 = bytearray(), 0, 0
+    for f in frames:
+        x = [h2, h1] + f
+        guess = sorted(range(8), key=lambda k: max(abs(x[i] * 2048 - coef[k][0] * x[i - 1] - coef[k][1] * x[i - 2]) for i in range(2, 16)))[:2]
+        best = None
+        for k in guess:
+            p, q = coef[k]
+            far = max(abs(x[i] * 2048 - p * x[i - 1] - q * x[i - 2]) for i in range(2, 16)) / 2048
+            s = 0
+            while s < 12 and far > 7.5 * (1 << s):
+                s += 1
+            for s in range(max(0, s - 1), min(12, s + 1) + 1):
+                a1, a2, err, ns = h1, h2, 0, []
+                for v in f:
+                    base = p * a1 + q * a2
+                    n = max(-8, min(7, round((v * 2048 - base) / (2048 << s))))
+                    y = max(-32768, min(32767, ((n << s) * 2048 + 1024 + base) >> 11))
+                    err += (v - y) ** 2
+                    ns.append(n & 15)
+                    a1, a2 = y, a1
+                if best is None or err < best[0]:
+                    best = (err, k << 4 | s, ns, a1, a2)
+        _, head, ns, h1, h2 = best
+        out.append(head)
+        out += bytes(ns[i] << 4 | ns[i + 1] for i in range(0, 14, 2))
+    return [v for c in coef for v in c], bytes(out)
+
+
+def sounds_in(b):
+    """A bank of sounds: {name: (its 96 bytes, its samples)}"""
+    n, out = u32(b, 4), {}
+    for i in range(n):
+        e = b[0x20 + 96 * i:0x80 + 96 * i]
+        at = 0x20 + 96 * n + u32(e, 32)
+        out[text(e, 0).lower()] = (e, b[at:at + u32(e, 40)])
+    return out
+
+
+def new_bank(r, md):
+    rows = []
+    for bank, names in FROM_GAME.items():
+        have = sounds_in(r.get(bank))
+        rows += [have[n.lower()] for n in names]
+    for name, a in md.items():
+        coef, d = adpcm(a)
+        e = (OWN + name).encode().ljust(32, b"\0") + struct.pack(">IIIHHBB16hHHhhHhh", 0, len(a), len(d), RATE, 0x80, 3, name == "hum", *coef, 0, d[0], 0, 0, d[0], 0, 0)
+        rows.append((e, d))
+    rows.sort(key=lambda q: text(q[0], 0).lower())
+    head, body = b"", bytearray()
+    for e, d in rows:
+        head += e[:32] + struct.pack(">I", len(body)) + e[36:]
+        body += pad(d, 32)
+    return struct.pack(">4sII", b"SB01", len(rows), len(body)).ljust(32, b"\0") + head + bytes(body)
+
+
+def new_sounds(md):
+    """The game reads this file from its first event to its end: his come last, without a gap."""
+    def more(g):
+        g.nodes.pop()
+        out = []
+        for name, (loud, near, far, low, high, what) in EVENTS.items():
+            what = [(w.split(":") + [""])[:2] for w in what]
+            what = [(w if w.startswith("cwfx_") else OWN + w if w in md else INSTEAD.get(w), c) for w, c in what]
+            what = [(w, c) for w, c in what if w] or [("silencio", "1")]
+            out += [g.setting("SoundEvent", [name]), g.setting("Volume", [str(loud)])] + ([g.setting("MinRange", [str(near)])] if near else [])
+            out += [g.setting("Range", [str(far)]), g.setting("Material", ["0", "MID_None"]), g.setting("MinPitch", ["%.2f" % low]), g.setting("MaxPitch", ["%.2f" % high])]
+            for w, c in what:
+                out += [g.setting("Sound", [w]), g.setting("Chance", [c or "%.2f" % (1 / len(what))])]
+        g.add_section("MagnaGuardPC", out)
+    return more
+
+
+def his_words(bbi):
+    """AnakinJump -> MagGrdJump: the names of the sounds in a list of moves."""
+    return re.sub(rb"(?<=\0)Anakin(?=[A-Z][A-Za-z]+\0)", b"MagGrd", bbi)
+
+
+def new_pack(like, parts):
+    """Files in one piece, with a table of their names: [(name, bytes)]. The game compares sizes and checksums with the big archive."""
+    parts = sorted(parts, key=lambda p: p[0].lower())
+    names, rows = b"", []
+    for nm, d in parts:
+        rows.append([len(names), 0, len(d), 0, zlib.crc32(d)])
+        names += nm.encode() + b"\0"
+    at = (0x80 + 20 * len(rows) + len(names) + 63) & ~31
+    body = bytearray()
+    for r, (_, d) in zip(rows, parts):
+        r[3] = at + len(body)
+        body += d + bytes(-len(d) % 32)
+    head = bytearray(like[:0x80])
+    struct.pack_into("<II", head, 4, len(rows), len(names))
+    top = bytes(head) + b"".join(struct.pack("<5I", *r) for r in rows) + names
+    return top + bytes(at - len(top)) + bytes(body)
+
+
+SPARE = "cap1_image"                                      # pictures of another game that nobody asks for: their place in the archive is used
+SPARES = tuple("cap%d_image" % k for k in range(1, 5))
+
+
+def new_table(r, files, same):
+    """files: {name: bytes}, new ones or in place of old ones; same: {new name: old name}. Returns [(place in the archive, bytes)]."""
+    meta, n, d = r.table
+    rows, name = [struct.unpack_from("<5I", d, 20 * i) for i in range(n)], lambda o: d[20 * n + o:d.index(b"\0", 20 * n + o)].decode("latin1")
+    ent = [[name(e[0]), name(e[1]) if e[1] else None, e[2], e[3], e[4]] for e in rows]
+    by, spare = {e[0].lower(): e for e in ent}, sorted((e for e in ent if e[0].lower().startswith(SPARE)), key=lambda e: e[3])
+    at, end = spare[0][3], spare[-1][3] + spare[-1][2]
+    if any(at <= e[3] < end and e not in spare for e in ent):
+        raise ValueError("something else lies between the spare pictures")
+    out, put, fresh = [], {}, []
+    for nm, b in files.items():
+        if b not in put:
+            put[b] = at
+            out.append((at, b))
+            at = (at + len(b) + 63) & ~31
+        e = by.get(nm.lower())
+        if e: e[2:] = len(b), put[b], zlib.crc32(b)
+        else: fresh.append([nm, None, len(b), put[b], zlib.crc32(b)])
+    if at > end:
+        raise ValueError("no room: %d bytes over" % (at - end))
+    fresh += [[nm, None] + by[old.lower()][2:] for nm, old in same.items()]
+    if len(fresh) > len(spare):
+        raise ValueError("more new files than spare names")
+    ent = [e for e in ent if e not in spare[:len(fresh)]] + fresh
+    for k, e in enumerate(e for e in ent if e[0].lower().startswith(SPARES)):    # shorter names for the rest of them: room for ours
+        e[0] = "cap_%x" % k
+    ent.sort(key=lambda e: e[0].lower())
+    if len({e[0].lower() for e in ent}) != n:
+        raise ValueError("a name twice")
+    where, names = {None: 0}, bytearray()
+    for e in ent:
+        where[e[0]] = len(names)
+        names += e[0].encode("latin1") + b"\0"
+    room = len(d) - 20 * n
+    if len(names) > room:
+        raise ValueError("the names don't fit: %d bytes over" % (len(names) - room))
+    head = b"".join(struct.pack("<5I", where[e[0]], where.get(e[1], 0), *e[2:]) for e in ent)
+    out.append((meta, head + bytes(names) + bytes(room - len(names))))
+    return out, at, end
+
+
+IDLE_ON = ("AttackIdle", 230, 269)
+SHOW = {"SelectionIdle01": IDLE_ON, "AttackIdle01": IDLE_ON, "AttackIdle_to_SelectionIdle": ("AttackIdle", 230, 269),   # in the character select screen
+        "SelectionIdle02": ("Victory_Pose", 2430, 2525), "Skin_Selection": ("Victory_Pose", 2430, 2525), "Intro_SaberOn_03": ("Victory_Pose", 2430, 2525)}
 
 
 def make(files, out, say=print):
@@ -468,39 +936,56 @@ def make(files, out, say=print):
     bones, frames, off = merge(ana, mag, spans)
     nm = u32(mag.raw, 0x14)
     anm, ang = write_anim(bones, frames, mag.raw[nm:], len(ana.raw))
-    bbi = write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off))
+    bbi = his_words(write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off), MAG))
     p = mag.by["z_A000_R_Prop1"]["head"]
     mdl, mdg = body(r.get(MAG + ".mdl"), p[:3]), r.get(MAG + ".mdg")
     say("moves %d + %d bytes (Anakin %d + %d), %d frames; list %d" % (len(anm), len(ang), len(r.get(ANA + ".anm")), len(r.get(ANA + ".ang")), frames, len(bbi)))
-    wm, wg = r.get(WEAPON + ".mdl"), r.get(WEAPON + ".mdg")
-    wm, wg = weapon(wm, wg, staff_line(mdl, mdg, p[:3]))
-    packs = []
-    for c in range(1, 6):
-        who = ANA + (str(c) if c > 1 else "")
-        if who.lower() + ".bpk" not in r.e:
-            continue
-        old = r.get(who + ".BPK")
-        n, nl = struct.unpack_from("<II", old, 4)
-        meta = struct.unpack_from("<I", old, 0x14)[0]
-        names = [x.decode("latin1").lower() for x in old[meta + 20 * n:meta + 20 * n + nl].split(b"\0") if x]
-        pick = lambda end: next(x for x in ((who + end).lower(), (ANA + end).lower()) if x in names)
-        parts = {pick(".anm"): anm, pick(".ang"): ang, pick(".bbi"): bbi, pick(".mdl"): mdl, pick(".mdg"): mdg,
-                 WEAPON.lower() + ".mdl": wm, WEAPON.lower() + ".mdg": wg}
-        drop = {x for x in names if x.endswith("_n.tex")}
-        new, used = pack(old, parts, drop)
-        say("%s: %d of %d bytes used, without %s" % (who, used, len(old), ", ".join(sorted(drop))))
-        packs.append((r.e[who.lower() + ".bpk"][0], new))
-    with open(out + ".tmp", "wb") as f:                   # "MAGP", how many, then: place in the archive, size, the pack
-        f.write(b"MAGP" + struct.pack("<I", len(packs)))
-        for at, d in packs:
+    wm, wg = weapon(r.get(WEAPON + ".mdl"), r.get(WEAPON + ".mdg"), staff_line(mdl, mdg, p[:3]))
+    show = Bbi(r.get(ANA + "_UI.bbi"))
+    show = write_bbi(show, {k: dict(a=a, z=z, acts=[("rSaberOn", 0xFFFE, 0xFFFFFFFE)], sounds=[]) for k, (_, a, z) in SHOW.items()}, MAG + "_UI")
+
+    tab, lists = u32(mdl, 0x68), struct.unpack_from(">H", mdl, 0x0C)[0]
+    parts = [o for o in (u32(mdl, tab + 4 * i) for i in range(STAFF + 1, 2 * lists)) if o]      # his body: all but the staff
+    look = picture(r.get("A_MagnaGuard_C.tex"))
+    face = bust(mdg, parts, look, 256, 4.6, (0, 177), math.pi + 0.35)
+    small = tex_ca(framed(face, 256, 120, 112, True, 59.0, 4.0, (120, 132, 160)), 120, 112)
+    face = bust(mdg, parts, look, 256, 7.4, (0, 184), math.pi - 0.3)
+    big = tex_full(framed(face, 256, 128, 128, False, 62.0, 1.5, (96, 60, 150)), 128, 128, 4)
+    old, new = b"ui_ana_anakin\0", b"UI_%s\0" % MAG.encode()
+    sign = r.get("UI_ANA_Anakin.min")                      # how the game draws it: with the other picture's name in it
+    sign = sign[4:].replace(old + bytes(len(new) - len(old)), new)
+    sign = struct.pack("<I", zlib.crc32(sign)) + sign
+
+    skin = [(n, r.get(n)) for n in ("A_MagnaGuard_C.tex", "a_MagnaGuard_G.min", "A_MagnaGuardStaff_C.tex")]
+    rod = [(STAFFW + ".mdl", wm), (STAFFW + ".mdg", wg)]
+    own = [(MAG + ".mdl", mdl), (MAG + ".mdg", mdg), (MAG + ".anm", anm), (MAG + ".ang", ang), (MAG + ".bbi", bbi),
+           (MAG + ".ini.bni", r.get(ANA + ".ini.bni")), (MAG + ".cai.bni", r.get(ANA + ".cai.bni")),
+           ("UI_%s.min" % MAG, sign), ("UI_%s.tex" % MAG, big)] + rod
+    fight = new_pack(r.get(ANA + ".BPK"), own + skin + [(n, r.get(n)) for n in ("ANA_FootPrint.min", "ANA_Footprint.tex")])
+    flag = lambda n: ("+" if n.endswith(".min") else "#" if n.endswith((".tex", ".bni", "W022_MagnaGuardStaff.mdg")) else "") + n + "\r\n"
+    lines = lambda q: "".join(flag(n) for n, _ in q).encode()
+    new = {n: d for n, d in own}
+    new.update({MAG + ".BPK": fight, MAG + "2.BPK": fight, MAG + ".pkg": lines(own + skin), MAG + "2.pkg": lines(own + skin), "ui_player_MAG_CA.tex": small})
+    for k, end in ((1, "_UI"), (2, "_UI2")):
+        me = [(MAG + end + ".mdl", mdl), (MAG + end + ".mdg", mdg), (MAG + end + ".anm", mag.raw), (MAG + end + ".ang", r.get(MAG + ".ang")), (MAG + "_UI.bbi", show)]
+        new.update(me)
+        new["playerselect_MAG_%d.BPK" % k] = new_pack(r.get("playerselect_ANA_%d.BPK" % k), me + skin + rod)
+        new["playerselect_MAG_%d.pkg" % k] = "".join("+%s\r\n" % n for n, _ in me + skin + rod).encode()
+    new["global.model.bni"] = grown(r.get("global.model.bni"), new_model)
+    new["playerselect.ui.bni"] = grown(r.get("playerselect.ui.bni"), new_select)
+    md = md_sounds(say)
+    bank = new_bank(r, md)
+    new.update({"sfx_%s.gsb" % MAG: bank, "sfx_%s2.gsb" % MAG: bank, "global.sound.bni": grown(r.get("global.sound.bni"), new_sounds(md))})
+    say("%d sounds of his own from Movie Duels, bank %d bytes (Anakin's %d)" % (len(md), len(bank), len(r.get("sfx_%s.gsb" % ANA))))
+    same = {}
+    writes, used, room = new_table(r, new, same)
+    say("%d new files; %d bytes of room left; his pack %d bytes" % (len(new) + len(same), room - used, len(fight)))
+    with open(out + ".tmp", "wb") as f:                   # "MAG3", where the names of the archive begin, how many files it has, how many pieces, then: place in the archive, size, the bytes
+        f.write(b"MAG3" + struct.pack("<3I", r.table[0] + 20 * r.table[1], r.table[1], len(writes)))
+        for at, d in writes:
             f.write(struct.pack("<II", at, len(d)) + d)
-        more = settings(r.get("global.model.bni"), WEAPON)
-        # then: the place of the weapon's own file (whoever reads that wants Anakin's), how many changes in memory, each: length, old, new
-        f.write(struct.pack("<II", r.e[WEAPON.lower() + ".mdl"][0], len(more)))
-        for old, new in more:
-            f.write(struct.pack("<I", len(old)) + old + new)
     os.replace(out + ".tmp", out)
-    return len(packs)
+    return len(writes)
 
 
 if __name__ == "__main__":
