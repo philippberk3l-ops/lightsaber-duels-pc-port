@@ -17122,6 +17122,20 @@ static int side_on;
 static unsigned long long side_seen;
 static void side_jobs(void)
 {
+    if (g_ctx) {                                /* who called whom, from the game's own stack, with what each one had saved there */
+        out("Callers (from the stack; return address: the caller's saved values):\n");
+        uint32_t sp = g_ctx->r[1];
+        for (int i = 0; i < 14 && (sp >> 24) == 0x80 && !(sp & 3); i++) {
+            uint32_t up = MEM_READ32(sp);
+            if (up <= sp || up - sp > 0x4000) break;
+            out("  %08X:", MEM_READ32(up + 4));
+            for (uint32_t k = up - sp > 40 ? up - 32 : sp + 8; k < up; k += 4) out(" %08X", MEM_READ32(k));
+            out("\n");
+            sp = up;
+        }
+        out("\n");
+    }
+
     unsigned long long seen = 0;
     for (size_t i = 0; i < sizeof g_seen; i += 8) {       /* 8 bytes at once, most are 0 */
         uint64_t v;

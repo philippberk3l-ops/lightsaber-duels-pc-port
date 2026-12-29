@@ -76,7 +76,7 @@ class Anim:
 NOTHING, SCALE1 = bytes(8), bytes.fromhex("0000000000003def")
 
 
-def write_anim(bones, frames, name_tail):
+def write_anim(bones, frames, name_tail, room):
     cells, table = {NOTHING: 0}, [NOTHING]
     def cell(b):
         if b not in cells:
@@ -89,9 +89,14 @@ def write_anim(bones, frames, name_tail):
     kinds = {512: [], 256: [], 0: []}
     data, heads, at = b"", [], 0x20 + 32 * len(bones)
     parts = []
+    over = sum(8 * len(b["keys"]) for b in bones) + at + 8192 - room    # turns in the table take half the place in the .anm
     for b in bones:
         keys = b["keys"]
         kind = 0 if any(k[1] is not None for k in keys) else 256 if len({k[2] for k in keys}) * 3 < len(keys) * 1 else 512
+        if kind == 512 and over > 0 and len(keys) > 200:
+            kind = 256
+        if kind == 256:
+            over -= 4 * len(keys)
         out = bytearray()
         for f, p, q, s in keys:
             if kind == 0:
@@ -122,8 +127,22 @@ GRIP = ["z_A000_R_%s%02d" % (f, i) for f in ("Index", "Middle", "Ring", "Pinky",
 IDLE = 240                                                # a frame of his AttackIdle: how he holds the staff
 
 
-def merge(ana, mag):
-    """His skeleton, Anakin's frames first (same numbers as before), then his own."""
+def needed(keys, spans):
+    """Only the keys that some move really uses: those in its frames, and the one before and after."""
+    keep, k = set(), 0
+    f = [x[0] for x in keys]
+    for a, z in spans:                                    # (in order)
+        while k + 1 < len(f) and f[k + 1] <= a: k += 1
+        i = k
+        while i < len(f):
+            keep.add(i)
+            if f[i] >= z: break
+            i += 1
+    return [x for i, x in enumerate(keys) if i in keep or i == 0 or i == len(keys) - 1]
+
+
+def merge(ana, mag, spans):
+    """His skeleton, Anakin's frames first (same numbers as before, only those in `spans`), then his own."""
     off, bones = ana.frames, []
     for m in mag.bones:
         nm, a = m["name"], ana.by.get(m["name"])
@@ -135,6 +154,8 @@ def merge(ana, mag):
             keys = [k if k[0] < 2 else (k[0], hold[1], k[2], k[3]) for k in a["keys"]]
         else:
             keys = list(a["keys"])
+        if a is not None and nm not in GRIP:
+            keys = needed(keys, spans)
         own = [(k[0] + off,) + k[1:] for k in m["keys"]]
         if any(k[1] is not None for k in keys + own):
             keys = [(f, p or NOTHING, q, s or SCALE1) for f, p, q, s in keys + own]
@@ -157,26 +178,30 @@ class Bbi:
 
 
 def write_bbi(ana, change):
-    """Anakin's list, with the entries in `change` pointing somewhere else; their events go to the end."""
-    b, words = bytearray(pad(ana.b, 16)), {}
-    def word(s):
-        if s not in words:
-            words[s] = len(b)
-            b.extend(s.encode() + b"\0")
-        return words[s]
-    for name, c in change.items():
-        for kind, a, z in c["acts"]: word(kind)
-        for kind, a in c["sounds"]: word(kind)
-    b.extend(bytes(-len(b) % 16))
-    for name, c in change.items():
-        m = ana.by[name]
-        acts, at0 = b"".join(struct.pack(">IIII", words[k], a, 0xFFFFFFFF, z) for k, a, z in c["acts"]), len(b)
-        sounds = b"".join(struct.pack(">IIII", words[k], 0x10000 | a, 0xFFFFFFFF, a) for k, a in c["sounds"])
-        b.extend(acts + sounds)
-        s_at, end = at0 + len(acts), len(b)
-        o = 0x48 + 48 * m["i"]
-        struct.pack_into(">HHHHHHIHHIIIIII", b, o + 4, c["z"] - c["a"], 0, m["loop"], c["a"], c["z"], len(c["acts"]), at0,
-                         len(c["sounds"]), 0, s_at, 0, end, 0, at0, 0)
+    """Anakin's list, exactly as long as before (the game reads no more than that), with the moves in `change` pointing somewhere else."""
+    b, words = bytearray(ana.b), {}
+    at = first = 0x48 + 48 * len(ana.moves)
+    rows, end = [], max(struct.unpack_from(">I", ana.b, 0x48 + 48 * m["i"] + 32)[0] for m in ana.moves)
+    for m in ana.moves:
+        v = struct.unpack_from(">IHHHHHHIHHIIIIII", ana.b, 0x48 + 48 * m["i"])
+        acts, sounds = ana.b[v[7]:v[7] + 16 * v[6]], ana.b[v[10]:v[10] + 16 * v[8]]
+        for o in list(range(v[7], v[7] + 16 * v[6], 16)) + list(range(v[10], v[10] + 16 * v[8], 16)):
+            words[text(ana.b, u32(ana.b, o))] = u32(ana.b, o)
+        rows.append((m, acts, sounds))
+    out = bytearray()
+    for m, acts, sounds in rows:
+        c, a, z = change.get(m["name"]), m["a"], m["z"]
+        if c:
+            a, z = c["a"], c["z"]
+            acts = b"".join(struct.pack(">IIII", words[k], x, 0xFFFFFFFF, y) for k, x, y in c["acts"])
+            sounds = b"".join(struct.pack(">IIII", words[k], 0x10000 | x, 0xFFFFFFFF, x) for k, x in c["sounds"])
+        p, q, e = at, at + len(acts), at + len(acts) + len(sounds)
+        struct.pack_into(">HHHHHHIHHIIIIII", b, 0x48 + 48 * m["i"] + 4, z - a, 0, m["loop"], a, z, len(acts) // 16, p, len(sounds) // 16, 0, q, 0, e, 0, p, 0)
+        out += acts + sounds
+        at = e
+    if at > end:
+        raise ValueError("too many events: %d bytes over" % (at - end))
+    b[first:at] = out
     return bytes(b)
 
 
@@ -323,8 +348,12 @@ def weapon(mdl, mdg, line, material="MagnaGuardElectricity"):
     for i in range(4):
         struct.pack_into(">I", m, tab + 4 * i, 0)
     struct.pack_into(">I", m, tab + 4 * (mat * n_sub + blade), first)
-    struct.pack_into(">I", m, mats + 4 * mat, len(m))
-    m.extend(material.encode() + b"\0")
+    note = u32(mdl, subs + 64 * hilt + 0x34)              # the file may not grow: the new name goes where a note of the makers stood
+    if len(material) > len(text(mdl, note)):
+        raise ValueError("no room for the material's name")
+    struct.pack_into(">I", m, subs + 64 * hilt + 0x34, u32(mdl, subs + 64 * blade + 0x34))
+    struct.pack_into(">I", m, mats + 4 * mat, note)
+    m[note:note + len(material) + 1] = material.encode() + b"\0"
     lo, hi = [min(p[i] for p in place) for i in range(3)], [max(p[i] for p in place) for i in range(3)]
     for o in (0x30, subs + 64 * blade):                   # how big it is, else it vanishes at the edge of the picture
         struct.pack_into(">7f", m, o, *lo, max(map(abs, lo + hi)) + 10, *(b - a for a, b in zip(lo, hi)))
@@ -353,6 +382,8 @@ def pack(old, parts, drop):
         d = left.pop(s, None)
         if d is None:
             d = old[off:off + size]
+        if len(d) > size:                                 # it reads as much as the table says
+            raise ValueError("%s is too long: %d of %d" % (s, len(d), size))
         if at + len(d) > len(old):
             raise ValueError("the pack is full")
         out[at:at + len(d)] = d
@@ -373,10 +404,12 @@ def pack(old, parts, drop):
 def make(files, out, say=print):
     r = Rkv(os.path.join(files, "data_wi.rkv"))
     ana, mag = Anim(r.get(ANA + ".anm"), r.get(ANA + ".ang")), Anim(r.get(MAG + ".anm"), r.get(MAG + ".ang"))
-    bones, frames, off = merge(ana, mag)
+    his = Bbi(r.get(ANA + ".bbi"))
+    spans = sorted([(0, 1)] + [(m["a"], m["z"]) for m in his.moves if m["name"] not in MOVES])
+    bones, frames, off = merge(ana, mag, spans)
     nm = u32(mag.raw, 0x14)
-    anm, ang = write_anim(bones, frames, mag.raw[nm:])
-    bbi = write_bbi(Bbi(r.get(ANA + ".bbi")), changes(Bbi(r.get(ANA + ".bbi")), Bbi(r.get(MAG + ".bbi")), off))
+    anm, ang = write_anim(bones, frames, mag.raw[nm:], len(ana.raw))
+    bbi = write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off))
     p = mag.by["z_A000_R_Prop1"]["head"]
     mdl, mdg = body(r.get(MAG + ".mdl"), p[:3]), r.get(MAG + ".mdg")
     say("moves %d + %d bytes (Anakin %d + %d), %d frames; list %d" % (len(anm), len(ang), len(r.get(ANA + ".anm")), len(r.get(ANA + ".ang")), frames, len(bbi)))
