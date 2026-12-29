@@ -16701,6 +16701,9 @@ static void sysconf_make(const char *path)
    The game keeps what the player has earned in its saves (Data0-Data2, 1120 bytes): length, version and a CRC-32 of
    the whole file (its own field counted as 0), the options, and from 0x28C a table of 130 pairs of bytes: "have it"
    and a second one that is left alone. The game's own list (at 8048BF18) says what each one is; 107 to 129 aren't used.
+   106 (Extra_HudDisable) is no thing to have but a cheat of the game: while it is set, the health bars and the tutorial's
+   texts are gone, and no menu switches it off. The game sets it for one session (Extras, Cheats, a code) and never saves it.
+   So it is never switched on here, and taken out of saves where version 0.1.6 or older had set it.
    Before the game opens a save, "have it" is switched on for the groups chosen in native_unlock.txt.
    LightsaberDuelsPC_saves/before_unlock keeps the save from before, and what was earned since in a group that was off;
    DataN.on there says which groups were on last time. A group switched off goes back to what that copy has. */
@@ -16710,13 +16713,14 @@ static void sysconf_make(const char *path)
 static int unlock_on = -1;                                /* a bit per group; -1: native_unlock.txt not read yet */
 #define UNLOCK_ALL 0x7F
 static const char *const unlock_name[7] = {"characters", "costumes", "arenas", "story", "challenges", "movies", "extras"};
+#define UNLOCK_HUD_OFF 106
 static int unlock_group(int i)                            /* which group a switch is in (7: none, not used by the game) */
 {
     if (i < 9) return 3;                                  /* campaign chapters */
     if (i < 22) return 2;                                 /* arenas to choose freely */
     if (i < 72) return (i - 22) % 5 ? 1 : 0;              /* ten characters, each with four more costumes */
     if (i < 92) return 4;                                 /* trials, challenges */
-    if (i < 97 || i == 106) return 6;                     /* concept art, credits, the display off */
+    if (i < 97) return 6;                                 /* concept art, credits */
     return i < 106 ? 5 : 7;
 }
 static char unlock_log[3][120];
@@ -16817,6 +16821,7 @@ static void unlock_save(const char *wii, const char *pc)  /* before the game ope
     int more = !kept, on = 0;
     for (int i = 0; i < SAVE_PAIRS; i++) {
         const int g = unlock_group(i), at = SAVE_TAB + 2 * i;
+        if (i == UNLOCK_HUD_OFF) { more |= b[at]; d[at] = b[at] = 0; continue; }
         if (!(was >> g & 1) && d[at] && !b[at]) b[at] = 1, more = 1;   /* earned, while its group was off */
         d[at] = now >> g & 1 ? 1 : b[at];
         on += d[at];
@@ -16830,7 +16835,7 @@ static void unlock_save(const char *wii, const char *pc)  /* before the game ope
     if (memcmp(o, d, SAVE_N) && !save_write(pc, d)) return;
     if (!now) { remove(mark); remove(keep); }
     else if (was != now) unlock_mark(mark, now);
-    snprintf(note, 120, "Data%c: %d of 107 are open", nm[5], on);
+    snprintf(note, 120, "Data%c: %d of 106 are open", nm[5], on);
 }
 
 static void nand_init(const char *dir)
