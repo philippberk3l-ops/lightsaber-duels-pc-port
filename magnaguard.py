@@ -891,6 +891,15 @@ def new_sounds(md, own):
     return more
 
 
+def own_rig(bbi, name):
+    """The big scenes load model and moves by the names behind the list, not by the one in front: with Anakin's name there they hang
+    another body on Anakin's bones, and it is torn apart."""
+    b = bytearray(bbi)
+    struct.pack_into(">I", b, 0x28, u32(b, 0x28) + len(name) + 1)    # how long it is
+    struct.pack_into(">II", b, 0x38, len(b), len(b))
+    return bytes(b) + name.encode() + b"\0"
+
+
 def his_words(bbi):
     """AnakinJump -> MagGrdJump: the names of the sounds in a list of moves."""
     return re.sub(rb"(?<=\0)Anakin(?=[A-Z][A-Za-z]+\0)", b"MagGrd", bbi)
@@ -984,7 +993,7 @@ def make(files, out, say=print):
     bones, frames, off = merge(ana, mag, spans)
     nm = u32(mag.raw, 0x14)
     anm, ang = write_anim(bones, frames, mag.raw[nm:], len(ana.raw))
-    bbi = his_words(write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off), HIS))
+    bbi = own_rig(his_words(write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off), HIS)), HIS)
     p = mag.by["z_A000_R_Prop1"]["head"]
     mdl, mdg = body(r.get(MAG + ".mdl"), p[:3]), r.get(MAG + ".mdg")
     say("moves %d + %d bytes (Anakin %d + %d), %d frames; list %d" % (len(anm), len(ang), len(r.get(ANA + ".anm")), len(r.get(ANA + ".ang")), frames, len(bbi)))
