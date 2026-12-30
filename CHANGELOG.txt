@@ -13,6 +13,9 @@ Versions are MAJOR.MINOR.PATCH. They stay 0.x until the game is finished (1.0.0)
 - His picture in the character select screen looks like the others now: bright background, stronger light, the same border.
 - The first start after the update makes his files again. That takes about half a minute.
 
+**Graphics**
+- When two blades lock, the yellow glow around them is whole. A rectangle was missing in the lower left part of the picture.
+
 ## 0.1.7
 
 **New fighter: the MagnaGuard**

@@ -2439,7 +2439,7 @@ extern unsigned long long gpu_made, gpu_bytes;
 # compiled ones are NOT part of this project: they are made on each player's PC (vk_make, asked for by launcher.py)
 # with glslang.exe, which the launcher builds there from its source, into native_vulkan.bin in the game's folder (git leaves native_*.bin out). Without that file Direct3D 11
 # draws. (name, where it starts)
-VK_LIST = [("vs_draw", "vs"), ("ps_draw", "ps"), ("ps_one", "ps"), ("ps_spec", "ps"), ("vs_quad", "vq"), ("ps_fill", "pc"),
+VK_LIST = [("vs_draw", "vs"), ("ps_draw", "ps"), ("ps_one", "ps"), ("ps_ztex", "pzt"), ("ps_spec", "ps"), ("vs_quad", "vq"), ("ps_fill", "pc"),
            ("ps_copy", "pk"), ("ps_show", "pw"), ("ps_zres", "pz"), ("ps_fxaa", "pf"), ("vs_se", "ve"), ("ps_se", "pe"),
            ("vs_sb", "vb"), ("ps_sb", "pb"), ("vs_sn", "vn"), ("ps_sn", "pn"), ("vs_move", "vs"), ("ps_move", "pm"), ("ps_movt", "ps"),
            ("ps_see", "ps"), ("ps_taa", "ps")]
@@ -2554,7 +2554,7 @@ def vk_programs():
                 ("struct PO { float4 c:SV_Target0; float4 a:SV_Target1; };", MOVE_HLSL),
                 ("PO ps(VO i) {", "float2 ps(VO i) : SV_Target {"),
                 (" PO o2; o2.c = float4(e.rgb, m1.z >= 0 ? m1.z : e.a) / 255.0; o2.a = (e.a / 255.0).xxxx; return o2; }", " return moved(i); }"))
-    known = {"vs_move": move, "ps_move": move, "ps_movt": move, "ps_see": SEE_HLSL, "ps_taa": TAA_HLSL, "vs_draw": draw, "ps_draw": draw, "ps_one": "#define ONE 1\n" + draw, "ps_spec": spec + own, "ps_fxaa": fxaa}
+    known = {"vs_move": move, "ps_move": move, "ps_movt": move, "ps_see": SEE_HLSL, "ps_taa": TAA_HLSL, "vs_draw": draw, "ps_draw": draw, "ps_one": "#define ONE 1\n" + draw, "ps_ztex": "#define ZTEX 1\n" + draw, "ps_spec": spec + own, "ps_fxaa": fxaa}
     return [(n, e, known.get(n) or (smaa if n[3:] in ("se", "sb", "sn") else rest)) for n, e in VK_LIST]
 
 
@@ -2605,7 +2605,7 @@ def vk_make(path, compiler):
         if p.returncode:
             raise ValueError("%s: %s" % (name, p.stdout.strip()[-800:]))
         with open(os.path.join(tmp, name + ".spv"), "rb") as f:
-            return name, vk_fix(f.read(), name in ("ps_draw", "ps_one", "ps_spec"))
+            return name, vk_fix(f.read(), name in ("ps_draw", "ps_one", "ps_ztex", "ps_spec"))
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) - 1)) as pool:
@@ -3427,12 +3427,12 @@ static VkPipeline game_pipe(int ps, const int32_t *spec, int nspec, int blend)
     blend_of(blend, &mix);
     return pipe_make(VK_CODE_vs_draw, ps, spec, nspec, BGRA, ZF, MS, &mix, 1);
 }
-static VkPipeline general(int one, int blend)             /* the two programs that can draw every set-up */
+static VkPipeline general(int one, int blend)             /* the programs that can draw every set-up (one: 1 of one stage, 2 with a depth texture) */
 {
-    static VkPipeline had[2][4096];
+    static VkPipeline had[3][4096];
     blend = eds3 ? 0 : blend & 4095;
     VkPipeline *p = &had[one][blend];
-    if (!*p && !(*p = game_pipe(one ? VK_CODE_ps_one : VK_CODE_ps_draw, NULL, 0, blend))) lost = 1;
+    if (!*p && !(*p = game_pipe(one == 2 ? VK_CODE_ps_ztex : one ? VK_CODE_ps_one : VK_CODE_ps_draw, NULL, 0, blend))) lost = 1;
     return *p;
 }
 static VkPipeline quad_pipe(int vs, int ps, VkFormat col, VkFormat dep, int samples, int mask)   /* the programs that cover a whole picture */
@@ -3472,7 +3472,7 @@ static DWORD WINAPI sp_worker(LPVOID u)
 }
 static VkPipeline spec_get(const GpuDraw *d, int blend)
 {
-    if (sp_off || d->ind[0] || d->m0[0] < 1 || d->m0[0] > 16) return VK_NULL_HANDLE;
+    if (sp_off || d->m1[3] || d->ind[0] || d->m0[0] < 1 || d->m0[0] > 16) return VK_NULL_HANDLE;
     int32_t k[SP_K]; int nk = 0;
     k[nk++] = eds3 ? 0 : blend & 4095;
     k[nk++] = d->m0[0]; k[nk++] = d->m0[1]; k[nk++] = d->m0[2]; k[nk++] = d->m0[3]; k[nk++] = d->ind[2];
@@ -3701,6 +3701,7 @@ static Again *again_new(void)
 static void motion_state(const GpuDraw *d, int depth, const int *box)
 {
     const int persp = d->ind[3] & 4, zon = depth & 1, fn = depth >> 1 & 7, wr = zon && (depth & 16), l = d->m0[1], a0 = d->m0[2], a1 = d->m0[3];
+    if (d->m1[3]) { mv_st.solid = mv_st.reset = mv_st.take = 0; return; }   /* (a depth texture puts back what was there: nothing moved) */
     mv_st.solid = persp && wr;
     mv_st.reset = !persp && wr && fn == 7;                /* a flat picture over everything, at a set depth: the game's way to clear */
     mv_st.take = wr || (persp && !solid_yet && (!zon || fn == 7));
@@ -3901,7 +3902,7 @@ static int parts(char *note, size_t n, const char *name)
              img_make(W, H, 1, 1, VK_FORMAT_R8G8B8A8_UNORM, T | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &sm_b) && img_make(160, 560, 1, 1, VK_FORMAT_R8G8_UNORM, T, &sm_area) &&
              img_make(64, 16, 1, 1, VK_FORMAT_R8_UNORM, T, &sm_search)) post = 2;
     sp_off = getenv("TFU2_NO_SPEC") != NULL;              /* (to compare: only the general programs) */
-    if (!general(0, 0x155D) || !general(1, 0x155D)) return 0;   /* (built now rather than in the first picture) */
+    if (!general(0, 0x155D) || !general(1, 0x155D) || !general(2, 0x155D)) return 0;   /* (built now rather than in the first picture) */
     if (MS > 1) snprintf(note, n, "%s (Vulkan), MSAA %dx", name, MS);
     else snprintf(note, n, "%s (Vulkan)%s", name, post == 1 ? ", FXAA" : post == 2 ? ", SMAA" : taa ? ", TAA" : gpu_aa ? ", anti-aliasing not available" : "");
     return 1;
@@ -4099,7 +4100,7 @@ void vkr_state(const GpuDraw *d, const GpuTex *tex, int blend, int depth, const 
     to_draw();
     VkPipeline p = spec_get(d, blend);
     tm.all++; tm.slow += !p; L->draws++;
-    if (!p) p = general(d->m0[0] == 1 && !d->ind[0], blend);
+    if (!p) p = general(d->m1[3] ? 2 : d->m0[0] == 1 && !d->ind[0], blend);
     skip = 1;
     if (!p) return;
     if (p != last.p) { vkCmdBindPipeline(C, VK_PIPELINE_BIND_POINT_GRAPHICS, p); last.p = p; }
@@ -4486,6 +4487,8 @@ static const char hlsl_draw[] =
 "int4 i4(int k, int4 a[4]) { return k == 0 ? a[0] : k == 1 ? a[1] : k == 2 ? a[2] : a[3]; }\n"
 "int ic(int n) { int4 c = n < 4 ? icmd[0] : n < 8 ? icmd[1] : n < 12 ? icmd[2] : icmd[3]; return cpk(c, n & 3); }\n"
 "struct PO { float4 c:SV_Target0; float4 a:SV_Target1; };\n"
+/* ZTEX: the general program for a draw that takes its depth from its last texture (gx_ztex) */
+"#ifdef ZTEX\nstatic int4 ZT = 0;\n#endif\n"
 /* ONE: the same program for one colour stage without indirect textures (most of what is drawn: smoke, sparks, glows),
    with only the one texture place that stage reads worked out (a QTE's sparks covered the screen 60 to 220 times) */
 /* SPEC: made for one set-up (see spec_get): its stages and tests are fixed numbers, so the card's compiler drops all the rest */
@@ -4521,7 +4524,9 @@ static const char hlsl_draw[] =
 "   if ((cmd >> 20) & 1) { its += wr.x; itt += wr.y; } else { its = wr.x; itt = wr.y; } its += dd.x; itt += dd.y; }\n"
 "  [branch] if (w & 1) { int m = (w >> 1) & 7, k = (w >> 4) & 7; float2 u = f8(k, uv), a = f8(k, du), b = f8(k, dv);\n"
 "   if (INDON) { float2 sz = float2(tsz[m].xy), rr = float2(su[k].xy) / sz; u = float2(its, itt) / 128.0 / sz; a *= rr; b *= rr; }\n"
-"   TX = pick(int4(round(tx(m, u, a, b) * 255.0)), w >> 17); }\n"
+"   TX = pick(int4(round(tx(m, u, a, b) * 255.0)), w >> 17);\n"
+"#ifdef ZTEX\n   ZT = TX;\n#endif\n"
+"   }\n"
 "  int ch = (w >> 7) & 3; if (ch < 2) RS = pick((ch & 1) ? ras[1] : ras[0], w >> 9);\n"
 "  int4 ca = sv(A.x & 15, P0, P1, P2, P3, TX, RS, KO), cb = sv((A.x >> 4) & 15, P0, P1, P2, P3, TX, RS, KO);\n"
 "  int4 cc = sv((A.x >> 8) & 15, P0, P1, P2, P3, TX, RS, KO), cd = sv((A.x >> 12) & 15, P0, P1, P2, P3, TX, RS, KO);\n"
@@ -4547,7 +4552,12 @@ static const char hlsl_draw[] =
 " bool ok = MY == 0 ? p0 && p1 : MY == 1 ? p0 || p1 : MY == 2 ? p0 != p1 : p0 == p1; if (!ok) discard;\n"
 /* ind.z: blending where a pixel with nothing in it changes nothing (1: alpha 0; 2: also no colour): it is not written at all */
 " int oa = m1.z >= 0 ? m1.z : e.a; if (IZ != 0 && oa == 0 && (IZ == 1 || all(e.rgb == 0))) discard;\n"
-" PO o2; o2.c = float4(e.rgb, m1.z >= 0 ? m1.z : e.a) / 255.0; o2.a = (e.a / 255.0).xxxx; return o2; }\n";
+" PO o2; o2.c = float4(e.rgb, m1.z >= 0 ? m1.z : e.a) / 255.0; o2.a = (e.a / 255.0).xxxx; return o2; }\n"
+"#ifdef ZTEX\n"
+"struct PZ { float4 c:SV_Target0; float4 a:SV_Target1; float z:SV_Depth; };\n"
+"PZ pzt(VO i) { PO o = ps(i); PZ r; r.c = o.c; r.a = o.a; int how = m1.w & 3, z = how == 0 ? ZT.a : how == 1 ? (ZT.a << 8) | ZT.r : (ZT.r << 16) | (ZT.g << 8) | ZT.b;\n"
+" z += int(vp1.z); if ((m1.w >> 2) == 1) z += int(i.p.z * 16777215.0); r.z = float(z & 0xFFFFFF) / 16777215.0; return r; }\n"
+"#endif\n";
 static const char hlsl_rest[] =
 /* k0: x0 y0 (inner pixels), scale, half; k1: filter x3, kind of source; k2: format, brightness, W, H; k3: gamma, or a colour, or a part of the picture */
 "cbuffer K : register(b1) { int4 k0, k1, k2; float4 k3; };\n"
@@ -4641,7 +4651,7 @@ static ID3D11ShaderResourceView *ec_v, *ez_v;
 static ID3D11DepthStencilView *ez_d;
 static ID3D11VertexShader *vs_draw, *vs_quad;
 static pD3DCompile sp_comp;                               /* (see spec_get) */
-static ID3D11PixelShader *ps_draw, *ps_one, *ps_fill, *ps_copy, *ps_show;   /* ps_one: ps_draw for one stage without indirect textures */
+static ID3D11PixelShader *ps_draw, *ps_one, *ps_ztex, *ps_fill, *ps_copy, *ps_show;   /* ps_one: ps_draw for one stage without indirect textures; ps_ztex: with a depth texture */
 static ID3D11InputLayout *layout;
 static ID3D11Buffer *cb_draw, *cb_rest, *vb, *ib;
 static size_t vb_n, ib_n;
@@ -4895,15 +4905,16 @@ static int d3d_start(int scale, char *note, size_t n)
 #undef N
     ID3D10Blob_Release(v1); ID3D10Blob_Release(p1); ID3D10Blob_Release(v2); ID3D10Blob_Release(p2); ID3D10Blob_Release(p3); ID3D10Blob_Release(p4);
     if (!getenv("TFU2_NO_SPEC")) sp_comp = comp;           /* (TFU2_NO_SPEC=1: only the general programs, to compare) */
-    if (!getenv("TFU2_NO_FASTPS"))                        /* (TFU2_NO_FASTPS=1: no one-stage program either) */
-    {                                                     /* (without it every draw takes ps_draw) */
-        static const char one[] = "#define ONE 1\n";
-        char *src = malloc(sizeof one + sizeof hlsl_draw);
+    for (int i = getenv("TFU2_NO_FASTPS") ? 1 : 0; i < 2; i++) {   /* (TFU2_NO_FASTPS=1: no one-stage program either; without these every draw takes ps_draw) */
+        static const char *const what[2] = {"#define ONE 1\n", "#define ZTEX 1\n"};
+        ID3D11PixelShader **to = i ? &ps_ztex : &ps_one;
+        const size_t n1 = strlen(what[i]);
+        char *src = malloc(n1 + sizeof hlsl_draw);
         if (src) {
-            memcpy(src, one, sizeof one - 1); memcpy(src + sizeof one - 1, hlsl_draw, sizeof hlsl_draw);
+            memcpy(src, what[i], n1); memcpy(src + n1, hlsl_draw, sizeof hlsl_draw);
             char why[400];
-            ID3DBlob *b = build(comp, src, "ps", "ps_5_0", why, sizeof why);
-            if (b) { if (FAILED(ID3D11Device_CreatePixelShader(D, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &ps_one))) ps_one = NULL; ID3D10Blob_Release(b); }
+            ID3DBlob *b = build(comp, src, i ? "pzt" : "ps", "ps_5_0", why, sizeof why);
+            if (b) { if (FAILED(ID3D11Device_CreatePixelShader(D, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, to))) *to = NULL; ID3D10Blob_Release(b); }
             free(src);
         }
     }
@@ -5043,7 +5054,7 @@ static DWORD WINAPI sp_worker(LPVOID u)
 }
 static ID3D11PixelShader *spec_get(const GpuDraw *d)       /* this set-up's own program, if there is one by now */
 {
-    if (!sp_comp || d->ind[0] || d->m0[0] < 1 || d->m0[0] > 16) return NULL;
+    if (!sp_comp || d->m1[3] || d->ind[0] || d->m0[0] < 1 || d->m0[0] > 16) return NULL;
     int32_t k[SP_K]; int nk = 0;
     k[nk++] = d->m0[0]; k[nk++] = d->m0[1]; k[nk++] = d->m0[2]; k[nk++] = d->m0[3]; k[nk++] = d->ind[2];
     for (int n = 0; n < d->m0[0]; n++) for (int j = 0; j < 4; j++) k[nk++] = d->st[n * 2][j];
@@ -5211,6 +5222,7 @@ static void taa_begin(void)
 static void motion_state(const GpuDraw *d, ID3D11ShaderResourceView **v, ID3D11SamplerState **s, int depth, const int *box)
 {
     const int persp = d->ind[3] & 4, zon = depth & 1, fn = depth >> 1 & 7, wr = zon && (depth & 16), l = d->m0[1], a0 = d->m0[2], a1 = d->m0[3];
+    if (d->m1[3]) { mv_solid = mv_reset = mv_take = 0; return; }   /* (a depth texture puts back what was there: nothing moved) */
     mv_solid = persp && wr;
     mv_reset = !persp && wr && fn == 7;                   /* a flat picture over everything, at a set depth: the game's way to clear */
     mv_take = wr || (persp && !solid_yet && (!zon || fn == 7));
@@ -5386,6 +5398,7 @@ void gpu_state(const GpuDraw *d, const GpuTex *tex, int blend, int depth, const 
     {
         static ID3D11PixelShader *now;
         ID3D11PixelShader *want = spec_get(d);
+        if (d->m1[3] && ps_ztex) want = ps_ztex;
         if (!want) want = ps_one && d->m0[0] == 1 && !d->ind[0] ? ps_one : ps_draw;
         if (want != now || quad_was) { ID3D11DeviceContext_PSSetShader(X, want, NULL, 0); now = want; quad_was = 0; }
     }
@@ -7421,6 +7434,7 @@ typedef struct {
     int eight, blade;                                     /* blade: a lightsaber is drawn (see saber_tint); 8 pixels at once: yes/no (not for the compare modes) */
     int fast, sf0, sf1, df0, df1;                         /* fast lane: yes/no; blend factors as f0 + f1 * source alpha */
     int persp, farcut;                                    /* a 3D (perspective) draw; the farthest distance cuts too (see gx_tri) */
+    int ztex, zbias;                                      /* the depth comes out of a texture (see gx_ztex): how to read it (0 - 2) | what to do (1 add, 2 replace) << 2, 0: no; added to it */
     struct { int on, ta, tb, ctl[4], ras; float mat[2][4], amb[2][4], col[8][4], a[8][4], k[8][4], kn[8][4], pos[8][4], dir[8][4]; } lc;   /* lit_pick */
 } GxState;
 static _Thread_local GxState G;
@@ -7496,6 +7510,7 @@ static void gx_setup(void)
     G.aref0 = (int)af & 255; G.aref1 = (int)(af >> 8) & 255; G.acomp0 = (int)(af >> 16) & 7; G.acomp1 = (int)(af >> 19) & 7; G.alogic = (int)(af >> 22) & 3;
     uint32_t zm = bp_reg[0x40];
     G.zon = (int)zm & 1; G.zfunc = (int)(zm >> 1) & 7; G.zupd = (int)(zm >> 4) & 1;
+    G.ztex = G.zon && (bp_reg[0xF5] & 12) ? (int)bp_reg[0xF5] & 15 : 0; G.zbias = G.ztex ? (int)(bp_reg[0xF4] & 0xFFFFFFu) : 0;
     uint32_t cm = bp_reg[0x41];
     G.blend = (int)cm & 1; G.cupd = (int)(cm >> 3) & 1; G.aupd = (int)(cm >> 4) & 1;
     G.dfac = (int)(cm >> 5) & 7; G.sfac = (int)(cm >> 8) & 7; G.bsub = (int)(cm >> 11) & 1;
@@ -7555,7 +7570,7 @@ static void gx_setup(void)
         && !one->cbias && !one->csub && one->cscale < 3 && one->cclamp && !one->cdest && !one->abias && !one->asub && one->ascale < 3 && one->aclamp && !one->adest
         && G.cupd && (!G.blend || (!G.bsub && G.sfac != 2 && G.sfac != 3 && G.sfac < 6 && G.dfac != 2 && G.dfac != 3 && G.dfac < 6));
     for (int i = 0; i < 4; i++) if (G.swap[one->rswap][i] != i || G.swap[one->tswap][i] != i) G.fast = 0;
-    if (G.ind) G.fast = G.eight = 0;                      /* indirect textures: only the full lane does them */
+    if (G.ind || G.ztex) G.fast = G.eight = 0;            /* indirect textures, depth textures: only the full lane does them */
 }
 
 static int gx_konst(int sel, int comp, int s)
@@ -7721,8 +7736,19 @@ static inline int gx_uv(float a, float q, int size)       /* a coordinate in tex
     float f = a / q * (float)size * 128.f;
     return f > 1e9f ? 1000000000 : f < -1e9f ? -1000000000 : (int)floorf(f);
 }
+/* ---- depth textures ----
+   A draw can write a depth that it reads from a texture (the last stage's) instead of its own. Lightsaber Duels makes its
+   glow in the lower left part of the picture, and then puts back what was there: the colours, and the depth this way.
+   Without it that part of the picture counted as nearest of all, and what is drawn after the glow (the yellow light where
+   two blades lock) was missing there: a rectangle. */
+static uint32_t gx_ztex(uint32_t z, const int *c)         /* c: the texture's r g b a */
+{
+    const int how = G.ztex & 3, v = how == 0 ? c[3] : how == 1 ? c[3] << 8 | c[0] : c[0] << 16 | c[1] << 8 | c[2];
+    return ((uint32_t)v + (uint32_t)G.zbias + (G.ztex >> 2 == 1 ? z : 0)) & 0xFFFFFFu;
+}
 static void gx_shade(int x, int y, uint32_t z, const int ras[2][4], float tc[8][3])
 {
+    int zt[4] = {0};
     int V[10][4];                                         /* the pixel's value table (see gx_setup) */
     memcpy(V, G.reg, sizeof G.reg);
     for (int i = 0; i < 4; i++) { V[7][i] = 255; V[8][i] = 128; V[9][i] = 0; }
@@ -7785,6 +7811,7 @@ static void gx_shade(int x, int y, uint32_t z, const int ras[2][4], float tc[8][
             else gx_texel(t, tx, ty, raw);
             for (int i = 0; i < 4; i++) tex[i] = raw[G.swap[st->tswap][i]];
         }
+        if (st->tex_on) memcpy(zt, tex, sizeof zt);
         if (st->chan <= 1) for (int i = 0; i < 4; i++) rc[i] = ras[st->chan][G.swap[st->rswap][i]];
         else if (st->chan == 5 || st->chan == 6) {          /* the indirect stage's "bump" value */
             int b = st->chan == 6 ? bump | bump >> 5 : bump;
@@ -7828,6 +7855,10 @@ static void gx_shade(int x, int y, uint32_t z, const int ras[2][4], float tc[8][
     }
     int sr = tev_fin(V[0][0], 1), sg = tev_fin(V[0][1], 1), sb = tev_fin(V[0][2], 1), sa = tev_fin(V[0][3], 1);
     if (G.blade) saber_tint(&sr, &sg, &sb);
+    if (G.ztex) {
+        z = gx_ztex(z, zt);
+        if (!gx_cmpf((int)z, (int)efb_z[(size_t)y * EFB_W + (size_t)x], G.zfunc)) return;
+    }
     gx_finish(x, y, z, sr, sg, sb, sa);
 }
 
@@ -8194,7 +8225,7 @@ static void gx_raster(const GxVert *A, const GxVert *B, const GxVert *C)
             float l0 = e0 * inv, l1 = e1 * inv, l2 = e2 * inv;
             float zf = l0 * v[0].z + l1 * v[1].z + l2 * v[2].z;
             uint32_t z = zf <= 0 ? 0 : zf >= 16777215.f ? 16777215u : (uint32_t)zf;
-            if (G.zon && !gx_cmpf((int)z, (int)efb_z[(size_t)y * EFB_W + (size_t)x], G.zfunc)) continue;
+            if (G.zon && !G.ztex && !gx_cmpf((int)z, (int)efb_z[(size_t)y * EFB_W + (size_t)x], G.zfunc)) continue;   /* (ztex: gx_shade looks) */
             float pw = 1.0f / (l0 * v[0].iw + l1 * v[1].iw + l2 * v[2].iw);
             int ras[2][4] = {{0}};
             for (int k = 0; k < 2; k++) if (G.need_ras[k]) for (int j = 0; j < 4; j++) {
@@ -8780,6 +8811,7 @@ static void gpu_apply(const GxState *g)                   /* a recorded set-up, 
     d.vp1[0] = g->zr; d.vp1[1] = g->fz;
     d.m0[0] = g->nst; d.m0[1] = g->alogic; d.m0[2] = g->acomp0; d.m0[3] = g->acomp1;
     d.m1[0] = g->aref0; d.m1[1] = g->aref1; d.m1[2] = g->const_alpha;
+    d.m1[3] = g->ztex; d.vp1[2] = (float)g->zbias;        /* (a depth texture: see gx_ztex) */
     memcpy(d.reg, g->reg, sizeof d.reg);
     for (int s = 0; s < g->nst; s++) {
         const GxStage *q = &g->st[s];
@@ -9571,10 +9603,10 @@ static uint64_t bar_sig(void)
 static void bar_draw_line(FILE *f, unsigned i, int type, unsigned n, float bx0, float by0, float bx1, float by1)
 {
     fprintf(f, "%4u: type %d n %4u box %5.0f %5.0f %5.0f %5.0f proj %u vcd %05X/%08X | tex0 id %llX fmt %X %dx%d at %06X mode %06X copied %d | stages %d | "
-            "z %d %d %d | blend %d %d %d sub %d | cupd %d aupd %d dstA %d constA %d | atest %d %d %d %d %d | scissor %d %d %d %d | cull %d\n",
+            "z %d %d %d | blend %d %d %d sub %d | cupd %d aupd %d dstA %d constA %d | atest %d %d %d %d %d | scissor %d %d %d %d | cull %d | ztex %X %X\n",
             i, type, n, bx0, by0, bx1, by1, xf_reg[0x26], cp_reg[0x50] & 0x1FFFFu, cp_reg[0x60], (unsigned long long)G.tex[0].id, G.tex[0].fmt,
             G.tex[0].w, G.tex[0].h, (bp_reg[0x94] & 0xFFFFFFu) << 5, bp_reg[0x80], G.tex[0].copied, G.nst, G.zon, G.zfunc, G.zupd, G.blend, G.sfac, G.dfac,
-            G.bsub, G.cupd, G.aupd, G.dst_alpha, G.const_alpha, G.acomp0, G.aref0, G.alogic, G.acomp1, G.aref1, G.x0, G.y0, G.x1, G.y1, G.cull);
+            G.bsub, G.cupd, G.aupd, G.dst_alpha, G.const_alpha, G.acomp0, G.aref0, G.alogic, G.acomp1, G.aref1, G.x0, G.y0, G.x1, G.y1, G.cull, G.ztex, G.zbias);
     for (int s = 0; s < G.nst && s < 8; s++) {
         const GxStage *st = &G.st[s];
         const GxTex *t = &G.tex[st->map & 7];
