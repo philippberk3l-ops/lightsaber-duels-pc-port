@@ -10,12 +10,14 @@ skeletons use the same bone names and the same T-pose, so the turns fit as they 
 His sounds: droid steps from the game itself; voice and staff from the mod Movie Duels, if it is on this PC (only read, never copied here).
 """
 import array
+import importlib.util
 import math
 import os
 import re
 import shutil
 import struct
 import subprocess
+import sys
 import zipfile
 import zlib
 
@@ -507,7 +509,7 @@ def new_model(g):
 CODE, PLACE = "mgp", ("409.0", "140.0", "0.0")            # beside the droids and Dooku
 
 
-def new_select(g):
+def new_select(g, who="MGP"):
     """One more button in the character select screen: like the one of Grievous, with his picture."""
     ids = {g.all(i)[0].lower(): i for i in range(g.n) if g.key(i) == "id" and g.all(i)}
     geg, group = g.run(ids["geg_button"]), ids["buttons"]
@@ -517,10 +519,10 @@ def new_select(g):
             continue
         pic = g.run(g.child(i))
         if g.all(next(k for k in pic if g.key(k) == "texture"))[0].lower() == "ui_player_geg_ca":
-            kids.append(g.setting("UIImage", [], g.put(g.changed(pic, texture=["ui_player_MGP_CA"]))))
+            kids.append(g.setting("UIImage", [], g.put(g.changed(pic, texture=["ui_player_%s_CA" % who]))))
         else:
             kids.append(g.nodes[i])
-    mine = [n for i, n in zip(geg, g.changed(geg, id=["MGP_Button"], position=PLACE, characterCode=[CODE],
+    mine = [n for i, n in zip(geg, g.changed(geg, id=["%s_Button" % who], position=PLACE, characterCode=[CODE],
             unlockableScript=["if (getgamemode multiplayer) (isanyunlocked Char_ANA Char_ANA2 Char_ANA3 Char_ANA4 Char_ANA5) (isunlocked Char_MAG)"]))
             if g.key(i) != "UIImage"]
     button = g.setting("PlayerSelectButton", [], g.put(mine + kids))
@@ -948,9 +950,11 @@ def new_table(r, files, same):
     if at > end:
         raise ValueError("no room: %d bytes over" % (at - end))
     fresh += [[nm, None] + by[old.lower()][2:] for nm, old in same.items()]
-    if len(fresh) > len(spare):
-        raise ValueError("more new files than spare names")
-    ent = [e for e in ent if e not in spare[:len(fresh)]] + fresh
+    lines = spare + [e for e in ent if e[0].lower().startswith(SPARES) and e not in spare]     # their lines in the list: ours come there
+    if len(fresh) > len(lines):
+        raise ValueError("more new files than spare names: %d, %d" % (len(fresh), len(lines)))
+    away = {id(e) for e in lines[:len(fresh)]}
+    ent = [e for e in ent if id(e) not in away] + fresh
     for k, e in enumerate(e for e in ent if e[0].lower().startswith(SPARES)):    # shorter names for the rest of them: room for ours
         e[0] = "cap_%x" % k
     ent.sort(key=lambda e: e[0].lower())
@@ -973,9 +977,29 @@ SHOW = {"SelectionIdle01": IDLE_ON, "AttackIdle01": IDLE_ON, "AttackIdle_to_Sele
         "SelectionIdle02": ("Victory_Pose", 2430, 2525), "Skin_Selection": ("Victory_Pose", 2430, 2525), "Intro_SaberOn_03": ("Victory_Pose", 2430, 2525)}
 
 
+def load_beside(path):
+    """A file beside this one that says "import magnaguard". The released launcher loads this file by its place, not by its name: there
+    a plain import finds neither. It gets a magnaguard of its own, because it changes some values in it while it works."""
+    def load(name, where):
+        spec = importlib.util.spec_from_file_location(name, where)
+        m = importlib.util.module_from_spec(spec)
+        sys.modules[name] = m
+        spec.loader.exec_module(m)
+        return m
+    was = sys.modules.get("magnaguard")
+    try:
+        load("magnaguard", os.path.abspath(__file__))
+        return load("vader", path)
+    finally:
+        sys.modules.pop("vader", None)
+        sys.modules.pop("magnaguard", None)
+        if was: sys.modules["magnaguard"] = was
+
+
 def made_of(files):
     """What the finished file depends on, as one line: another disc, another version of this, or Movie Duels put on the PC later make it anew."""
-    seen, where = [open(os.path.abspath(__file__), "rb").read()], md_folder()
+    here = os.path.dirname(os.path.abspath(__file__))
+    seen, where = [open(os.path.join(here, x), "rb").read() for x in ("magnaguard.py", "vader.py") if os.path.isfile(os.path.join(here, x))], md_folder()
     with open(os.path.join(files, "data_wi.rkv"), "rb") as f:
         head = f.read(32)
         f.seek(struct.unpack_from("<I", head, 20)[0])
@@ -1037,6 +1061,14 @@ def make(files, out, say=print):
     new.update({"sfx_%s.gsb" % HIS: bank, "sfx_%s2.gsb" % HIS: bank, "global.sound.bni": grown(r.get("global.sound.bni"), new_sounds(md, own_staff))})
     say("%d staff sounds from the game, %d sounds from Movie Duels, bank %d bytes (Anakin's %d)" % (len(own_staff), len(md), len(bank), len(r.get("sfx_%s.gsb" % ANA))))
     same = {}
+    extra = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vader.py")
+    if os.path.isfile(extra):                             # a download of its own: Darth Vader beside him
+        try:
+            more, also = dict(new), dict(same)            # copies: if it goes wrong, the MagnaGuard is still whole
+            load_beside(extra).add(r, more, also, say)
+            new, same = more, also
+        except Exception as e:
+            say("Darth Vader's files could not be made (%s). The game runs without him." % e)
     writes, used, room = new_table(r, new, same)
     say("%d new files; %d bytes of room left; his pack %d bytes" % (len(new) + len(same), room - used, len(fight)))
     with open(out + ".tmp", "wb") as f:                   # "MAG3", where the names of the archive begin, how many files it has, how many pieces, then: place in the archive, size, the bytes
