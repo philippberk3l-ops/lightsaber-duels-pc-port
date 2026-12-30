@@ -10,12 +10,14 @@ skeletons use the same bone names and the same T-pose, so the turns fit as they 
 His sounds: droid steps from the game itself; voice and staff from the mod Movie Duels, if it is on this PC (only read, never copied here).
 """
 import array
+import importlib.util
 import math
 import os
 import re
 import shutil
 import struct
 import subprocess
+import sys
 import zipfile
 import zlib
 
@@ -27,6 +29,9 @@ ONE = 16383.0
 def u32(b, o): return struct.unpack_from(">I", b, o)[0]
 def text(b, o): return b[o:b.index(b"\0", o)].decode("latin1")
 def pad(b, n): return b + b"\0" * (-len(b) % n)
+
+
+def u32le(b, o): return struct.unpack_from("<I", b, o)[0]
 
 
 class Rkv:
@@ -507,20 +512,20 @@ def new_model(g):
 CODE, PLACE = "mgp", ("409.0", "140.0", "0.0")            # beside the droids and Dooku
 
 
-def new_select(g):
-    """One more button in the character select screen: like the one of Grievous, with his picture."""
+def new_select(g, who="MGP", like="GEG"):
+    """One more button in the character select screen: like the one of Grievous (or somebody else, for the size), with his picture."""
     ids = {g.all(i)[0].lower(): i for i in range(g.n) if g.key(i) == "id" and g.all(i)}
-    geg, group = g.run(ids["geg_button"]), ids["buttons"]
+    geg, group = g.run(ids[like.lower() + "_button"]), ids["buttons"]
     kids = []
     for i in geg:
         if g.key(i) != "UIImage":
             continue
         pic = g.run(g.child(i))
-        if g.all(next(k for k in pic if g.key(k) == "texture"))[0].lower() == "ui_player_geg_ca":
-            kids.append(g.setting("UIImage", [], g.put(g.changed(pic, texture=["ui_player_MGP_CA"]))))
+        if g.all(next(k for k in pic if g.key(k) == "texture"))[0].lower() == "ui_player_%s_ca" % like.lower():
+            kids.append(g.setting("UIImage", [], g.put(g.changed(pic, texture=["ui_player_%s_CA" % who]))))
         else:
             kids.append(g.nodes[i])
-    mine = [n for i, n in zip(geg, g.changed(geg, id=["MGP_Button"], position=PLACE, characterCode=[CODE],
+    mine = [n for i, n in zip(geg, g.changed(geg, id=["%s_Button" % who], position=PLACE, characterCode=[CODE],
             unlockableScript=["if (getgamemode multiplayer) (isanyunlocked Char_ANA Char_ANA2 Char_ANA3 Char_ANA4 Char_ANA5) (isunlocked Char_MAG)"]))
             if g.key(i) != "UIImage"]
     button = g.setting("PlayerSelectButton", [], g.put(mine + kids))
@@ -914,17 +919,33 @@ def new_pack(like, parts):
         names += nm.encode() + b"\0"
     at = (0x80 + 20 * len(rows) + len(names) + 63) & ~31
     body = bytearray()
+    lies = {}                                             # the same bytes under two names lie there once
     for r, (_, d) in zip(rows, parts):
-        r[3] = at + len(body)
-        body += d + bytes(-len(d) % 32)
+        if d not in lies:
+            lies[d] = at + len(body)
+            body += d + bytes(-len(d) % 32)
+        r[3] = lies[d]
     head = bytearray(like[:0x80])
     struct.pack_into("<II", head, 4, len(rows), len(names))
     top = bytes(head) + b"".join(struct.pack("<5I", *r) for r in rows) + names
     return top + bytes(at - len(top)) + bytes(body)
 
 
-SPARE = "cap1_image"                                      # pictures of another game that nobody asks for: their place in the archive is used
-SPARES = tuple("cap%d_image" % k for k in range(1, 5))
+SPARES = tuple("cap%d_image" % k for k in range(1, 5))    # pictures of another game that nobody asks for: their place in the archive is used
+# More leftovers of that other game: no file of this one and not its program names them (all were searched).
+LEFT = re.compile(r"(a067_proxy|a055_juno|p0085_fueltrap|p0119_jawagenerator|q5_viz|q5_startplatform|fx0016_electricstream|p500[05]_box|p0210_holocroncollectable|p0228_sfeffect|p0277_fceffect|p0695_mortarmissile|v108_lowrestiefighter|w00(2[6-9]|3[0-4])_saberhilt|v10[15]_|v204_kota|p0(?!379|971|257|091|166|180|292|411|459_tc_rubblepanel1)\d{3}_(ns|rp2?|cc|tc|ka|ds|deadstorm|small|large|imp))")
+
+
+def room_for(spare, ent):
+    """The places in the archive where only spare files lie: [[from, to]...]."""
+    free = []
+    for e in sorted(spare, key=lambda e: e[3]):
+        if free and e[3] - free[-1][1] < 64: free[-1][1] = max(free[-1][1], e[3] + e[2])
+        else: free.append([e[3], e[3] + e[2]])
+    mine = {id(e) for e in spare}
+    if any(a < e[3] + e[2] and e[3] < z for e in ent if id(e) not in mine and e[2] for a, z in free):
+        raise ValueError("something else lies between the spare pictures")
+    return free
 
 
 def new_table(r, files, same):
@@ -932,27 +953,38 @@ def new_table(r, files, same):
     meta, n, d = r.table
     rows, name = [struct.unpack_from("<5I", d, 20 * i) for i in range(n)], lambda o: d[20 * n + o:d.index(b"\0", 20 * n + o)].decode("latin1")
     ent = [[name(e[0]), name(e[1]) if e[1] else None, e[2], e[3], e[4]] for e in rows]
-    by, spare = {e[0].lower(): e for e in ent}, sorted((e for e in ent if e[0].lower().startswith(SPARE)), key=lambda e: e[3])
-    at, end = spare[0][3], spare[-1][3] + spare[-1][2]
-    if any(at <= e[3] < end and e not in spare for e in ent):
-        raise ValueError("something else lies between the spare pictures")
+    by, spare = {e[0].lower(): e for e in ent}, sorted((e for e in ent if e[0].lower().startswith(SPARES)), key=lambda e: e[3])
+    asked = {e[1].lower() for e in ent if e[1] and not LEFT.match(e[0].lower())}
+    left = sorted((e for e in ent if LEFT.match(e[0].lower()) and e[0].lower() not in asked), key=lambda e: e[0].lower())
+    old = [by[k.lower()] for k in files if k.lower() in by and k.lower() not in asked]   # files that get another content: their old place is free too
+    mine = {id(e) for e in spare + left + old}
+    used = sorted((e[3], e[3] + e[2]) for e in ent if id(e) not in mine and e[2])     # (the same bytes can have a second name: then they stay)
+    free = room_for(spare + [e for e in left + old if e[2] and not any(a < e[3] + e[2] and e[3] < z for a, z in used)], ent)
     out, put, fresh = [], {}, []
+    for b in sorted(set(files.values()), key=lambda b: (-len(b), b)):     # the big ones first
+        lies = next((at + k for at, whole in out for k in [whole.find(b)] if k >= 0 and (at + k) % 32 == 0), None) if len(b) > 2048 else None
+        if lies is not None:                              # these bytes are in one of the packs already
+            put[b] = lies
+            continue
+        place = next((f for f in free if f[0] + len(b) <= f[1]), None)
+        if not place:
+            raise ValueError("no room for %d bytes" % len(b))
+        put[b] = place[0]
+        out.append((place[0], b))
+        place[0] = (place[0] + len(b) + 63) & ~31
     for nm, b in files.items():
-        if b not in put:
-            put[b] = at
-            out.append((at, b))
-            at = (at + len(b) + 63) & ~31
         e = by.get(nm.lower())
         if e: e[2:] = len(b), put[b], zlib.crc32(b)
         else: fresh.append([nm, None, len(b), put[b], zlib.crc32(b)])
-    if at > end:
-        raise ValueError("no room: %d bytes over" % (at - end))
     fresh += [[nm, None] + by[old.lower()][2:] for nm, old in same.items()]
-    if len(fresh) > len(spare):
-        raise ValueError("more new files than spare names")
-    ent = [e for e in ent if e not in spare[:len(fresh)]] + fresh
-    for k, e in enumerate(e for e in ent if e[0].lower().startswith(SPARES)):    # shorter names for the rest of them: room for ours
-        e[0] = "cap_%x" % k
+    lines = spare + left                                  # their lines in the list: ours come there
+    if len(fresh) > len(lines):
+        raise ValueError("more new files than spare names: %d, %d" % (len(fresh), len(lines)))
+    away = {id(e) for e in lines[:len(fresh)]}
+    ent = [e for e in ent if id(e) not in away] + fresh
+    rest = {id(e) for e in lines}
+    for k, e in enumerate(e for e in ent if id(e) in rest):    # shorter names for the rest of them: room for ours
+        e[0] = "_%x" % k
     ent.sort(key=lambda e: e[0].lower())
     if len({e[0].lower() for e in ent}) != n:
         raise ValueError("a name twice")
@@ -965,7 +997,48 @@ def new_table(r, files, same):
         raise ValueError("the names don't fit: %d bytes over" % (len(names) - room))
     head = b"".join(struct.pack("<5I", where[e[0]], where.get(e[1], 0), *e[2:]) for e in ent)
     out.append((meta, head + bytes(names) + bytes(room - len(names))))
-    return out, at, end
+    return out, sum(max(0, z - a) for a, z in free)
+
+
+def long_table(r, files, same):
+    """Like new_table, but nothing of the disc gives up its place: what is new comes behind the end of the archive, and the list with it.
+    The game itself (disc_longer in dol2c.py) then says that the archive is that long. Returns ([(place, bytes)], [new length, place of the list, files])."""
+    r.f.seek(0, 2)
+    end = (r.f.tell() + 63) & ~31
+    r.f.seek(0)
+    head = bytearray(r.f.read(32))
+    (meta, n, d), nl = r.table, u32le(head, 8)
+    r.f.seek(meta)
+    rest = r.f.read(u32le(head, 0x18))[20 * n + nl:]      # where the files once came from: goes with the list
+    name = lambda o: d[20 * n + o:d.index(b"\0", 20 * n + o)].decode("latin1")
+    ent = [[name(e[0]), name(e[1]) if e[1] else None, *e[2:]] for e in (struct.unpack_from("<5I", d, 20 * i) for i in range(n))]
+    by, body, put, packs = {e[0].lower(): e for e in ent}, bytearray(), {}, []
+    for b in sorted(set(files.values()), key=lambda b: (-len(b), b)):     # the big ones first
+        lies = next((at + k for at, whole in packs for k in [whole.find(b)] if k >= 0 and (at + k) % 32 == 0), None) if len(b) > 2048 else None
+        if lies is None:
+            lies = end + len(body)
+            body += b + bytes((-len(b) % 32) or 32)
+            if len(b) > 200000: packs.append((lies, b))
+        put[b] = lies                                     # else: these bytes are in one of the packs already
+    for nm, b in files.items():
+        e = by.get(nm.lower())
+        if e: e[2:] = len(b), put[b], zlib.crc32(b)
+        else: ent.append([nm, None, len(b), put[b], zlib.crc32(b)])
+    ent += [[nm, None] + by[old.lower()][2:] for nm, old in same.items()]
+    ent.sort(key=lambda e: e[0].lower())
+    if len({e[0].lower() for e in ent}) != len(ent): raise ValueError("a name twice")
+    where, names = {None: 0}, bytearray()
+    for e in ent:
+        where[e[0]] = len(names)
+        names += e[0].encode("latin1") + b"\0"
+    names += bytes(-len(names) % 4)
+    table = b"".join(struct.pack("<5I", where[e[0]], where.get(e[1], 0), *e[2:]) for e in ent) + bytes(names) + rest
+    place = end + len(body)
+    whole = bytes(body) + table + bytes(-len(table) % 32)
+    struct.pack_into("<2I", head, 4, len(ent), len(names))
+    struct.pack_into("<2I", head, 0x14, place, len(whole) - len(body))
+    if end + len(whole) >= 1 << 31: raise ValueError("the archive would be too long")
+    return [(0, bytes(head[:28])), (end, whole)], [end + len(whole), place, len(ent)]
 
 
 IDLE_ON = ("AttackIdle", 230, 269)
@@ -973,13 +1046,45 @@ SHOW = {"SelectionIdle01": IDLE_ON, "AttackIdle01": IDLE_ON, "AttackIdle_to_Sele
         "SelectionIdle02": ("Victory_Pose", 2430, 2525), "Skin_Selection": ("Victory_Pose", 2430, 2525), "Intro_SaberOn_03": ("Victory_Pose", 2430, 2525)}
 
 
+def load_beside(*names):
+    """Files beside this one that say "import magnaguard". The released launcher loads this file by its place, not by its name: there
+    a plain import finds neither. It gets a magnaguard of its own, because it changes some values in it while it works."""
+    def load(name, where):
+        spec = importlib.util.spec_from_file_location(name, where)
+        m = importlib.util.module_from_spec(spec)
+        sys.modules[name] = m
+        spec.loader.exec_module(m)
+        return m
+    was = {k: sys.modules.get(k) for k in ("magnaguard",) + names}
+    try:
+        load("magnaguard", os.path.abspath(__file__))
+        return [load(k, beside(k)) for k in names]
+    finally:
+        for k, m in was.items():
+            sys.modules.pop(k, None)
+            if m: sys.modules[k] = m
+
+
+def beside(name): return os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py")
+
+
+def other_game(files):
+    """The big archive of The Force Unleashed, where tfu_wii.txt says so (for roster.py); None without both."""
+    if not (os.path.isfile(beside("roster")) and os.path.isfile(beside("vader"))): return None
+    try: return load_beside("vader", "glm2wii", "roster")[2].tfu(files)
+    except Exception: return None
+
+
 def made_of(files):
     """What the finished file depends on, as one line: another disc, another version of this, or Movie Duels put on the PC later make it anew."""
-    seen, where = [open(os.path.abspath(__file__), "rb").read()], md_folder()
+    here = os.path.dirname(os.path.abspath(__file__))
+    seen, where = [open(os.path.join(here, x), "rb").read() for x in ("magnaguard.py", "vader.py", "roster.py", "glm2wii.py", "arena.py") if os.path.isfile(os.path.join(here, x))], md_folder()
     with open(os.path.join(files, "data_wi.rkv"), "rb") as f:
         head = f.read(32)
         f.seek(struct.unpack_from("<I", head, 20)[0])
         seen += [head, f.read(1 << 20)]
+    more = other_game(files)
+    if more: seen.append(repr((more, os.path.getsize(more), int(os.path.getmtime(more)))).encode())
     seen.append(repr([shutil.which("ffmpeg") is not None and where, [os.path.getsize(os.path.join(where, x)) for x in (VOICE[0], POLE[0])
                       if os.path.isfile(os.path.join(where, x))] if where else 0, os.path.isfile(os.path.join(files, PIKE[0]))]).encode())
     return "%08x" % zlib.crc32(b"".join(seen))
@@ -1037,10 +1142,30 @@ def make(files, out, say=print):
     new.update({"sfx_%s.gsb" % HIS: bank, "sfx_%s2.gsb" % HIS: bank, "global.sound.bni": grown(r.get("global.sound.bni"), new_sounds(md, own_staff))})
     say("%d staff sounds from the game, %d sounds from Movie Duels, bank %d bytes (Anakin's %d)" % (len(own_staff), len(md), len(bank), len(r.get("sfx_%s.gsb" % ANA))))
     same = {}
-    writes, used, room = new_table(r, new, same)
-    say("%d new files; %d bytes of room left; his pack %d bytes" % (len(new) + len(same), room - used, len(fight)))
-    with open(out + ".tmp", "wb") as f:                   # "MAG3", where the names of the archive begin, how many files it has, how many pieces, then: place in the archive, size, the bytes
-        f.write(b"MAG3" + struct.pack("<3I", r.table[0] + 20 * r.table[1], r.table[1], len(writes)))
+    second = other_game(files)
+    if os.path.isfile(beside("vader")):                   # a download of its own: Darth Vader beside him, and with roster.py three more
+        try:
+            more, also = dict(new), dict(same)            # copies: if it goes wrong, the MagnaGuard is still whole
+            if second:
+                vader, _, roster = load_beside("vader", "glm2wii", "roster")
+                t = Rkv(second)
+                vader.add(r, more, also, say, roster.real(r, t, say))
+                say("%d of %d new fighters made" % (roster.add(r, t, more, also, say), len(roster.FIGHTERS)))
+                if os.path.isfile(beside("arena")): load_beside("arena")[0].add(r, t, more, also, say)
+            else:
+                load_beside("vader")[0].add(r, more, also, say)
+            new, same = more, also
+        except Exception as e:
+            say("The extra fighters could not be made (%r). The game runs without them." % e)
+    if second:                                            # many fighters: more than there is room for
+        writes, longer = long_table(r, new, same)
+        say("%d new files, %d bytes behind the end of the archive" % (len(new) + len(same), len(writes[1][1])))
+    else:
+        (writes, left), longer = new_table(r, new, same), None
+        say("%d new files in %d pieces; %d bytes of room left; his pack %d bytes" % (len(new) + len(same), len(writes), left, len(fight)))
+    with open(out + ".tmp", "wb") as f:                   # "MAG3" (or "MAG4": see long_table), where the names of the archive begin, how many files it has, how many pieces, then: place in the archive, size, the bytes
+        f.write((b"MAG4" if longer else b"MAG3") + struct.pack("<3I", r.table[0] + 20 * r.table[1], r.table[1], len(writes)))
+        if longer: f.write(struct.pack("<3I", *longer))
         for at, d in writes:
             f.write(struct.pack("<II", at, len(d)) + d)
     os.replace(out + ".tmp", out)
