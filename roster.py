@@ -1,4 +1,5 @@
-"""Twelve more fighters, a download of their own: Starkiller, Qui-Gon Jinn, the Shadow Guard with his lance, Darth Sidious, Darth Maul, General Kota,
+"""More fighters, in three downloads (magnaguard.py, packs() says which are there). The Clone Wars' and Knights of the Old Republic's have their bodies from Movie Duels
+(mdbody.py). The Force Unleashed's: Starkiller, Qui-Gon Jinn, the Shadow Guard with his lance, Darth Sidious, Darth Maul, General Kota,
 Anakin Skywalker and Obi-Wan Kenobi as in Episode 3, Kento Marek, Darth Desolous, Luke Skywalker as in Episode 6 and the Mace Windu of The Force Unleashed. They are put together on your
 PC from two of your own Wii discs: bodies, surfaces and weapons from The Force Unleashed (only read), moves from this game. Nothing of either
 game is in here, and what comes out stays on your PC. Where the copy of The Force Unleashed lies stands in tfu_wii.txt beside the game (one
