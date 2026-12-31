@@ -1,7 +1,7 @@
 THE FORCE UNLEASHED MOD PACK for Lightsaber Duels PC 0.1.8
 ==========================================================
 
-An extra download with thirteen more fighters and one more arena. The fighters
+An extra download with fourteen more fighters and one more arena. The fighters
 have a roster of their own: the button with the two arrows in the character
 select screen turns the page.
 
@@ -9,7 +9,7 @@ select screen turns the page.
   Qui-Gon Jinn   Obi-Wan's moves, green blade
   Shadow Guard   with his lance
   Darth Sidious  Count Dooku's moves, his own saber
-  Darth Maul     the MagnaGuard's moves, saber with two blades
+  Darth Maul     Kit Fisto's moves, saber with two blades
   General Kota   Mace Windu's moves, green blade
   Kento Marek    Plo Koon's moves, blue blade
   Darth Desolous Kit Fisto's moves, red blade
@@ -17,7 +17,12 @@ select screen turns the page.
   Obi-Wan        as in Episode 3, his own moves
   Luke           as in Episode 6, Anakin's moves, green blade
   Mace Windu     as in The Force Unleashed, his own moves and purple blade
+  Count Dooku    as in Episode 3, his own moves and his curved saber
   Darth Vader    now with his real surfaces, cape and sounds
+
+Anakin and Obi-Wan have two more costumes, made from Movie Duels when it is on
+your PC: their look of the later seasons of The Clone Wars, and the robe of
+Episode 3.
 
 The arena is the Emperor's throne room on the Death Star.
 
@@ -42,10 +47,33 @@ HOW TO INSTALL
 4. Press LAUNCH. The game is built once more (some minutes) and the fighters
    are made from your two discs. The files of both are only read.
 
+WHEN YOU HAVE AN OLDER COPY, OR ANOTHER PACK
+Install this one over it in the same way. The zip brings an empty tfu_wii.txt,
+so do step 3 again; without it only Darth Vader is made. The Clone
+Wars, KOTOR and Rebels Mod Packs work beside this one: extract them one after
+the other, then do step 3 once. Take all of them from the same release day: they
+share their program files.
+
+HOW TO PLAY AS THEM
+1. In the character select screen choose the button with the two arrows (right
+   of the middle row). It turns to the page of The Force Unleashed and back.
+2. Choose a fighter for each side. You can mix both pages.
+3. The Death Star is among the arenas.
+The controls are the same as for everybody else.
+
+IF SOMETHING IS MISSING
+- No button with two arrows: roster.py isn't in LightsaberDuelsPC_update.
+- Only Darth Vader is new: the folder in tfu_wii.txt is wrong. data_WI.rkv must
+  be in it or in DATA\files below it.
+- One fighter is missing: while building, the launcher shows a line with "could
+  not be made". The others work without.
+
 HOW TO REMOVE THEM
-Delete roster.py, arena.py, glm2wii.py, vader.py, dol2c.py and magnaguard.py in
-LightsaberDuelsPC_update and press LAUNCH. The launcher puts back its own two
-files and builds once more.
+With another pack beside it: delete only pack_tfu.txt in
+LightsaberDuelsPC_update and press LAUNCH.
+Without one: delete pack_tfu.txt, mdbody.py, roster.py, arena.py, glm2wii.py,
+vader.py, dol2c.py and magnaguard.py there and press LAUNCH. The launcher puts
+back its own two files and builds once more.
 
 A NEWER VERSION OF THE PORT
 This download fits 0.1.8 only. When you update LightsaberDuelsPC.exe, the
@@ -53,9 +81,21 @@ fighters are gone until there is a download for that version.
 
 GOOD TO KNOW
 - With the mod Movie Duels and ffmpeg on your PC they also say a few short
-  sentences, and Darth Maul gets his voice and his saber of Episode I. They are
-  only read there. Without them he has another saber with two blades.
+  sentences, they get the voices and saber sounds of that mod, and Darth Maul
+  gets his saber of Episode I. All that is only read there. Without them he has another saber with two blades.
 - Saves aren't changed by them.
+
+FIXED IN THIS COPY
+- The game no longer runs out of room for its list of files when a fight loads,
+  which could stop it with many new fighters.
+- The game no longer crashes in the film after a round with Luke, Mace Windu or
+  Obi-Wan.
+- Fighters lie on the ground, not in it.
+- They run as fast as their steps, so their feet slide less.
+- The Shadow Guard's robe is whole: it had no back and no front.
+- New: Count Dooku, and two more costumes each for Anakin and Obi-Wan.
+- Darth Maul fights with other moves, which fit two blades better.
+- With many new fighters the last ones were silent: they are heard again.
 
 NO GAME DATA IS IN HERE: only program text. Everything of the games comes from
 your own discs and stays on your PC.

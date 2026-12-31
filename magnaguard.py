@@ -501,6 +501,7 @@ def new_model(g):
     """Him and his staff in the game's list of models: like Anakin, but with files of his own; two purple blades."""
     me = g.changed(g.section(ANA), **{"alias": ["a001_PCJedi"], "modelName": [HIS], "animScriptName": [HIS], "RightHandWeapon": [STAFFW],
                                       "jediIniName": [HIS], "characterAIIniName": [HIS], "*KDCloth": None,
+                                      "RunSpeed": ["385"], "StrafeSpeed": ["225"], "BlockingSpeed": ["180"], "animatedStrafeSpeed": ["198"],   # his steps are shorter
                                       "FlinchSound": ["MagGrdFlinch"], "GruntSound": ["MagGrdGrunt"], "HeavyGruntSound": ["MagGrdHeavyGrunt"]})
     g.add_section(HIS, me)
     for c in range(2, 6):                                 # the game asks for five costumes of everybody
@@ -526,7 +527,7 @@ def new_select(g, who="MGP", like="GEG"):
         else:
             kids.append(g.nodes[i])
     mine = [n for i, n in zip(geg, g.changed(geg, id=["%s_Button" % who], position=PLACE, characterCode=[CODE],
-            unlockableScript=["if (getgamemode multiplayer) (isanyunlocked Char_ANA Char_ANA2 Char_ANA3 Char_ANA4 Char_ANA5) (isunlocked Char_MAG)"]))
+            unlockableScript=["isanyunlocked Char_ANA Char_ANA2 Char_ANA3 Char_ANA4 Char_ANA5"]))
             if g.key(i) != "UIImage"]
     button = g.setting("PlayerSelectButton", [], g.put(mine + kids))
     all_ = g.run(group)
@@ -927,6 +928,7 @@ def new_pack(like, parts):
         r[3] = lies[d]
     head = bytearray(like[:0x80])
     struct.pack_into("<II", head, 4, len(rows), len(names))
+    struct.pack_into("<I", head, 0x18, at - 0x80)          # so much the game reads of the table: too little, and it looks for names in what lay there before
     top = bytes(head) + b"".join(struct.pack("<5I", *r) for r in rows) + names
     return top + bytes(at - len(top)) + bytes(body)
 
@@ -1071,21 +1073,27 @@ def beside(name): return os.path.join(os.path.dirname(os.path.abspath(__file__))
 def other_game(files):
     """The big archive of The Force Unleashed, where tfu_wii.txt says so (for roster.py); None without both."""
     if not (os.path.isfile(beside("roster")) and os.path.isfile(beside("vader"))): return None
-    try: return load_beside("vader", "glm2wii", "roster")[2].tfu(files)
+    try: return load_beside("vader", "glm2wii", "mdbody", "roster")[3].tfu(files)
     except Exception: return None
+
+
+def packs():
+    """Which downloads of new fighters are there: every one brings the same program files and a mark of its own. No mark: The Force Unleashed Mod Pack as it first was."""
+    return [k for k in ("tfu", "tcw", "kotor", "rebels") if os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pack_%s.txt" % k))] or ["tfu"]
 
 
 def made_of(files):
     """What the finished file depends on, as one line: another disc, another version of this, or Movie Duels put on the PC later make it anew."""
     here = os.path.dirname(os.path.abspath(__file__))
-    seen, where = [open(os.path.join(here, x), "rb").read() for x in ("magnaguard.py", "vader.py", "roster.py", "glm2wii.py", "arena.py") if os.path.isfile(os.path.join(here, x))], md_folder()
+    seen, where = [open(os.path.join(here, x), "rb").read() for x in ("magnaguard.py", "vader.py", "roster.py", "glm2wii.py", "mdbody.py", "arena.py") if os.path.isfile(os.path.join(here, x))], md_folder()
     with open(os.path.join(files, "data_wi.rkv"), "rb") as f:
         head = f.read(32)
         f.seek(struct.unpack_from("<I", head, 20)[0])
         seen += [head, f.read(1 << 20)]
+    seen.append(repr(packs()).encode())
     more = other_game(files)
     if more: seen.append(repr((more, os.path.getsize(more), int(os.path.getmtime(more)))).encode())
-    seen.append(repr([shutil.which("ffmpeg") is not None and where, [os.path.getsize(os.path.join(where, x)) for x in (VOICE[0], POLE[0])
+    seen.append(repr([shutil.which("ffmpeg") is not None and where, [os.path.getsize(os.path.join(where, x)) for x in (VOICE[0], POLE[0], "MD_Models_KOTOR.pk3", "MD_Models_OT-ST.pk3", "MD_Hilts.pk3")
                       if os.path.isfile(os.path.join(where, x))] if where else 0, os.path.isfile(os.path.join(files, PIKE[0]))]).encode())
     return "%08x" % zlib.crc32(b"".join(seen))
 
@@ -1097,10 +1105,13 @@ def make(files, out, say=print):
     spans = sorted([(0, 1)] + [(m["a"], m["z"]) for m in his.moves if m["name"] not in MOVES])
     bones, frames, off = merge(ana, mag, spans)
     nm = u32(mag.raw, 0x14)
-    anm, ang = write_anim(bones, frames, mag.raw[nm:], len(ana.raw))
     bbi = own_rig(his_words(write_bbi(his, changes(his, Bbi(r.get(MAG + ".bbi")), off), HIS)), HIS)
     p = mag.by["z_A000_R_Prop1"]["head"]
     mdl, mdg = body(r.get(MAG + ".mdl"), p[:3]), r.get(MAG + ".mdg")
+    if other_game(files):                                 # with the download of the new fighters: lying on the ground, not in it, as they do
+        try: bones = load_beside("vader", "glm2wii", "mdbody", "roster")[3].on_floor(bones, mdl, mdg, sorted([(0, 1)] + [(m["a"], m["z"]) for m in Bbi(bbi).moves]))
+        except Exception as e: say("the MagnaGuard keeps his plain moves (%r)" % e)
+    anm, ang = write_anim(bones, frames, mag.raw[nm:], len(ana.raw) + 60000)
     say("moves %d + %d bytes (Anakin %d + %d), %d frames; list %d" % (len(anm), len(ang), len(r.get(ANA + ".anm")), len(r.get(ANA + ".ang")), frames, len(bbi)))
     wm, wg = weapon(r.get(WEAPON + ".mdl"), r.get(WEAPON + ".mdg"), staff_line(mdl, mdg, p[:3]))
     show = Bbi(r.get(ANA + "_UI.bbi"))
@@ -1147,12 +1158,12 @@ def make(files, out, say=print):
         try:
             more, also = dict(new), dict(same)            # copies: if it goes wrong, the MagnaGuard is still whole
             if second:
-                vader, _, roster = load_beside("vader", "glm2wii", "roster")
+                vader, _, _, roster = load_beside("vader", "glm2wii", "mdbody", "roster")
                 t = Rkv(second)
-                vader.add(r, more, also, say, roster.real(r, t, say))
-                say("%d of %d new fighters made" % (roster.add(r, t, more, also, say), len(roster.FIGHTERS)))
-                if os.path.isfile(beside("arena")): load_beside("arena")[0].add(r, t, more, also, say)
-            else:
+                if "tfu" in packs(): vader.add(r, more, also, say, roster.real(r, t, say))
+                say("%d of %d new fighters made" % (roster.add(r, t, more, also, say), len(roster.wanted())))
+                if "tfu" in packs() and os.path.isfile(beside("arena")): load_beside("arena")[0].add(r, t, more, also, say)
+            elif "tfu" in packs():
                 load_beside("vader")[0].add(r, more, also, say)
             new, same = more, also
         except Exception as e:

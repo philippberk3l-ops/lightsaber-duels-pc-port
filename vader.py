@@ -84,7 +84,7 @@ EVENTS = {"SaberStrikeHoz": (255, 5000, 10000, 0.95, 1.05, SWING), "SaberStrikeV
 # How he fights: slower than Anakin, but every stroke counts for more, hits hardly push him back, and he parries instead of jumping aside.
 STRONG = {"speed": 0.86, "secondaryspeed": 0.92, "returnanimspeed": 0.90, "damagemultiplier": 1.35}
 STEADY = 0.6                                              # how far a hit pushes him, against Anakin
-WALK = {"RunSpeed": ["400.0"], "StrafeSpeed": ["205"], "BlockingSpeed": ["170"], "animatedStrafeSpeed": ["185"],
+WALK = {"RunSpeed": ["380.0"], "WalkSpeed": ["84"], "StrafeSpeed": ["205"], "BlockingSpeed": ["170"], "animatedStrafeSpeed": ["185"],
         "bIsGoodGuy": ["false"], "forceGrabSelectColor": ["GSC_Red"], "reticuleLockColor": ["1", "0", "0", "1"], "reticuleSeekColor": ["0.5", "0", "0", "1"]}
 MIND = {"AttackRecoveryTime": {"easy": (1.2, 2.2), "medium": (1.2, 2.2), "hard": (0.6, 0.9), "ultra": (0.2, 0.4)},
         "EvadeAttackChance": {"easy": (0.05, 0.1), "medium": (0.05, 0.1), "hard": (0.1, 0.2), "ultra": (0.25, 0.35)},
@@ -231,6 +231,45 @@ def turn(keys, f, at):
     return tuple(x * n for x in q), at
 
 
+def cell_place(c):
+    """A place as the game keeps it in 8 bytes: three numbers with 15 bits each, and their three sizes in the last two bytes."""
+    *n, e = struct.unpack(">4H", c)
+    e = (e >> 10 & 31, e >> 5 & 31, e & 31)
+    return tuple(0.0 if not n[k] and not e[k] else (-1 if n[k] >> 15 else 1) * (1 + (n[k] & 0x7FFF) / 32768) * 2.0 ** (e[k] - 15) for k in range(3))
+
+
+def place_cell(p):
+    n, sizes = [], 0
+    for x in p:
+        m, e = math.frexp(abs(x))                         # x = m * 2 ** e, m from a half to one
+        k = round((2 * m - 1) * 32768)
+        if k == 32768: k, e = 0, e + 1
+        if x == 0 or e + 14 < 1: k, e = 0, -14            # too small to be kept: nothing
+        if e + 14 > 31: raise ValueError("a place too far away: %r" % (p,))
+        n.append(k | (0x8000 if x < 0 and (k or e > -14) else 0))
+        sizes = sizes << 5 | e + 14
+    return struct.pack(">4H", *n, sizes)
+
+
+def with_world(keys, world):
+    """His root hangs on nothing. In two moves Anakin turns with the bone above it: that turn goes into the root, or he would look the wrong way."""
+    out, at = [], 0
+    for f, p, q, s in keys:
+        w, at = turn(world, f, at)
+        if abs(w[3]) < 16380 and p:
+            n = math.sqrt(sum(c * c for c in w))
+            x, y, z, r = -w[0] / n, -w[1] / n, -w[2] / n, w[3] / n
+            v = cell_place(p)
+            p = place_cell(((1 - 2 * (y * y + z * z)) * v[0] + 2 * (x * y - r * z) * v[1] + 2 * (x * z + r * y) * v[2],
+                            2 * (x * y + r * z) * v[0] + (1 - 2 * (x * x + z * z)) * v[1] + 2 * (y * z - r * x) * v[2],
+                            2 * (x * z - r * y) * v[0] + 2 * (y * z + r * x) * v[1] + (1 - 2 * (x * x + y * y)) * v[2]))
+            q = mul(tuple(c / 16383 for c in q), tuple(c / 16383 for c in w))
+            n = 16383 / math.sqrt(sum(c * c for c in q))
+            q = tuple(round(c * n) for c in q)
+        out.append((f, p, q, s))
+    return out
+
+
 def moved(ana, him, spans):
     """His bones with Anakin's moves. Both stand the same way when nothing turns, so a turn means the same for both; where Anakin has
     more bones on the way (upper arm, its roll, lower arm), theirs are put together."""
@@ -261,6 +300,7 @@ def moved(ana, him, spans):
                     q = p if q is None else mul(q, p)
                 n = 16383 / math.sqrt(sum(c * c for c in q))
                 keys.append((f, None, tuple(round(c * n) for c in q), None))
+        if b["parent"] == 255 and name.endswith("_Root") and "z_A000_World" in ana.by: keys = with_world(keys, ana.by["z_A000_World"]["keys"])
         head = b["head"]
         if name.endswith("_R_Prop1"):                     # the hilt slides and turns in the hand: with Anakin's shifts, or it leaves the fist
             wrist = him.bones[b["parent"]]["head"]
