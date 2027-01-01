@@ -7,6 +7,7 @@ import bisect, math, os, re, shutil, struct, subprocess, types, zipfile, zlib
 import glm2wii
 import magnaguard as M
 import mdbody
+import tfu2body
 import vader as V
 from magnaguard import ANA, WEAPON, Anim, u32
 
@@ -966,6 +967,27 @@ def maul_saber(r, say, which="saber_maul", name="W_MaulSaber_C", size=1.0):
 def savage_saber(r, say): return maul_saber(r, say, "saber_savage", "W_SavageSaber_C", 1.2)    # as much bigger as he is
 
 
+def on_anakins(r, seen, scale, name, picture):
+    """These parts (the blade goes down) as a weapon of this game: Anakin's with another hilt."""
+    w = [q[2] for p in seen for q in p["place"]]
+    d, at, count, _ = glm2wii.list_of(seen, scale, (0.0, 0.0, (min(w) + max(w)) / 2), glm2wii.FLIP)
+    like, old, new = "W001_AnakinSaber", b"W_AnakinSaberHilt\0", name.encode() + b"\0"
+    m, g = bytearray(r.get(like + ".mdl")), r.get(like + ".mdg")
+    tab, sub, was = u32(m, 0x68), u32(m, 0x50) + 64, u32(m, u32(m, 0x68) + 4)
+    if struct.unpack_from(">6H", m, 4) != (2, 2, 0, 2, 2, 2) or len(new) > len(old) or len(m) != 576 or m.count(old) != 1 or m.count(b"LSBlade\0") != 1: raise ValueError("another weapon than expected")
+    g += bytes(-len(g) % 32)
+    struct.pack_into(">I", m, tab + 4, len(g))        # the old hilt stays behind it, unused: the shadow is still its
+    total = [a - b + c for a, b, c in zip(struct.unpack_from(">2I2H", m, 0x14), struct.unpack_from(">4H", g, was), count)]
+    struct.pack_into(">2I2H", m, 0x14, *total)
+    lo, hi = ([f(q[i] for q in at) for i in range(3)] for f in (min, max))
+    struct.pack_into(">7f", m, sub, *lo, max(math.dist([(a + b) / 2 for a, b in zip(lo, hi)], q) for q in at), *(b - a for a, b in zip(lo, hi)))
+    i = m.index(old); m[i:i + len(old)] = new.ljust(len(old), b"\0")
+    s = m.index(b"R_TrailBase\0")
+    o = next(u32(m, u32(m, 0x58) + 4 * k) for k in range(2) if u32(m, u32(m, u32(m, 0x58) + 4 * k) + 16) == s)
+    struct.pack_into(">3f", m, o, 0, 0, lo[2])
+    return bytes(m), bytes(g) + d, [(name + ".tex", picture)]
+
+
 def half_saber(r, say, which="saber_maul_broke", name="W_HalfSaber_C", size=1.0):
     """A hilt with one blade (Maul's: the broken half of his staff) from a Movie Duels on this PC, or None: then he gets a hilt of the disc. Anakin's weapon is the pattern:
     its blade stays, the hilt goes behind it."""
@@ -980,23 +1002,7 @@ def half_saber(r, say, which="saber_maul_broke", name="W_HalfSaber_C", size=1.0)
         if len([p for p in all_ if p["name"].startswith("*blade")]) != (2 if which == "saber_shaak_ti" else 1): raise ValueError("a hilt with one blade was expected")    # (hers has a mark for a second one, which is never switched on)
         for p in seen:                                    # there the blade goes up, here down
             for k in ("place", "normal"): p[k] = [(x, -y, -w) for x, y, w in p[k]]
-        w = [q[2] for p in seen for q in p["place"]]
-        d, at, count, _ = glm2wii.list_of(seen, glm2wii.SCALE * size, (0.0, 0.0, (min(w) + max(w)) / 2), glm2wii.FLIP)
-        like, old, new = "W001_AnakinSaber", b"W_AnakinSaberHilt\0", name.encode() + b"\0"
-        m, g = bytearray(r.get(like + ".mdl")), r.get(like + ".mdg")
-        tab, sub, was = u32(m, 0x68), u32(m, 0x50) + 64, u32(m, u32(m, 0x68) + 4)
-        if struct.unpack_from(">6H", m, 4) != (2, 2, 0, 2, 2, 2) or len(new) > len(old) or len(m) != 576 or m.count(old) != 1 or m.count(b"LSBlade\0") != 1: raise ValueError("another weapon than expected")
-        g += bytes(-len(g) % 32)
-        struct.pack_into(">I", m, tab + 4, len(g))        # the old hilt stays behind it, unused: the shadow is still its
-        total = [a - b + c for a, b, c in zip(struct.unpack_from(">2I2H", m, 0x14), struct.unpack_from(">4H", g, was), count)]
-        struct.pack_into(">2I2H", m, 0x14, *total)
-        lo, hi = ([f(q[i] for q in at) for i in range(3)] for f in (min, max))
-        struct.pack_into(">7f", m, sub, *lo, max(math.dist([(a + b) / 2 for a, b in zip(lo, hi)], q) for q in at), *(b - a for a, b in zip(lo, hi)))
-        i = m.index(old); m[i:i + len(old)] = new.ljust(len(old), b"\0")
-        s = m.index(b"R_TrailBase\0")
-        o = next(u32(m, u32(m, 0x58) + 4 * k) for k in range(2) if u32(m, u32(m, u32(m, 0x58) + 4 * k) + 16) == s)
-        struct.pack_into(">3f", m, o, 0, 0, lo[2])
-        return bytes(m), bytes(g) + d, [(name + ".tex", glm2wii.picture(pic, tool))]
+        return on_anakins(r, seen, glm2wii.SCALE * size, name, glm2wii.picture(pic, tool))
     except Exception as e:
         say("The saber %s could not be read (%r)" % (which, e))
         return None
@@ -1009,6 +1015,15 @@ def revan_left(r, say): return half_saber(r, say, "saber_revan2", "W_RevanSaber2
 def md_saber(which, name, size=1.0, two=False):           # a hilt from Movie Duels; two: with a blade at each end
     def saber(r, say): return (maul_saber if two else half_saber)(r, say, which, name, size)
     saber.two = two
+    return saber
+
+
+def tfu2_saber(which, name, size=1.0):                    # a hilt from The Force Unleashed II
+    def saber(r, say):
+        try: return on_anakins(r, *tfu2body.hilt(r, which, size, name))
+        except Exception as e:
+            say("The saber of %s could not be read (%r)" % (which, e))
+            return None
     return saber
 
 
@@ -1094,6 +1109,21 @@ def savage_voice():                                       # voice and blades fro
     d = {("%s%d" if k.startswith("line") else "%s%02d") % (k, i + 1): (v, n) for k, l in calls.items() for i, n in enumerate(l)}
     d.update({"swing%02d" % k: (s, "savagehup%d" % k) for k in (1, 2, 3)}, on=(s, "savage_saber_on"), off=(s, "savage_saber_off"))
     return {}, d
+
+
+def starkiller_voice(dark):
+    return voice(LEG, "starkiller", ("hero_flinch1", "hero_flinch3", "hero_flinch4"), ("hero_attack1", "hero_attack2"), ("hero_effort1", "hero_effort2"), ("hero_death", "hero_death2"),
+                 *((("taunt3", "taunt4"), ("taunt1", "gloat1"), ("gloat2",)) if dark else (("taunt1", "taunt2"), ("taunt3", "taunt4"), ("gloat1", "gloat2"))), BLADE, "saber_on01", "saber_off01")
+
+
+def kota_voice():
+    return voice(LEG, "kota", ("kota_flinch1", "kota_flinch2", "kota_flinch3", "kota_flinch4"), ("kota_grunt1", "kota_grunt2"), ("kota_grunt3",), ("cs_kota_death",),
+                 ("taunt1", "taunt2"), ("anger1", "anger2"), ("victory1", "victory2"), BLADE, "saber_on02", "saber_off01")
+
+
+def vader_voice():                                        # as the one of the first download has it
+    return voice(OT, "darthvader", ("vader_flinch1", "vader_flinch2", "vader_flinch3"), ("vader_grunt1", "vader_grunt2"), ("vader_grunt1",), ("vader_death",),
+                 ("taunt1", "taunt3"), ("taunt2", "taunt4"), ("victory1",), BLADE, "saber_on03", "saber_off01")
 
 
 # Metal feet: the steps of this game's own droids.
@@ -1346,7 +1376,24 @@ FIGHTERS = [
          glow=("1.0", "0.05", "0.05", "1.0"), look={"SaberHilt04_Main": (metal_of, "P_SaberHilt04", "")},
          face=(5.6, 158, 7.4, 163), rim=(1.0, 0.2, 0.15), back=(84, 16, 20),
          md=md_voice(OT, "8thbrother", dict(flinch=("pain25", "pain50", "pain75"), grunt=("pushed1", "pushed2"), heavy=("pain100", "pushed3"), death=("death1", "death2"), line_in=("taunt1", "taunt3"), line_t=("taunt2", "anger3"), line_win=("victory1", "victory3")),
-                     "inqstr_saber_on", "inqstr_saber_off", ("inqstrhup1", "inqstrhup2", "inqstrhup3")))
+                     "inqstr_saber_on", "inqstr_saber_off", ("inqstrhup1", "inqstrhup2", "inqstrhup3"))),
+    # ---- The Force Unleashed II
+    dict(his="SKL_StarkillerII", rod="W094_SklSaber", code="skl", place=("256.0", "187.0", "0.0"), like="SAB", heard="StkII", say="Starkiller (The Force Unleashed II)",    # a blue saber in each hand
+         tfu2="apprentice_cato", hilt="W0028_SaberHilt04", tool=tfu2_saber("apprentice_cato", "W_SklSaber_C"), donor="ASJ_Asajj", words="Asajj", own="cwfx_asj_", prop="R_Prop1", good="true",
+         glow=("0.1", "0.35", "1.0", "1.0"), left=("W095_SklSaber2", tfu2_saber("apprentice_cato", "W_SklSaber_C"), ("0.1", "0.35", "1.0", "1.0")), look={"SaberHilt04_Main": (metal_of, "P_SaberHilt04", "")},
+         face=(5.6, 158, 7.4, 163), rim=(0.35, 0.55, 1.0), back=(28, 48, 104), md=starkiller_voice(False), costumes=(dict(tfu2="apprentice_light"),)),
+    dict(his="SKD_DarkApprent", rod="W096_SkdSaber", code="skd", place=("320.0", "187.0", "0.0"), like="PLO", heard="SkDrk", say="The Dark Apprentice",    # a red saber in each hand
+         tfu2="apprentice_dark", hilt="W0028_SaberHilt04", tool=tfu2_saber("apprentice_dark", "W_SkdSaber_C"), donor="ASJ_Asajj", words="Asajj", own="cwfx_asj_", prop="R_Prop1", good="false",
+         glow=("1.0", "0.05", "0.05", "1.0"), left=("W097_SkdSaber2", tfu2_saber("apprentice_dark", "W_SkdSaber_C"), ("1.0", "0.05", "0.05", "1.0")), look={"SaberHilt04_Main": (metal_of, "P_SaberHilt04", "")},
+         face=(5.6, 158, 7.4, 163), rim=(1.0, 0.2, 0.15), back=(96, 18, 20), md=starkiller_voice(True)),
+    dict(his="KTR_KotaRebel", rod="W098_KtrSaber", code="ktr", place=("384.0", "187.0", "0.0"), like="KIT", heard="KotR", say="General Kota (The Force Unleashed II)",
+         tfu2="rham_kota_rebel", hilt="W0061_KotaSaber", tool=tfu2_saber("rham_kota_rebel", "W_KtrSaber_C"), donor="WIN_MaceWindu", words="Mace", own="cwfx_win_", prop="R_Prop1", good="true",
+         glow=("0.1", "1.0", "0.15", "1.0"), look={"KotaSaber_Main": (metal_of, "P_KotaSaber", ""), "KotaSaber_CULL": (metal_of, "P_KotaSaber", "")},
+         face=(5.6, 158, 7.4, 163), rim=(0.3, 1.0, 0.45), back=(26, 96, 44), md=kota_voice(), costumes=(dict(tfu2="rham_kota_arena"),)),
+    dict(his="VDT_VaderKamino", rod="W099_VdtSaber", code="vdt", place=("320.0", "310.0", "0.0"), like="GEG", heard="VadrII", say="Darth Vader (The Force Unleashed II)",    # beside the one of the first download, not in his place
+         tfu2="darthvader", size=1.11, hilt="W0055_VaderSaber", tool=tfu2_saber("darthvader", "W_VdtSaber_C", 1.0), donor=ANA, words="Anakin", own="cwfx_ana_", prop="R_Prop1", good="false",
+         glow=("1.0", "0.05", "0.05", "1.0"), look={"VaderSaber_Main": (metal_of, "P_VaderSaber", ""), "VaderSaberCull": (metal_of, "P_VaderSaber", "")},
+         face=(5.2, 160, 6.6, 166), rim=(1.0, 0.2, 0.15), back=(84, 16, 20), light=1.6, md=vader_voice()),
 ]
 
 
@@ -1358,7 +1405,8 @@ PACE = {"skr": (373, 220, 176, 194, 130), "knt": (373, 220, 176, 194, 130), "ank
         "obk": (401, 243, 194, 214, 126), "tcm": (474, 290, 232, 255, 142), "svo": (439, 248, 198, 218, 149), "rvn": (460, 227, 181, 200, 84),
         "rvl": (400, 165, 132, 145, 130), "mlk": (465, 209, 167, 184, 139), "nhl": (410, 242, 194, 213, 143), "sio": (380, 231, 185, 203, 135),
         "kra": (384, 158, 127, 139, 125), "bst": (354, 201, 161, 177, 126), "viz": (365, 222, 178, 195, 130),
-        "bof": (330, 215, 172, 189, 126), "aay": (380, 177, 142, 156, 120), "sht": (373, 243, 194, 214, 142), "adi": (380, 224, 180, 198, 133), "lum": (393, 238, 190, 210, 123)}
+        "bof": (330, 215, 172, 189, 126), "aay": (380, 177, 142, 156, 120), "sht": (373, 243, 194, 214, 142), "adi": (380, 224, 180, 198, 133), "lum": (393, 238, 190, 210, 123),
+        "skl": (460, 227, 181, 200, 84), "skd": (460, 227, 181, 200, 84), "ktr": (435, 193, 154, 170, 130), "vdt": (390, 246, 198, 216, 144)}
 
 
 def events(c):
@@ -1387,6 +1435,7 @@ SABERS = {"skr": ("enemy_saber_on", "enemy_saber_off", "saberhum9", ""), "qgj": 
           "kra": ("saberon", "saberoff", "saberhumkotor", ""), "bst": ("saberon", "saberoff", "saberhumkotor", ""), "bof": ("saberonquick", "saberoff", "saberhum5", ""), "aay": ("saberon", "saberoff", "saberhum2", ""),
           "sht": ("saberon", "saberoff", "saberhum4", ""), "adi": ("saberon", "saberoff", "saberhum3", ""), "lum": ("saberonquick", "saberoff", "saberhum1", ""), "knj": ("saberon", "saberoff", "saberhumanakin", "classichup146"),
           "ezr": ("ezra_saber_on", "ezra_saber_off", "saberhum8", "ezrahup123"), "ahr": ("ahsoka_saber_on", "ahsoka_saber_off", "saberhumahsoka", "ezrahup123"), "mlr": ("enemy_saber_on", "enemy_saber_off", "saberhummaul", "maulhup456"),
+          "skl": ("saberon", "saberoff", "saberhum2", ""), "skd": ("enemy_saber_on", "enemy_saber_off", "saberhum9", ""), "ktr": ("saberon", "saberoff", "saberhum5", ""), "vdt": ("vader_saber_on", "saberoff", "saberhumvader", "vaderhup123"),
           **{k: ("inqstr_saber_on", "inqstr_saber_off", "saberhuminqstr", "inqstrhup123") for k in ("giq", "ffb", "svs", "egb")}}
 
 
@@ -1498,6 +1547,14 @@ def sections(g, c, there, worn=()):
     if "left" in c: g.add_section(c["left"][0], g.changed(g.section(WEAPON), model=[c["left"][0]], lightSaberGlowColor=list(c["left"][2]), **has(OnSound="SaberOn", OffSound="SaberOff", HumSound="SaberHum")))
 
 
+def brought(r, t, say, x):
+    """The other game's archive with his body in it, from Movie Duels or The Force Unleashed II; None if it isn't on this PC."""
+    if x.get("tfu2"): at, who = tfu2body.with_body(r, t, say, x["tfu2"]), tfu2body.WHO[x["tfu2"]]
+    else: at, who = mdbody.with_body(r, t, say, x["mdbody"], **({"skin": x["skin"]} if "skin" in x else {})), mdbody.WHO[x["mdbody"]]
+    if at: at.who = who
+    return at or None
+
+
 def costumes(r, t, c, new, say, known):
     """His other clothes, those that can be made. Each is a body with bones and moves of its own, so it can be of another size; weapon, voice, pictures and
     strength are his. c["costumes"]: for each what is different from him. How many there are the game sees by the names of their packs (mag_look in dol2c.py)."""
@@ -1506,10 +1563,10 @@ def costumes(r, t, c, new, say, known):
         x, at, more = dict(c, **over), t.t if isinstance(t, mdbody.Also) else t, dict(new)
         x.update(say="%s, costume %d" % (c["say"], k + 2), look=over.get("look", c.get("own_look", c["look"])))
         try:
-            if x.get("mdbody"):
-                at = mdbody.with_body(r, at, say, x["mdbody"], **({"skin": x["skin"]} if "skin" in x else {}))
+            if x.get("mdbody") or x.get("tfu2"):
+                at = brought(r, at, say, x)
                 if at is None: continue
-                x.update(body=over.get("body", mdbody.WHO[x["mdbody"]]), look=dict(mdbody.look_of(types.SimpleNamespace(**globals()), at), **x["look"]))
+                x.update(body=over.get("body", at.who), look=dict(mdbody.look_of(types.SimpleNamespace(**globals()), at), **x["look"]))
             fighter(r, at, x, more, {}, say, len(done) + 2, known)
         except Exception as e:
             say("%s could not be made (%r)" % (x["say"], e))
@@ -1658,7 +1715,7 @@ def real(r, t, say=print):
 
 
 def turner(new):
-    """The button that turns the page: two arrows, drawn here. The game (rt_roster in dol2c.py) then shows the ten, those of The Force Unleashed, of The Clone Wars, of Knights of the Old Republic or of Rebels."""
+    """The button that turns the page: two arrows, drawn here. The game (rt_roster in dol2c.py) then shows the ten, those of The Force Unleashed, of The Clone Wars, of Knights of the Old Republic, of Rebels or of The Force Unleashed II."""
     def arrow(x, y, way):                                 # is a point on an arrow to the right (1) or to the left (-1)?
         x *= way
         return abs(y) < 9 and -62 < x < 30 or 26 < x < 66 and abs(y) < (66 - x) * 0.75
@@ -1667,7 +1724,7 @@ def turner(new):
     new["playerselect.ui.bni"] = with_values(dict(CODE="pag", PLACE=("448.0", "187.0", "0.0")), lambda: M.grown(new["playerselect.ui.bni"], lambda g: M.new_select(g, "PAG")))
 
 
-PACK = dict({k: "tcw" for k in ("tcm", "svo", "viz", "bof", "aay", "sht", "adi", "lum")}, **{k: "kotor" for k in ("rvn", "rvl", "mlk", "nhl", "sio", "kra", "bst")}, **{k: "rebels" for k in ("knj", "ezr", "ahr", "mlr", "giq", "ffb", "svs", "egb")})      # all others: "tfu"
+PACK = dict({k: "tcw" for k in ("tcm", "svo", "viz", "bof", "aay", "sht", "adi", "lum")}, **{k: "kotor" for k in ("rvn", "rvl", "mlk", "nhl", "sio", "kra", "bst")}, **{k: "rebels" for k in ("knj", "ezr", "ahr", "mlr", "giq", "ffb", "svs", "egb")}, **{k: "tfu2" for k in ("skl", "skd", "ktr", "vdt")})      # all others: "tfu"
 
 
 def wanted():
@@ -1681,10 +1738,10 @@ def add(r, t, new, same, say=print):
     for c in wanted():
         more, also, at = dict(new), dict(same), t
         try:
-            if c.get("mdbody"):                           # his body is not on the disc
-                at = mdbody.with_body(r, t, say, c["mdbody"])
+            if c.get("mdbody") or c.get("tfu2"):          # his body is not on the disc
+                at = brought(r, t, say, c)
                 if at is None: continue
-                c = dict(c, own_look=c["look"], look=dict(mdbody.look_of(types.SimpleNamespace(**globals()), at), **c["look"]))
+                c = dict(c, body=at.who, own_look=c["look"], look=dict(mdbody.look_of(types.SimpleNamespace(**globals()), at), **c["look"]))
             fighter(r, at, c, more, also, say)
         except Exception as e:
             say("%s could not be made (%r). The game runs without." % (c["say"], e))

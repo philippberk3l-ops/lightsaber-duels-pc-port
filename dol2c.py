@@ -11559,7 +11559,7 @@ static int mag_is(uint32_t a, const char *t) { return a >= 0x80000000u && a < 0x
 static const struct mag_row {
     const char *name, *call, *heard, *said, *rod;         /* his files; code of his button; how the names of his sound events begin; name on the screen (23 letters); weapon (31) */
     float glow[3];
-    int side;                                             /* the page of the character select screen: 0 the game's own, 1 The Force Unleashed, 2 The Clone Wars, 3 Knights of the Old Republic, 4 Rebels */
+    int side;                                             /* the page of the character select screen: 0 the game's own, 1 The Force Unleashed, 2 The Clone Wars, 3 Knights of the Old Republic, 4 Rebels, 5 The Force Unleashed II */
     const char *left;                                     /* a weapon in his left hand */
     float left_glow[3];
 } mag_row[] = {
@@ -11602,6 +11602,10 @@ static const struct mag_row {
     {"FFB_FifthBrother", "ffb", "FifB", "Fifth Brother", "W091_FfbSaber", {1.0f, 0.05f, 0.05f}, 4},
     {"SVS_SeventhSister", "svs", "SevSis", "Seventh Sister", "W092_SvsSaber", {1.0f, 0.05f, 0.05f}, 4},
     {"EGB_EighthBrother", "egb", "EigBro", "Eighth Brother", "W093_EgbSaber", {1.0f, 0.05f, 0.05f}, 4},
+    {"SKL_StarkillerII", "skl", "StkII", "Starkiller", "W094_SklSaber", {0.1f, 0.3f, 1.0f}, 5, "W095_SklSaber2", {0.1f, 0.3f, 1.0f}},
+    {"SKD_DarkApprent", "skd", "SkDrk", "Dark Apprentice", "W096_SkdSaber", {1.0f, 0.05f, 0.05f}, 5, "W097_SkdSaber2", {1.0f, 0.05f, 0.05f}},
+    {"KTR_KotaRebel", "ktr", "KotR", "General Kota", "W098_KtrSaber", {0.1f, 1.0f, 0.1f}, 5},
+    {"VDT_VaderKamino", "vdt", "VadrII", "Darth Vader", "W099_VdtSaber", {1.0f, 0.05f, 0.05f}, 5},
 };
 enum { MAG_KINDS = sizeof mag_row / sizeof *mag_row };
 /* What the game itself has to read of a row: code, where it is, name, weapon, the left one. Its place, 0x80001800 to 0x80003000, is used by nothing: no address there is made in the program, and it stays zero. */
@@ -11743,9 +11747,9 @@ static void mag_talk(CPUContext *ctx, void (*game)(CPUContext *))
    Without that button (the downloads without a roster of their own) there is one page as ever. */
 #define MAG_NOTE MAG_MORE(15)                             /* a message for a button */
 static uint32_t mag_list;                                 /* the group of buttons, while it has one that turns the page */
-static int mag_page, mag_turn, mag_full[5];               /* which pages have somebody */
+static int mag_page, mag_turn, mag_full[6];               /* which pages have somebody */
 static void (*mag_ask)(CPUContext *);
-static int mag_side(int k)                                /* the page of a fighter: 0 the game's own, 1 The Force Unleashed, 2 The Clone Wars, 3 Knights of the Old Republic, 4 Rebels */
+static int mag_side(int k)                                /* the page of a fighter: 0 the game's own, 1 The Force Unleashed, 2 The Clone Wars, 3 Knights of the Old Republic, 4 Rebels, 5 The Force Unleashed II */
 {
     return mag_row[k].side;
 }
@@ -11761,7 +11765,7 @@ static int mag_button(uint32_t o) { for (uint32_t k = MEM_READ32(o + 8), n = 0; 
 static void mag_pages(uint32_t group)                     /* is there a button that turns the page? */
 {
     mag_list = 0;
-    mag_full[0] = 1; mag_full[1] = mag_full[2] = mag_full[3] = mag_full[4] = 0;
+    mag_full[0] = 1; mag_full[1] = mag_full[2] = mag_full[3] = mag_full[4] = mag_full[5] = 0;
     for (uint32_t o = MEM_READ32(group + 0x60), n = 0; o && n < 128; o = MEM_READ32(o + 0x10), n++) {
         const uint32_t code = mag_button(o) ? MEM_READ32(o + 0xB4) : 0;
         if (!code) continue;
@@ -11900,7 +11904,7 @@ void rt_roster(CPUContext *ctx, uint32_t fn, void (*game)(CPUContext *))
         while (mag_code && !mag_is(a, mag_row[mag_code].call)) mag_code--;
         break;
     case 0x802F7C28u:                                     /* (screen, player, number): somebody chose */
-        if (mag_turn) { mag_turn = 0; do mag_page = (mag_page + 1) % 5; while (!mag_full[mag_page]); mag_show(ctx); return; }
+        if (mag_turn) { mag_turn = 0; do mag_page = (mag_page + 1) % 6; while (!mag_full[mag_page]); mag_show(ctx); return; }
         if (b < 2) {
             const int k = c == 0 ? mag_code : 0;
             if (k != mag_on[b]) mag_wear[b] = 1 + (mag_many[k] > 1 && mag_on[b ^ 1] == k && mag_wear[b ^ 1] == 1);      /* the other player has him too: the second costume */

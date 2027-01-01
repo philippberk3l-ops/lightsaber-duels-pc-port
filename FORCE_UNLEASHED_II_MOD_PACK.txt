@@ -1,0 +1,86 @@
+THE FORCE UNLEASHED II MOD PACK for Lightsaber Duels PC 0.1.8
+=============================================================
+
+An extra download with four fighters as they look in Star Wars: The Force
+Unleashed II. They have a page of their own in the character select screen: the
+button with the two arrows turns the pages.
+
+  Starkiller       flight suit of the Cato Neimoidia arena, Asajj Ventress'
+                   moves, two blue blades. Second costume: the white armor
+  Dark Apprentice  the evil Starkiller with his hood, Asajj Ventress' moves,
+                   two red blades
+  General Kota     rebel armor, Mace Windu's moves, green blade. Second
+                   costume: as he looks in the arena
+  Darth Vader      Anakin's moves, red blade
+
+They aren't part of the game's own roster, so the normal game stays without
+them. This Darth Vader and this General Kota stand beside those of The Force
+Unleashed Mod Pack, they don't replace them.
+
+WHAT YOU NEED
+- Lightsaber Duels PC 0.1.8 (LightsaberDuelsPC.exe).
+- The files of your own Wii disc of Star Wars: The Force Unleashed II on your
+  PC, unpacked into a folder (with WIIMODEL.POD and WIIART.POD in it, or in
+  files). Bodies, pictures and sabers come from there.
+- The files of your own Wii disc of the first Star Wars: The Force Unleashed on
+  your PC, unpacked into a folder (with data_WI.rkv in it, or in DATA\files).
+  The bones, the way the light falls on the fighters and their cries come from
+  there.
+- For their sentences and the sound of their sabers: the mod Movie Duels
+  (Update 8.0) for Jedi Academy in its usual Steam folder, and ffmpeg on the
+  PATH ("ffmpeg -version" in a command window must answer).
+- About 2 GB of free disk space while the game is built.
+
+HOW TO INSTALL
+1. Close the game and the launcher.
+2. Extract this zip into the folder with sys\main.dol (if LightsaberDuelsPC.exe
+   lies next to a DATA folder, that is the DATA folder). Say yes when Windows
+   asks to replace files.
+   Right: pack_tfu2.txt is now in LightsaberDuelsPC_update.
+3. Open tfu_wii.txt in that same folder with Notepad and put the folder of your
+   files of the first game in its first line, for example
+   C:\Games\TFU
+4. Do the same with tfu2_wii.txt and the folder of the second game, for example
+   C:\Games\TFU2
+5. Press LAUNCH. The game is built once more (some minutes). The files of your
+   discs and of Movie Duels are only read.
+
+WITH THE OTHER PACKS
+The Force Unleashed, Clone Wars, KOTOR, Rebels and Force Unleashed II Mod Packs
+work alone and together. All packs share their program files, so extract this
+one last: an older pack put over it takes its fighters away. Every zip brings an
+empty tfu_wii.txt: do step 3 once at the end.
+The very first Force Unleashed Mod Pack has no pack_tfu.txt in
+LightsaberDuelsPC_update. If you have that one, its fighters are gone once
+another pack is there: extract a newer one of it too, before this one.
+
+HOW TO PLAY AS THEM
+1. In the character select screen choose the button with the two arrows (right
+   of the middle row) until their page is there.
+2. Choose a fighter for each side. You can mix all pages.
+The controls are the same as for everybody else.
+
+IF SOMETHING IS MISSING
+- No button with two arrows: the folder in tfu_wii.txt or tfu2_wii.txt wasn't
+  found.
+- One fighter is missing: while building, the launcher shows a line with "could
+  not be made". The others work without.
+
+HOW TO REMOVE THEM
+With another pack beside it: delete only pack_tfu2.txt in
+LightsaberDuelsPC_update and press LAUNCH.
+Without one: delete pack_tfu2.txt, tfu2body.py, mdbody.py, roster.py, arena.py,
+glm2wii.py, vader.py, dol2c.py and magnaguard.py there and press LAUNCH. The
+launcher puts back its own two files and builds once more.
+
+A NEWER VERSION OF THE PORT
+This download fits 0.1.8 only. When you update LightsaberDuelsPC.exe, the
+fighters are gone until there is a download for that version.
+
+NO GAME DATA IS IN HERE, and nothing of Movie Duels: only program text.
+Everything else comes from your own discs and your own copy of the mod and stays
+on your PC. The voices are the work of the Movie Duels team and the people they
+credit.
+
+Unofficial fan project, not affiliated with, endorsed by or sponsored by
+Lucasfilm, LucasArts, Disney or Nintendo. No warranty.

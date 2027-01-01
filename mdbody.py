@@ -484,7 +484,7 @@ def body(r, t, say, which="maul_cyber_tcw", skin=None):
         glm = z.read(here[top + model + "/model.glm"])
         worn = dict(l.strip().lower().split(",", 1) for l in z.read(here[top + model + "/" + (skin or "model_" + usual + ".skin")]).decode("latin1").splitlines() if "," in l)
         there = bones_of(zb, next(n for n in zb.namelist() if n.lower() == glm2wii.cstr(glm[72:136]).lower() + ".gla"))
-        a, g = bytearray(t.get(PATTERN + ".mdl")), t.get(PATTERN + ".mdg")
+        a = t.get(PATTERN + ".mdl")
         him = M.Anim(t.get("a001_pcjedi.anm"), t.get("a001_pcjedi.ang"))
         index = {b["name"][7:].lower(): i for i, b in enumerate(him.bones)}
         at = {n: struct.unpack_from(">3f", a, u32(a, 0x5C) + 16 * i) for n, i in index.items()}
@@ -552,11 +552,19 @@ def body(r, t, say, which="maul_cyber_tcw", skin=None):
             pics.append((skins[p][1], wii))
     many = sum(len(q) for _, q in parts.values())
     part = {p: len(q) * LESS.get(p, 1) for p, (_, q) in parts.items()}
+    a, new, total = on_pattern(t, {p: (verts, fewer(verts, tris, goal[p] if goal else max(60, int(part[p] * FACES // sum(part.values()))))) for p, (verts, tris) in parts.items()}, [skins[p][0] for p in parts])
+    say("%s: %d of %d triangles, %d + %d bytes" % (which, total[1], many, len(a), len(new)))
+    return bytes(a), bytes(new), pics + [(FLAT, flat_relief(t.get("A001_Darthmaul_Body_N.tex")))], {name: (kind, pic) for name, pic, _, kind in skins.values()}
+
+
+def on_pattern(t, parts, called):
+    """The pattern with other drawn parts: {part: (points, triangles)} and what their surfaces are called -> .mdl, .mdg, (corners, triangles, ...)."""
+    a, g = bytearray(t.get(PATTERN + ".mdl")), t.get(PATTERN + ".mdg")
     olds = [u32(a, u32(a, 0x68) + 4 * i) for i in range(struct.unpack_from(">H", a, 6)[0])]
     end = max(o + 32 + sum(struct.unpack_from(">4I", g, o + 16)) for o in olds if o)
     new, places, total = bytearray(g[:32]), [], [0] * 4
     for p, (verts, tris) in parts.items():
-        d, head = list_of(verts, fewer(verts, tris, goal[p] if goal else max(60, int(part[p] * FACES // sum(part.values())))))
+        d, head = list_of(verts, tris)
         places.append(len(new)); new += d
         total = [x + y for x, y in zip(total, head)]
     by, shade = len(new) - end, bytearray(g[end:])        # the shadow: the pattern's
@@ -573,15 +581,14 @@ def body(r, t, say, which="maul_cyber_tcw", skin=None):
     a += b"".join(struct.pack(">I", o) for o in places)
     struct.pack_into(">I", a, 0x54, len(a))
     text, s = b"", len(a) + 4 * len(parts)
-    for p in parts:
+    for n in called:
         a += struct.pack(">I", s + len(text))
-        text += skins[p][0].encode() + b"\0"
+        text += n.encode() + b"\0"
     a += M.pad(text, 16)
     struct.pack_into(">H", a, 6, len(parts))
     struct.pack_into(">2H", a, 0x0C, len(stay), len(parts))
     struct.pack_into(">2I2H", a, 0x14, *total)
-    say("%s: %d of %d triangles, %d + %d bytes" % (which, total[1], many, len(a), len(new)))
-    return bytes(a), bytes(new), pics + [(FLAT, flat_relief(t.get("A001_Darthmaul_Body_N.tex")))], {name: (kind, pic) for name, pic, _, kind in skins.values()}
+    return bytes(a), bytes(new), total
 
 
 def look_of(roster, t):
