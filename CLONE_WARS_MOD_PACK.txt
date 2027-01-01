@@ -1,0 +1,81 @@
+THE CLONE WARS MOD PACK for Lightsaber Duels PC 0.1.8
+=====================================================
+
+An extra download with eight more fighters of The Clone Wars. They have a page
+of their own in the character select screen: the button with the two arrows
+turns the pages.
+
+  Maul            on his metal legs, Obi-Wan's moves, one half of his saber
+  Savage Opress   the MagnaGuard's moves, his saber with two blades
+  Pre Vizsla      Anakin's moves, the darksaber: a black blade in a faint white
+                  light
+  Barriss Offee   Ahsoka's moves, blue blade
+  Aayla Secura    Kit Fisto's moves, blue blade
+  Shaak Ti        Ahsoka's moves, blue blade
+  Adi Gallia      Plo Koon's moves, blue blade
+  Luminara Unduli Obi-Wan's moves, green blade
+
+Maul has five costumes: metal legs, and four on his own legs with and without
+his hood.
+
+They aren't part of the game's own roster, so the normal game stays without
+them.
+
+WHAT YOU NEED
+- Lightsaber Duels PC 0.1.8 (LightsaberDuelsPC.exe).
+- The mod Movie Duels for Jedi Academy on this PC, in its usual Steam folder,
+  and ffmpeg. The bodies, sabers and voices are read there.
+- The files of your own Wii disc of Star Wars: The Force Unleashed on your PC,
+  unpacked into a folder (with data_WI.rkv in it, or in DATA\files). The bones
+  and the way the light falls on the fighters come from there.
+- About 1 GB of free disk space while the game is built.
+
+HOW TO INSTALL
+1. Close the game and the launcher.
+2. Extract this zip into the folder with sys\main.dol (if LightsaberDuelsPC.exe
+   lies next to a DATA folder, that is the DATA folder). Say yes when Windows
+   asks to replace files.
+   Right: pack_tcw.txt is now in LightsaberDuelsPC_update.
+3. Open tfu_wii.txt in that same folder with Notepad and put the folder of your
+   files of The Force Unleashed in its first line, for example
+   C:\Games\TFU
+4. Press LAUNCH. The game is built once more (some minutes). The files of your
+   discs and of Movie Duels are only read.
+
+WITH THE OTHER PACKS
+The Force Unleashed Mod Pack, the Clone Wars Mod Pack and the KOTOR Mod Pack
+work alone and together. Extract them one after the other, then do step 3 once:
+every zip brings an empty tfu_wii.txt. Take all of them from the same release
+day: they share their program files.
+
+HOW TO PLAY AS THEM
+1. In the character select screen choose the button with the two arrows (right
+   of the middle row) until their page is there.
+2. Choose a fighter for each side. You can mix all pages.
+3. Maul's costumes: the arrows up and down beside him.
+The controls are the same as for everybody else.
+
+IF SOMETHING IS MISSING
+- No button with two arrows: Movie Duels, ffmpeg or the folder in tfu_wii.txt
+  wasn't found.
+- One fighter is missing: while building, the launcher shows a line with "could
+  not be made". The others work without.
+
+HOW TO REMOVE THEM
+With another pack beside it: delete only pack_tcw.txt in
+LightsaberDuelsPC_update and press LAUNCH.
+Without one: delete pack_tcw.txt, mdbody.py, roster.py, arena.py, glm2wii.py,
+vader.py, dol2c.py and magnaguard.py there and press LAUNCH. The launcher puts
+back its own two files and builds once more.
+
+A NEWER VERSION OF THE PORT
+This download fits 0.1.8 only. When you update LightsaberDuelsPC.exe, the
+fighters are gone until there is a download for that version.
+
+NO GAME DATA IS IN HERE, and nothing of Movie Duels: only program text.
+Everything else comes from your own discs and your own copy of the mod and stays
+on your PC. The models, sabers and voices are the work of the Movie Duels team
+and the people they credit.
+
+Unofficial fan project, not affiliated with, endorsed by or sponsored by
+Lucasfilm, LucasArts, Disney, BioWare, Obsidian or Nintendo. No warranty.

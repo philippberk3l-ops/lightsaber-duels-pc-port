@@ -1,0 +1,37 @@
+DARTH VADER for Lightsaber Duels PC 0.1.8
+=========================================
+
+An extra download: Darth Vader as one more fighter, with his own button in the
+character select screen. He isn't part of the Clone Wars roster, so the normal
+game stays without him. This download is for those who want him anyway.
+
+HOW TO INSTALL
+1. You need Lightsaber Duels PC 0.1.8 (LightsaberDuelsPC.exe).
+2. Close the game and the launcher.
+3. Extract this zip into the folder with sys\main.dol (if LightsaberDuelsPC.exe
+   lies next to a DATA folder, that is the DATA folder). Say yes when Windows
+   asks to replace files.
+   Right: vader.py is now in LightsaberDuelsPC_update, beside dol2c.py.
+4. Press LAUNCH. The game is built once more (some minutes) and his files are
+   made from your own disc.
+
+HOW TO REMOVE HIM
+Delete vader.py, dol2c.py and magnaguard.py in LightsaberDuelsPC_update and
+press LAUNCH. The launcher puts back its own two files and builds once more.
+
+A NEWER VERSION OF THE PORT
+This download fits 0.1.8 only. When you update LightsaberDuelsPC.exe, Vader is
+gone until there is a Darth Vader download for that version.
+
+GOOD TO KNOW
+- His moves are Anakin's. He is slower, but his strokes count for more.
+- His own surfaces aren't on the disc, so dark ones of the game stand in.
+- With the mod Movie Duels and ffmpeg on your PC he has his own voice, breath
+  and saber sounds. They are only read there. Without them he has Anakin's.
+- Saves aren't changed by him.
+
+NO GAME DATA IS IN HERE: only program text. Everything of the game comes from
+your own disc and stays on your PC.
+
+Unofficial fan project, not affiliated with, endorsed by or sponsored by
+Lucasfilm, LucasArts, Disney or Nintendo. No warranty.
